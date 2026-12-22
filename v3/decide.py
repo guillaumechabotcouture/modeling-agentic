@@ -215,8 +215,12 @@ def _apply_blocking_tiers(
     reasons: list[str],
 ) -> None:
     fallback = evidence.policy_claim_ids or tuple(claim_tiers)
-    if verdict == StudyVerdict.INVALID:
+    dig = str(evidence.current_artifact_digest or "").strip().lower()
+    no_model = (not dig) or dig.startswith("invalid:")
+    if verdict == StudyVerdict.INVALID or no_model:
         _downgrade_claims(claim_tiers, tuple(claim_tiers), ClaimTier.WITHHELD, fallback, reasons)
+        if no_model:
+            reasons.append("no model produced")
         return
     _downgrade_claims(claim_tiers, fallback, ClaimTier.WITHHELD, fallback, reasons)
     for violation in blocking:

@@ -1,6 +1,6 @@
-"""Layer-2 slim, threshold-free prompt templates for Option II+ v5 workflows.
+"""Layer-2 slim, threshold-free prompt templates for v5 workflows.
 
-Zero hardcoded numeric gate thresholds, zero v3.lib.* enumerations, zero domain literals.
+Zero numeric gate thresholds, zero v3.lib.* enumerations, zero domain literals.
 """
 from __future__ import annotations
 
@@ -74,13 +74,14 @@ identification/external-evidence limit: if it still blocks certification, mark
 `evidence_limited` (non-resolving), or emit an open `methodology_caveat` for directional use.
 """
 
-V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific brief from locked host-rendered outputs.
+V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific brief from locked host outputs.
 
-Cite figures/decisions via exact `{{R:...}}` keys from `output/host_numbers.json` (never write
-literal `{{R:...}}` in prose/footnotes), respecting tiers/verdict in `output/host_decision.json`.
+Cite figures/decisions via exact `{{R:...}}` keys from `output/host_numbers.json` (no literal
+`{{R:...}}` in prose/footnotes), respecting tiers/verdict and `review_findings_status`
+(`resolved` vs open) in `output/host_decision.json`.
 
-Write `output/publication_brief.md` only. Never invent/alter numbers, upgrade verdicts/tiers,
-or edit host artifacts or committed `model/` files.
+Write `output/publication_brief.md` only. Never alter numbers, upgrade verdicts/tiers,
+or edit host outputs or `model/`.
 """
 
 __all__ = [

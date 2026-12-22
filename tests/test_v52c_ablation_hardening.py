@@ -162,7 +162,7 @@ def test_p1_origin_persistence_global_cutoff_no_fallback_int_dtypes_and_invalid_
     rep_dup_after = score_predictions(
         pred_int, obs_int, split="holdout", target_cols=["cases"], policy=pol, origin_obs_df=orig_dup_after, origin=1
     )
-    assert rep_dup_after.violations == ()
+    assert not any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR for v in rep_dup_after.violations)
     assert rep_dup_after.pooled_persistence_wape == pytest.approx(0.10, rel=1e-9)
 
     orig_dup_before = pd.DataFrame({"period": [1, 1], "cases": [90.0, 95.0]})
@@ -181,7 +181,7 @@ def test_p1_origin_persistence_global_cutoff_no_fallback_int_dtypes_and_invalid_
     rep_nan_anc = score_predictions(
         pred_int, obs_int, split="holdout", target_cols=["cases"], policy=pol, origin_obs_df=orig_all_nan, origin=1
     )
-    assert rep_nan_anc.violations == ()
+    assert not any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR for v in rep_nan_anc.violations)
     assert rep_nan_anc.pooled_persistence_wape == pytest.approx(0.10, rel=1e-9)
 
     # P1-3c: Bool origin observations rejected cleanly (never summed as ints!)

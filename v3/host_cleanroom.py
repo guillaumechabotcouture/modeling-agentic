@@ -27,6 +27,7 @@ from v3.decide import StudyDecision
 from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, StudyVerdict, Violation
 from v3.eval_protocol import ProbeOverrides
 from v3.host_data import HostData
+from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, parse_cleanroom_response_json
 from v3.posterior_audit import artifact_max_rhat, audit_posterior_artifact
 from v3.posterior_io import load_netcdf_bundle, load_npz_bundle
 from v3.schema import HypothesisRef, ManifestV2, ReviewFinding, SchemaError
@@ -422,7 +423,7 @@ def _collect_model_files(app_root: Path) -> list[Path]:
             if name.endswith((".pyc", ".pyo")):
                 continue
             fp = _safe_inside(app_root, root_p / name, f"model_file({name})")
-            if fp.is_file():
+            if fp.is_file() and not is_host_authored_reproduce_py(fp, model_dir):
                 files.append(fp)
     return files
 
@@ -702,15 +703,7 @@ def load_ensemble_draws(
 
 
 def _expand_root_variants(paths: Sequence[str | Path]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in paths:
-        s_raw = str(raw)
-        for cand in (os.path.abspath(s_raw), os.path.realpath(s_raw)):
-            if cand and cand not in seen:
-                seen.add(cand)
-                out.append(cand)
-    return out
+    return list(dict.fromkeys(c for p in paths for c in (os.path.abspath(str(p)), os.path.realpath(str(p))) if c))
 
 
 def _is_under_any(path: str, roots: Sequence[str]) -> bool:
@@ -893,21 +886,18 @@ def _parse_worker_result(
     ipc_dir: Path,
     mode: str,
 ) -> tuple[dict[str, Any], pd.DataFrame | None]:
-    resp_path = ipc_dir / "response.json"
-    if not resp_path.exists() and not resp_path.is_symlink():
-        err_txt = (proc.stderr or proc.stdout or "").strip()
-        if "cleanroom_blocked:" in err_txt or "PermissionError" in err_txt:
-            raise CleanroomPermissionError(FailureCode.HOLDOUT_EXPOSURE_BREACH, err_txt, stderr=proc.stderr)
-        msg = f"cleanroom exited {proc.returncode} without response: {err_txt}"
-        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, msg, stderr=proc.stderr)
-    resp = json.loads(read_text_nofollow(resp_path))
+    resp, err_msg, is_perm = parse_cleanroom_response_json(
+        ipc_dir / "response.json", proc.returncode, proc.stderr or "", proc.stdout or "", read_text_nofollow
+    )
+    if err_msg is not None or resp is None:
+        if is_perm:
+            raise CleanroomPermissionError(FailureCode.HOLDOUT_EXPOSURE_BREACH, err_msg or "", stderr=proc.stderr)
+        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, err_msg or "missing response", stderr=proc.stderr)
     if not resp.get("ok"):
         _raise_worker_error(resp, proc.stderr)
     if proc.returncode != 0:
-        msg = f"cleanroom exited non-zero ({proc.returncode}) despite ok response"
-        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, msg, stderr=proc.stderr)
-    frame = _load_frame_safe(ipc_dir, int(resp.get("rows", 0))) if mode == "forecast" else None
-    return resp, frame
+        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, f"cleanroom exited non-zero ({proc.returncode})", stderr=proc.stderr)
+    return resp, (_load_frame_safe(ipc_dir, int(resp.get("rows", 0))) if mode == "forecast" else None)
 
 
 class CleanroomForecastProxy:
@@ -931,29 +921,28 @@ class CleanroomForecastProxy:
         mode: str,
         req_payload: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], pd.DataFrame | None]:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="dmb_cleanroom_"))
+        tmp_dir: Path | None = None
         try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="dmb_cleanroom_"))
             staged_ws, ipc_dir, worker_py, env = _prepare_cleanroom_workspace(
                 tmp_dir, self.app_dir, self.forbidden_roots, req_payload
             )
-            try:
-                proc = subprocess.run(
-                    [self.python_executable, str(worker_py), mode, str(ipc_dir)],
-                    cwd=str(staged_ws),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=self.timeout_s,
-                    close_fds=True,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                msg = f"cleanroom subprocess timed out after {self.timeout_s}s"
-                raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, msg, stderr=str(exc.stderr or "")) from exc
+            proc = subprocess.run(
+                [self.python_executable, str(worker_py), mode, str(ipc_dir)],
+                cwd=str(staged_ws), env=env, capture_output=True, text=True,
+                timeout=self.timeout_s, close_fds=True, check=False,
+            )
             return _parse_worker_result(proc, ipc_dir, mode)
+        except CleanroomError:
+            raise
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            is_t = isinstance(exc, subprocess.TimeoutExpired)
+            msg = f"cleanroom subprocess timed out after {self.timeout_s}s" if is_t else f"cleanroom runtime error: {exc}"
+            raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, msg, stderr=str(getattr(exc, "stderr", "") or "")) from exc
         finally:
-            _make_tree_writable(tmp_dir)
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_dir is not None:
+                _make_tree_writable(tmp_dir)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def smoke_check(self) -> dict[str, Any]:
         """Verify model/interface.py imports cleanly inside cleanroom and exposes forecast entrypoint."""

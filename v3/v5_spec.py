@@ -42,8 +42,9 @@ _LOWER_TIGHTER_FLOORS: dict[str, float] = {
     "conservation_rel_tol": 0.0,
     "persistence_skill_min_wape": 0.0,
     "persistence_skill_tol": 0.0,
+    "holdout_persistence_tol": 0.0,
 }
-_HIGHER_TIGHTER_FLOATS = frozenset({"ess_min_deep", "ess_min_standard"})
+_HIGHER_TIGHTER_FLOATS = frozenset({"ess_min_deep", "ess_min_standard", "holdout_coverage_min"})
 _HIGHER_TIGHTER_INTS = frozenset({"min_abc_accepted", "min_surrogate_verified"})
 
 
@@ -108,7 +109,7 @@ def _parse_one_threshold(key: str, val: Any, defaults: PolicyThresholds) -> floa
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             raise SchemaError(f"policy_thresholds.{key} must be a finite number, got {val!r}")
         fv, lim = float(val), float(getattr(defaults, key))
-        if not math.isfinite(fv) or fv < lim:
+        if not math.isfinite(fv) or fv < lim or (key == "holdout_coverage_min" and fv > 1.0):
             raise SchemaError(f"policy_thresholds.{key}={fv} must tighten default >= {lim}")
         return fv
     if key in _HIGHER_TIGHTER_INTS:
@@ -414,27 +415,39 @@ def _merge_pre_holdout(obs_train, obs_rolling, h_origin=None):
     return _canonicalize_pre_holdout(pd.DataFrame(ordered, columns=cols), cols)
 
 
-def _build_eval_bundle(
-    doc: Mapping[str, Any],
-    frames: tuple[Any, Any, Path | None, dict[str, Any], Any],
-    is_deep: bool,
-    timeout_s: int,
-) -> V5StudySpec:
-    from v3.host_runner import HoldoutEvalConfig, Stage2aEvalConfig
-
-    obs_train, obs_rolling, holdout_path, drivers, pre_ho = frames
-    cmn = _parse_common_spec(doc, obs_train if obs_train is not None else obs_rolling)
-    shared = {
+def _shared_spec_kwargs(cmn: Mapping[str, Any], is_deep: bool, drivers: dict[str, Any]) -> dict[str, Any]:
+    return {
         "baseline_scenario": cmn["baseline"], "is_deep": is_deep, "driver_dfs": drivers,
         "driver_mode": cmn["d_mode"], "allowed_realized_drivers": cmn["allowed_drv"],
         "claim_ids": cmn["claim_ids"], "policy_claim_ids": cmn["policy_ids"],
         "scored_targets": cmn["scored_targets"], "discount_rate": cmn["disc_r"], "periods_per_year": cmn["ppy"],
     }
+
+
+def _build_eval_bundle(
+    doc: Mapping[str, Any],
+    frames: tuple[Any, Any, Path | None, dict[str, Any], Any],
+    is_deep: bool,
+    timeout_s: int,
+    *,
+    rolling_csv_path: Path | None = None,
+    base_dir: Path | None = None,
+    app_dir: Path | None = None,
+) -> V5StudySpec:
+    from v3.host_runner import HoldoutEvalConfig, Stage2aEvalConfig
+    from v3.lib.v5_audit_helpers import build_stage2a_forbidden_roots
+
+    obs_train, obs_rolling, holdout_path, drivers, pre_ho = frames
+    cmn = _parse_common_spec(doc, obs_train if obs_train is not None else obs_rolling)
+    shared = _shared_spec_kwargs(cmn, is_deep, drivers)
+    s2a_forb, roll_forb = build_stage2a_forbidden_roots((), (), base_dir=base_dir, rolling_csv=rolling_csv_path, app_dir=app_dir)
+    h_forb, _ = build_stage2a_forbidden_roots((), (), base_dir=base_dir)
     s2a_cfg = Stage2aEvalConfig(
         origin=cmn["origin"], horizon=cmn["horizon"],
         active_scenario=str(doc["active_scenario"]) if doc.get("active_scenario") else None,
         obs_train_df=obs_train, obs_rolling_df=obs_rolling, probe_levers=parse_probe_levers(doc.get("probe_levers")),
         fold_key=_opt_nonempty_str(doc.get("fold_key"), "fold_key"),
+        forbidden_roots=s2a_forb, rolling_forbidden_roots=roll_forb,
         timeout_s=_req_pos_int(doc.get("stage2a_timeout_s", timeout_s), "stage2a_timeout_s"),
         max_ppc_draws=_req_pos_int(doc.get("max_ppc_draws", 32), "max_ppc_draws"),
         require_fold_posterior=cmn["req_fold"],
@@ -443,7 +456,7 @@ def _build_eval_bundle(
     h_cfg = HoldoutEvalConfig(
         origin=cmn["h_origin"], horizon=cmn["h_horizon"], scenarios=cmn["scenarios"],
         obs_train_df=pre_ho, obs_holdout_df=None, holdout_csv_path=holdout_path,
-        claim_tier_caps=cmn["claim_tier_caps"],
+        claim_tier_caps=cmn["claim_tier_caps"], forbidden_roots=h_forb,
         timeout_s=_req_pos_int(doc.get("holdout_timeout_s", timeout_s), "holdout_timeout_s"),
         max_eval_draws=_req_pos_int(doc.get("max_eval_draws", 64), "max_eval_draws"),
         policy_information_cutoff=cmn["cutoff"], **shared,
@@ -479,11 +492,13 @@ def load_v5_study_bundle(
             if vr and str(vr).strip() and _resolve_spec_path(vr, base_dir, "visible_csv") == holdout_path:
                 raise SchemaError(f"obs_holdout_csv ({holdout_path}) cannot also be used as visible pre-holdout data")
     obs_tr = _load_optional_csv(doc.get("obs_train_csv"), base_dir, "obs_train_csv")
-    obs_ro = _load_optional_csv(doc.get("obs_rolling_csv"), base_dir, "obs_rolling_csv")
+    raw_ro = doc.get("obs_rolling_csv")
+    ro_path = _resolve_spec_path(raw_ro, base_dir, "obs_rolling_csv") if (raw_ro is not None and str(raw_ro).strip()) else None
+    obs_ro = _load_optional_csv(raw_ro, base_dir, "obs_rolling_csv")
     ref_obs = obs_tr if obs_tr is not None else obs_ro
     h_orig = _normalize_origin(doc.get("holdout_origin", doc["origin"]), ref_obs)
     frames = (obs_tr, obs_ro, holdout_path, _load_driver_csvs(doc.get("driver_csvs"), base_dir), _merge_pre_holdout(obs_tr, obs_ro, h_orig))
-    return _build_eval_bundle(doc, frames, is_deep, timeout_s)
+    return _build_eval_bundle(doc, frames, is_deep, timeout_s, rolling_csv_path=ro_path, base_dir=base_dir, app_dir=app_dir)
 
 
 def load_v5_study_spec(

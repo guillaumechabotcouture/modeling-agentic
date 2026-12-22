@@ -183,24 +183,34 @@ def _is_cancelled(ev: threading.Event | None) -> bool:
     return ev is not None and ev.is_set()
 
 
-def _write_host_decision(app_dir, decision, committed_digest, final_state):
-    payload = {
+def _write_host_decision(app_dir, decision, committed_digest, final_state, *, review_ledger=None):
+    from v3.lib.v5_audit_helpers import summarize_review_closures
+
+    payload: dict[str, Any] = {
         "schema_version": 2, "committed_digest": committed_digest,
         "final_state": final_state.value, **decision_to_dict(decision),
     }
+    rev_status = summarize_review_closures(review_ledger, committed_digest)
+    if rev_status:
+        payload["review_findings_status"] = rev_status
     return _write_json(Path(app_dir) / "output" / "host_decision.json", payload)
 
 
-def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain, holdout_csv=None):
+def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain, holdout_csv=None, app_dir=None):
     if not dataclasses.is_dataclass(cfg):
         return cfg
+    from v3.lib.v5_audit_helpers import build_stage2a_forbidden_roots
+
     fnames, updates = {f.name for f in dataclasses.fields(cfg)}, {}
+    forb, r_forb = build_stage2a_forbidden_roots(
+        tuple(getattr(cfg, "forbidden_roots", ()) or ()),
+        tuple(getattr(cfg, "rolling_forbidden_roots", ()) or ()),
+        vault_dir=vault_dir, state_dir=state_dir, holdout_csv=holdout_csv, app_dir=app_dir,
+    )
     if "forbidden_roots" in fnames:
-        existing = tuple(getattr(cfg, "forbidden_roots", ()) or ())
-        extra = [str(vault_dir.resolve()), str((state_dir / "holdout_ledger.json").resolve())]
-        if holdout_csv is not None:
-            extra.append(str(Path(holdout_csv).resolve()))
-        updates["forbidden_roots"] = tuple(dict.fromkeys((*existing, *extra)))
+        updates["forbidden_roots"] = forb
+    if "rolling_forbidden_roots" in fnames:
+        updates["rolling_forbidden_roots"] = r_forb
     if "self_abstain" in fnames and self_abstain:
         updates["self_abstain"] = True
     return dataclasses.replace(cfg, **updates) if updates else cfg
@@ -275,7 +285,9 @@ class V5Workflow:
     def _eval_stage2a(self, work_dir: Path, meta: Mapping[str, Any] | None) -> Any:
         abstained = isinstance(meta, Mapping) and bool(meta.get("self_abstain", False))
         h_csv = _get_field(self._cfg.holdout_config, "holdout_csv_path")
-        s2a_cfg = _with_stage2a_opts(self._cfg.stage2a_config, self._cfg.vault_dir, self._cfg.state_dir, abstained, h_csv)
+        s2a_cfg = _with_stage2a_opts(
+            self._cfg.stage2a_config, self._cfg.vault_dir, self._cfg.state_dir, abstained, h_csv, app_dir=self._cfg.app_dir
+        )
         return self._stage2a_eval(work_dir, s2a_cfg, policy=self._policy)
 
     def _call_builder(
@@ -646,7 +658,7 @@ class V5Workflow:
     ) -> V5RunResult:
         self._record(WorkflowState.BLOCKED)
         dec = holdout_receipt.decision if holdout_receipt is not None else winner.receipt.decision
-        _write_host_decision(self._cfg.app_dir, dec, committed_digest, WorkflowState.BLOCKED)
+        _write_host_decision(self._cfg.app_dir, dec, committed_digest, WorkflowState.BLOCKED, review_ledger=ledger)
         blocked = V5RunResult(
             final_state=WorkflowState.BLOCKED, winning_branch=winner.branch_id,
             stage2a_receipt=winner.receipt, holdout_receipt=holdout_receipt, decision=dec,
@@ -663,10 +675,11 @@ class V5Workflow:
             return "brief_render: missing or empty brief after retry"
         return "brief_render: empty brief" if (brief_render is not None and not has_txt) else None
 
-    def _publish_outputs(self, holdout_receipt: Any):
+    def _publish_outputs(self, holdout_receipt: Any, review_ledger: ReviewLedger | None = None):
         out_dir, committed_digest = self._cfg.app_dir / "output", str(holdout_receipt.committed_digest)
         decision_path = _write_host_decision(
-            self._cfg.app_dir, holdout_receipt.decision, committed_digest, WorkflowState.HOST_HOLDOUT_EVAL
+            self._cfg.app_dir, holdout_receipt.decision, committed_digest, WorkflowState.HOST_HOLDOUT_EVAL,
+            review_ledger=review_ledger,
         )
         numbers_path = render_host_numbers(self._cfg.app_dir, holdout_receipt)
         snapshots = snapshot_files([decision_path, numbers_path, out_dir / "host_holdout_receipt.json", out_dir / "scenarios.csv"])
@@ -684,12 +697,19 @@ class V5Workflow:
             brief_render, render_err = render_brief_checked(out_dir, numbers_path)
             if not render_err and not pub_err and not restored:
                 render_err = self._empty_brief_err(out_dir, brief_render, attempt)
-            tok_err = bool(brief_render and (brief_render.get("unmatched_tokens") or brief_render.get("malformed_tokens")))
+            tok_err = bool(
+                brief_render
+                and (
+                    brief_render.get("unmatched_tokens")
+                    or brief_render.get("malformed_tokens")
+                    or brief_render.get("untokenized_numbers")
+                )
+            )
             if not tok_err or pub_err or restored or self._publisher_fn is None:
                 break
         combined_err = pub_err or render_err
         final_st = WorkflowState.BLOCKED if (restored or combined_err) else WorkflowState.PUBLISHED
-        _write_host_decision(self._cfg.app_dir, holdout_receipt.decision, committed_digest, final_st)
+        _write_host_decision(self._cfg.app_dir, holdout_receipt.decision, committed_digest, final_st, review_ledger=review_ledger)
         return numbers_path, restored, combined_err, brief_render, final_st
 
     def _run_holdout_and_publish(self, winner, branch_summary, committed_digest, ledger, meta) -> V5RunResult:
@@ -707,7 +727,7 @@ class V5Workflow:
                 winner, branch_summary, committed_digest, holdout_receipt=ho, ledger=ledger,
                 extras={"critic_error": critic_err, "critic_repair": repair_info},
             )
-        nums, restored, pub_err, brief_render, final_st = self._publish_outputs(ho)
+        nums, restored, pub_err, brief_render, final_st = self._publish_outputs(ho, ledger)
         self._record(final_st)
         res = V5RunResult(
             final_st, winner.branch_id, winner.receipt, ho, ho.decision, ledger, str(nums), tuple(self._transitions)

@@ -162,7 +162,14 @@ def critic_repair_regressed(prev_receipt: Any, next_receipt: Any) -> str | None:
         return f"rolling_n_rows_shrunk:{int(p_n)}->{int(n_n) if n_n is not None else 'none'}"
 
     p_wape, n_wape = _extract_wape_local(prev_r, conservative=True), _extract_wape_local(next_r, conservative=True)
-    p_crps, n_crps = _extract_finite(prev_r, "mean_crps"), _extract_finite(next_r, "mean_crps")
+    p_sc = _extract_finite(prev_r, "equal_group_scaled_crps")
+    n_sc = _extract_finite(next_r, "equal_group_scaled_crps")
+    if p_sc is not None and (n_sc is None or bool(next_r.get("scaled_crps_nonfinite"))):
+        return "rolling_metric_dropped:scaled_crps"
+    if p_sc is not None and n_sc is not None:
+        p_crps, n_crps = p_sc, n_sc
+    else:
+        p_crps, n_crps = _extract_finite(prev_r, "mean_crps"), _extract_finite(next_r, "mean_crps")
     p_cov, n_cov = _extract_finite(prev_r, "coverage_95"), _extract_finite(next_r, "coverage_95")
     for name, pv, nv in (("wape", p_wape, n_wape), ("crps", p_crps, n_crps), ("cov95", p_cov, n_cov)):
         if pv is not None and nv is None:
@@ -211,12 +218,21 @@ def sprint_proper_score(receipt: Any, *, prefer_rolling: bool = False) -> tuple[
 
     rl_rep = _gfield(receipt, "rolling_report") if prefer_rolling else None
     has_rl_score = isinstance(rl_rep, Mapping) and (
-        _extract_finite(rl_rep, "mean_crps") is not None or _extract_wape_local(rl_rep) is not None
+        _extract_finite(rl_rep, "equal_group_scaled_crps") is not None
+        or _extract_finite(rl_rep, "mean_crps") is not None
+        or _extract_wape_local(rl_rep) is not None
     )
     rep = rl_rep if has_rl_score else _gfield(receipt, "train_report")
     if not isinstance(rep, Mapping) or not rep:
         return (inv_fail, conv_fail, n_restrict, float("inf"))
-    crps = _extract_finite(rep, "mean_crps")
+    if bool(rep.get("scaled_crps_nonfinite")) or (
+        "equal_group_scaled_crps" in rep
+        and rep.get("equal_group_scaled_crps") is None
+        and _extract_finite(rep, "mean_crps") is not None
+    ):
+        return (inv_fail, conv_fail, n_restrict, float("inf"))
+    sc_crps = _extract_finite(rep, "equal_group_scaled_crps")
+    crps = sc_crps if (sc_crps is not None and sc_crps >= 0.0) else _extract_finite(rep, "mean_crps")
     wape = _extract_wape_local(rep, conservative=True)
     base = crps if (crps is not None and crps >= 0.0) else (wape if wape is not None else float("inf"))
     if not math.isfinite(base):
@@ -782,6 +798,31 @@ def _extract_step_cost(res: Any) -> float:
     return 0.0
 
 
+def _format_cap_str(cap_s: float) -> str:
+    if cap_s >= 60.0:
+        return f"{cap_s / 60.0:.1f} min ({int(round(cap_s))}s)"
+    return f"{max(1, int(round(cap_s)))}s"
+
+
+def _compute_sprint_cap(s_idx: int, max_sprints: int, rem_now: float | None, reserve_s: float) -> float | None:
+    """Front-load Sprint 1 with ~50% of explore budget (capped at 40 min) so initial build finishes cleanly."""
+    if rem_now is None:
+        return None
+    avail = max(0.05, rem_now - reserve_s)
+    rem_sprints = max(1, max_sprints - s_idx + 1)
+    even = avail / rem_sprints
+    if s_idx == 1:
+        alloc = max(even, 0.50 * avail) if rem_sprints > 1 else avail
+        front = min(2400.0, alloc)
+        return max(0.05, min(rem_now, min(avail, front)))
+    return max(0.05, min(rem_now, even))
+
+
+def _has_manifest_file(work_dir: Path) -> bool:
+    wd = Path(work_dir).resolve()
+    return any(_is_regular_inside(wd, wd / rel) for rel in ("output/manifest.yaml", "output/manifest.yml", "output/manifest.json"))
+
+
 def _compose_sprint_addendum(
     sprint_id: int,
     *,
@@ -791,10 +832,18 @@ def _compose_sprint_addendum(
     directives: Sequence[str],
     pivoted: bool,
     lens: str = "",
+    step_cap_s: float | None = None,
 ) -> str:
+    cap_line = (
+        f"- **HARD SPRINT TIME CAP: {_format_cap_str(step_cap_s)}** (this overrides any longer outer branch deadline above; "
+        "finish calibration, write `output/manifest.yaml`, and exit cleanly BEFORE this cap expires)."
+        if step_cap_s is not None
+        else ""
+    )
     if phase == "finalize_rolling":
         return "\n".join([
             "## v5.3 Final Host OOS Verification Pass",
+            *([cap_line] if cap_line else []),
             f"- The host has unveiled the full pre-holdout observations in `data_collected/` (read `{quickstart_rel}`).",
             "- **DO NOT modify any file under `model/`** (model code is frozen to prevent post-rolling overfitting).",
             "- Preserve your validated `period <= origin` posterior from exploration as `fold_posteriors: {rolling: output/posterior_<id>_rolling.nc}`, "
@@ -804,6 +853,7 @@ def _compose_sprint_addendum(
         ])
     lines = [
         f"## v5.3 Exploration Sprint {sprint_id} (Train-Only Sandbox)",
+        *([cap_line] if cap_line else []),
         *(["- " + lens] if lens else []),
         f"- Read `{quickstart_rel}`" + (f", `{dossier_rel}`" if dossier_rel else "") + ", and `scratch/sprint_memory.md` FIRST.",
         "- Your workspace contains strictly `obs_train` observations; evaluate competing mechanistic hypotheses using "
@@ -912,12 +962,15 @@ def _call_builder_safe(
     cancel_event: threading.Event | None,
     *,
     max_budget_usd: float | None = None,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
     kw: dict[str, Any] = {}
     if _fn_accepts_kwarg(base_fn, "cancel_event"):
         kw["cancel_event"] = cancel_event
     if max_budget_usd is not None and _fn_accepts_kwarg(base_fn, "max_budget_usd"):
         kw["max_budget_usd"] = max(0.01, float(max_budget_usd))
+    if timeout_s is not None and _fn_accepts_kwarg(base_fn, "timeout_s"):
+        kw["timeout_s"] = max(0.05, float(timeout_s))
     raw = base_fn(prompt, work_dir, tag, **kw)
     return dict(raw) if isinstance(raw, Mapping) else {"raw_result": raw}
 
@@ -961,7 +1014,9 @@ def _call_builder_bounded(
             watcher = threading.Thread(target=_watch_parent, daemon=True)
             watcher.start()
     try:
-        res = _call_builder_safe(base_fn, prompt, work_dir, tag, step_ev, max_budget_usd=max_budget_usd)
+        res = _call_builder_safe(
+            base_fn, prompt, work_dir, tag, step_ev, max_budget_usd=max_budget_usd, timeout_s=step_timeout_s
+        )
     finally:
         done_ev.set()
         timer.cancel()
@@ -1103,18 +1158,13 @@ def wrap_sprint_builder(
                 if rem_usd_pre is not None and rem_usd_pre <= 0.0:
                     break
                 _write_sprint_memory(wd, tombstones, history)
+                rem_now = (abs_dl - time.monotonic()) if abs_dl is not None else None
+                step_cap = _compute_sprint_cap(s_idx, max_sprints, rem_now, reserve_s)
                 add = _compose_sprint_addendum(
                     s_idx, phase="explore", quickstart_rel=qs_rel, dossier_rel=dossier_rel,
-                    directives=directives, pivoted=pivoted_prev, lens=lens_s,
+                    directives=directives, pivoted=pivoted_prev, lens=lens_s, step_cap_s=step_cap,
                 )
                 step_tag = f"{tag}__s{s_idx}"
-                rem_now = (abs_dl - time.monotonic()) if abs_dl is not None else None
-                rem_sprints = max(1, max_sprints - s_idx + 1)
-                step_cap = (
-                    max(0.05, min(rem_now, max(0.05, rem_now - reserve_s) / rem_sprints))
-                    if rem_now is not None
-                    else None
-                )
                 step_timed_out = False
                 step_exc_err: str | None = None
                 try:
@@ -1148,8 +1198,60 @@ def wrap_sprint_builder(
                 if bool(step_res.get("self_abstain", False)):
                     break
                 if step_timed_out or step_exc_err:
-                    stagnation_streak += 1
                     reason_s = "sprint_step_timeout" if step_timed_out else f"builder_error:{step_exc_err}"
+                    salvaged_ev: dict[str, Any] | None = None
+                    if _has_manifest_file(wd):
+                        try:
+                            rcpt_tmo = train_eval_fn(wd)
+                            cand_ev = _extract_receipt_summary(s_idx, rcpt_tmo, prefer_rolling=False)
+                            if cand_ev["manifest_ok"]:
+                                salvaged_ev = cand_ev
+                        except Exception:
+                            salvaged_ev = None
+                    if salvaged_ev is not None:
+                        ev = salvaged_ev
+                        cur_rank = ev["rank_tuple"]
+                        improved = best_rank is None or cur_rank < best_rank
+                        if improved:
+                            _snapshot_workspace(wd, best_snap)
+                            best_rank = cur_rank
+                            best_sprint_id = s_idx
+                            has_current_snap = True
+                            stagnation_streak = 0
+                        else:
+                            stagnation_streak += 1
+                        rem_after = (abs_dl - time.monotonic()) if abs_dl is not None else None
+                        rem_usd_a = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
+                        budget_done = (
+                            s_idx >= max_sprints
+                            or (rem_after is not None and rem_after <= reserve_s)
+                            or (rem_usd_a is not None and rem_usd_a <= 0.0)
+                        )
+                        act_s = "STOP" if budget_done else "CONTINUE"
+                        history.append({
+                            "sprint_id": s_idx,
+                            "invariants_ok": ev["invariants_ok"],
+                            "max_rhat": ev["max_rhat"],
+                            "train_wape": (ev["train_report"] or {}).get("pooled_wape"),
+                            "train_crps": (ev["train_report"] or {}).get("mean_crps"),
+                            "train_scaled_crps": (ev["train_report"] or {}).get("equal_group_scaled_crps"),
+                            "train_cov95": (ev["train_report"] or {}).get("coverage_95"),
+                            "proper_score": ev["proper_score"],
+                            "improved": improved,
+                            "salvaged_on_timeout": True,
+                            "action": act_s,
+                            "raw_action": reason_s,
+                            "eval_source": "fuse",
+                            "rationale": f"{reason_s}_salvaged",
+                        })
+                        if budget_done:
+                            break
+                        if not improved and has_current_snap:
+                            _restore_workspace(wd, best_snap)
+                        pivoted_prev = False
+                        directives = ("Previous sprint timed out after producing a scored manifest; refine from the saved best snapshot.",)
+                        continue
+                    stagnation_streak += 1
                     tombstones.append(f"Sprint {s_idx}: {reason_s}")
                     history.append({
                         "sprint_id": s_idx, "invariants_ok": False, "max_rhat": None,
@@ -1307,17 +1409,24 @@ def wrap_sprint_builder(
             need_roll_fold = not (isinstance(r_pre_rep, Mapping) and r_pre_rep.get("independent_out_of_sample") is True)
             rem_s = (abs_dl - time.monotonic()) if abs_dl is not None else None
             rem_usd = (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
-            if need_roll_fold and (rem_s is None or rem_s > 60.0) and (rem_usd is None or rem_usd > 0.0):
+            fin_margin_s = (
+                min(120.0, 0.25 * float(config.branch_deadline_s))
+                if config.branch_deadline_s is not None
+                else 0.0
+            )
+            min_fin_run = 30.0 if (config.branch_deadline_s is None or float(config.branch_deadline_s) >= 180.0) else 0.5
+            fin_cap = (rem_s - fin_margin_s) if rem_s is not None else None
+            if need_roll_fold and (fin_cap is None or fin_cap >= min_fin_run) and (rem_usd is None or rem_usd > 0.0):
                 pre_frozen = _frozen_model_digests(wd)
                 add_fin = _compose_sprint_addendum(
                     len(history) + 1, phase="finalize_rolling", quickstart_rel=qs_rel,
-                    dossier_rel=dossier_rel, directives=(), pivoted=False,
+                    dossier_rel=dossier_rel, directives=(), pivoted=False, step_cap_s=fin_cap,
                 )
                 fin_err: str | None = None
                 fin_tmo = False
                 try:
                     fin_res, fin_tmo = _call_builder_bounded(
-                        base_builder_fn, f"{prompt}\n\n{add_fin}", wd, f"{tag}__finalize", cancel_event, rem_s,
+                        base_builder_fn, f"{prompt}\n\n{add_fin}", wd, f"{tag}__finalize", cancel_event, fin_cap,
                         max_budget_usd=rem_usd,
                     )
                 except Exception as exc:

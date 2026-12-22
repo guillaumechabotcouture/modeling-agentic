@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from v3.adapters._proc import accepts_kwarg, build_cli_path, detect_timeout_reason, stream_popen
+from v3.lib.v5_audit_helpers import lines_have_successful_result, resolve_codex_fallback_usage
 
 DEFAULT_CODEX_MODEL = "gpt-rosalind-astra"
 DEFAULT_CODEX_FALLBACK_MODEL = "gpt-6.2-sol-healthcare"
@@ -304,6 +305,7 @@ def _run_codex_once(
     cmd.append("-")
 
     pre_snap = _snapshot_dir_hashes(Path(cwd)) if use_ro_hash_guard else {}
+    start_wall = time.time()
     t0 = time.monotonic()
     auth_mode = "host_login" if use_host_login else ("api_key" if api_key else "existing_home")
     idle_str = f", idle={idle_timeout_s}s" if idle_timeout_s else ""
@@ -369,12 +371,7 @@ def _run_codex_once(
             ev = json.loads(s)
         except ValueError:
             continue
-        if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
-            u = ev["usage"]
-            in_tok += int(u.get("input_tokens") or 0)
-            cache_tok += int(u.get("cached_input_tokens") or 0)
-            out_tok += int(u.get("output_tokens") or 0)
-        elif ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
+        if ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
             it = ev["item"]
             if it.get("type") == "agent_message" and isinstance(it.get("text"), str):
                 final_text = it["text"]
@@ -384,7 +381,11 @@ def _run_codex_once(
                 if ec is not None and ec != 0:
                     commands_failed += 1
 
-    cost_usd = estimate_openai_cost(model, in_tok, cache_tok, out_tok)
+    in_tok, cache_tok, out_tok, cost_usd = resolve_codex_fallback_usage(
+        lines, (in_tok, cache_tok, out_tok), model=model, prompt=prompt,
+        codex_home=Path(codex_home), timed_out=timed_out, estimate_cost_fn=estimate_openai_cost,
+        min_mtime=start_wall,
+    )
     tmo_reason = detect_timeout_reason(lines, timed_out)
     tmo_tag = f" ({tmo_reason})" if tmo_reason else ""
     print(
@@ -410,6 +411,8 @@ def _run_codex_once(
         "tool_rejections": tool_rejections,
         "read_only_mutations": read_only_mutations,
         "final_text": final_text,
+        "log_path": str(log_path),
+        "result_received": lines_have_successful_result(lines),
     }
     return res, lines
 

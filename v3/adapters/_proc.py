@@ -677,37 +677,9 @@ def _find_pids_with_env_tokens_checked(tokens: Iterable[str] | None) -> tuple[se
         lib = _darwin_libsystem()
         if lib is None:
             return set(), False
-        try:
-            argmax = 1024 * 1024
-            mib_am = (ctypes.c_int * 2)(1, 8)  # CTL_KERN=1, KERN_ARGMAX=8
-            am_val = ctypes.c_int(0)
-            am_sz = ctypes.c_size_t(ctypes.sizeof(am_val))
-            if lib.sysctl(mib_am, 2, ctypes.byref(am_val), ctypes.byref(am_sz), None, 0) == 0 and am_val.value > 0:
-                argmax = min(max(int(am_val.value), 262144), 2 * 1024 * 1024)
-            nbytes_est = lib.proc_listpids(1, 0, None, 0)
-            if nbytes_est <= 0:
-                return set(), False
-            pbuf = (ctypes.c_int32 * (nbytes_est // 4 + 64))()
-            nbytes = lib.proc_listpids(1, 0, pbuf, ctypes.sizeof(pbuf))
-            if nbytes < 0:
-                return set(), False
-            argbuf = ctypes.create_string_buffer(argmax)
-            for i in range(max(0, nbytes // 4)):
-                pid = int(pbuf[i])
-                if pid <= 1 or pid in prot_pids:
-                    continue
-                info = _darwin_bsdinfo(pid, lib=lib)
-                if info is not None and int(info.pbi_status) == 5:
-                    continue
-                mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
-                sz = ctypes.c_size_t(len(argbuf))
-                if lib.sysctl(mib, 3, argbuf, ctypes.byref(sz), None, 0) == 0 and sz.value >= 4:
-                    env_items = _parse_darwin_procargs2_environ(argbuf.raw[: sz.value])
-                    if any(nb in env_items for nb in needles_b):
-                        hits.add(pid)
-            return hits, True
-        except Exception:
-            return set(), False
+        from v3.lib.v5_audit_helpers import darwin_find_pids_with_env_tokens
+
+        return darwin_find_pids_with_env_tokens(lib, prot_pids, needles_b, _darwin_bsdinfo, _parse_darwin_procargs2_environ)
 
     # Other POSIX fallback (never used on Linux or macOS)
     try:
@@ -808,27 +780,24 @@ def reap_tagged_processes_detailed(tokens: Iterable[str], *, grace_s: float = 3.
     t_end = time.monotonic() + max(0.2, float(grace_s))
     live_now: set[int] = set(targets)
     while time.monotonic() < t_end:
-        live_now, ok_step = _refresh_live()
-        insp_ok = insp_ok and ok_step
+        live_now, _ = _refresh_live()
         if not live_now:
             break
         time.sleep(min(0.1, max(0.02, t_end - time.monotonic())))
 
     if live_now:
-        live_now, ok_step = _refresh_live()
-        insp_ok = insp_ok and ok_step
+        live_now, _ = _refresh_live()
         if live_now:
             _signal_targets(live_now, signal.SIGKILL)
             t_kill = time.monotonic() + 2.0
             while time.monotonic() < t_kill:
-                live_now, ok_k = _refresh_live()
-                insp_ok = insp_ok and ok_k
+                live_now, _ = _refresh_live()
                 if not live_now:
                     break
                 time.sleep(0.1)
 
     final_live, ok_final = _refresh_live()
-    insp_ok = insp_ok and ok_final
+    insp_ok = bool(ok_final)
     confirmed_reaped = sorted(p for p in tracked_ids if p not in final_live)
     surviving = sorted(final_live)
     return {

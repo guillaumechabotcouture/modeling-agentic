@@ -49,6 +49,7 @@ from v3.host_ledger import (
     load_sealed_snapshot,
     merge_stage2a_into,
     record_tamper_breach,
+    release_unscored_holdout_look,
     reserve_holdout_look,
     serialize_invariant_states,
     serialize_violations,
@@ -62,6 +63,13 @@ from v3.host_scoring import (
     resolve_train_ppc_window,
     score_predictions,
     summarize_scenarios,
+)
+from v3.lib.v5_audit_helpers import (
+    build_holdout_facts_dict,
+    collect_fit_provenance,
+    digest_mismatch_reason as _digest_mismatch_reason,
+    legacy_holdout_cap_viols,
+    parse_host_runner_argv,
 )
 from v3.schema import ManifestV2, ReviewLedger, SchemaError
 
@@ -104,6 +112,7 @@ class Stage2aEvalConfig:
     fold_key: str | None = None
     self_abstain: bool = False
     forbidden_roots: tuple[str, ...] = ()
+    rolling_forbidden_roots: tuple[str, ...] = ()
     timeout_s: int = 120
     max_ppc_draws: int = 32
     require_fold_posterior: bool = False
@@ -253,10 +262,12 @@ def _pick_draws(draws, max_n):
 # ---------------------------------------------------------------------------
 
 
-def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, False, False)):
+def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, False, False, {}, False)):
     if cfg.obs_rolling_df is None:
         return None, {}, [], False
-    eff_key, fold_audited, draws_distinct = fold_meta
+    eff_key, fold_audited, draws_distinct = fold_meta[0], fold_meta[1], fold_meta[2]
+    fit_meta = fold_meta[3] if len(fold_meta) > 3 else {}
+    fit_exceeds = bool(fold_meta[4]) if len(fold_meta) > 4 else False
     if eff_key is None and cfg.require_fold_posterior:
         viol = Violation(
             FailureCode.UNVERIFIED_REQUIRED_INVARIANT, CheckState.UNVERIFIED, "rolling:fold_key",
@@ -273,25 +284,23 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, 
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
     t_cols = resolve_obs_target_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
-    is_oos = bool(eff_key is not None and fold_audited and draws_distinct)
+    is_oos = bool(eff_key is not None and fold_audited and draws_distinct and not fit_exceeds)
     orig_obs = sliced.observations if cfg.obs_train_df is not None else None
     rep = score_predictions(
         pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol,
         independent_oos=is_oos, origin_obs_df=orig_obs, origin=cfg.origin,
     )
-    r_dict = rep.to_dict()
-    prov_v = apply_rolling_provenance(r_dict, eff_key, cfg.require_fold_posterior, (fold_audited, draws_distinct))
+    r_dict = {**rep.to_dict(), **fit_meta}
+    prov_v = apply_rolling_provenance(
+        r_dict, eff_key, cfg.require_fold_posterior, (fold_audited, draws_distinct), fit_exceeds=fit_exceeds
+    )
     return pred, r_dict, list(rep.violations) + prov_v, True
 
 
-def _run_train_ppc(proxy, manifest, draws, hd, roll_pred, cfg, pol):
+def _run_train_ppc(proxy, manifest, draws, hd, cfg, pol):
     if cfg.obs_train_df is None:
         return None, [], False
-    obs_p = set(cfg.obs_train_df["period"].tolist())
     t_cols = resolve_obs_target_cols(manifest, cfg.obs_train_df, cfg.scored_targets)
-    if roll_pred is not None and not roll_pred.empty and obs_p.issubset(set(roll_pred["period"].tolist())):
-        rep = score_predictions(roll_pred, cfg.obs_train_df, split="train", target_cols=t_cols, policy=pol)
-        return rep, list(rep.violations), True
     ppc_origin, ppc_horizon = resolve_train_ppc_window(cfg.obs_train_df, cfg.origin, cfg.horizon)
     try:
         ppc_data = _slice_host_data(hd, ppc_origin)
@@ -309,8 +318,11 @@ def _run_probes(proxy, manifest, draws, sliced, cfg, pol):
     if not cfg.active_scenario or not cfg.probe_levers:
         return {"ran": False, "levers": {}}, [], False
     p_draws, viols, lever_res, ran_any = _pick_draws(draws, 4), [], {}, False
+    all_lids = tuple(dict.fromkeys(lid for lid, _ in cfg.probe_levers))
     for lid, ucost in cfg.probe_levers:
-        pcfg = ProbeConfig(cfg.origin, int(cfg.horizon), cfg.baseline_scenario, cfg.active_scenario, lid, ucost)
+        pcfg = ProbeConfig(
+            cfg.origin, int(cfg.horizon), cfg.baseline_scenario, cfg.active_scenario, lid, ucost, lever_ids=all_lids
+        )
         try:
             lv = run_perturbation_probes(proxy, manifest, p_draws, sliced, pcfg, pol)
             ran_any = True
@@ -337,9 +349,11 @@ def _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg):
         return {"available": False, "error": str(exc)}, []
     _, cea, c_viols = summarize_scenarios(
         prev_df, manifest, baseline_scenario=cfg.baseline_scenario,
-        discount_rate=cfg.discount_rate, periods_per_year=cfg.periods_per_year, expected_scenarios=scens,
+        discount_rate=cfg.discount_rate, periods_per_year=cfg.periods_per_year,
+        expected_scenarios=scens, origin=cfg.origin,
     )
-    return {**cea, "preview_scenarios": list(scens), "violations": [viol_to_dict(v) for v in c_viols]}, []
+    schema_bv = [v for v in c_viols if v.code == FailureCode.SCHEMA_VALIDATION_ERROR]
+    return {**cea, "preview_scenarios": list(scens), "violations": [viol_to_dict(v) for v in c_viols]}, schema_bv
 
 
 def _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum):
@@ -348,16 +362,32 @@ def _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum):
         if cfg.obs_rolling_df is not None and fold_audit_passed(manifest, post_sum, "rolling"):
             eff_key = "rolling"
         else:
-            return draws, (None, False, False)
+            return draws, (None, False, False, {}, False)
     elif not isinstance(eff_key, str) or not eff_key.strip():
         raise SchemaError(f"fold_key must be a non-empty string, got {eff_key!r}")
     r_draws = load_ensemble_draws(app_root, manifest, max(cfg.max_ppc_draws, 8), fold_key=eff_key)
+    fit_meta, fit_exceeds = collect_fit_provenance(app_root, manifest, eff_key, cfg.origin)
     is_dup = draws_identical(draws, r_draws) or fold_duplicates_full(app_root, manifest, eff_key)
-    return r_draws, (eff_key, fold_audit_passed(manifest, post_sum, eff_key), not is_dup)
+    return r_draws, (eff_key, fold_audit_passed(manifest, post_sum, eff_key), not is_dup, fit_meta, fit_exceeds)
+
+
+def _run_stage2a_smoke(proxy, draws, sliced, cfg):
+    try:
+        smoke_df = proxy.forecast_batch(
+            draws.iloc[:1].reset_index(drop=True), sliced, origin=cfg.origin,
+            horizon=int(cfg.horizon), scenarios=(cfg.baseline_scenario,), seeds=(0,), overrides=None,
+        )
+    except CleanroomError as exc:
+        return [_fail(exc.failure_code, "stage2a:smoke", str(exc))], False
+    if smoke_df.empty:
+        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:smoke", "empty smoke forecast")], False
+    return [], True
 
 
 def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
     proxy = CleanroomForecastProxy(app_root, forbidden_roots=cfg.forbidden_roots, timeout_s=cfg.timeout_s)
+    roll_forb = tuple(dict.fromkeys((*cfg.forbidden_roots, *cfg.rolling_forbidden_roots, str((app_root / "data_collected").resolve()))))
+    roll_proxy = CleanroomForecastProxy(app_root, forbidden_roots=roll_forb, timeout_s=cfg.timeout_s)
     hd = _host_data(cfg.obs_train_df, cfg.driver_dfs, cfg.driver_mode, cfg.allowed_realized_drivers)
     empty_p = {"ran": False, "levers": {}}
     try:
@@ -365,22 +395,13 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
         roll_draws, fold_meta = _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum)
     except Exception as exc:
         return None, {}, empty_p, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:prep", str(exc))], (False, False, False)
-    r_pred, r_dict, vr, ran_r = _run_rolling(proxy, manifest, _pick_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_meta)
-    t_rep, vt, ran_t = _run_train_ppc(proxy, manifest, draws, hd, r_pred, cfg, pol)
+    _, r_dict, vr, ran_r = _run_rolling(roll_proxy, manifest, _pick_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_meta)
+    t_rep, vt, ran_t = _run_train_ppc(proxy, manifest, draws, hd, cfg, pol)
     p_sum, vp, ran_p = _run_probes(proxy, manifest, draws, sliced, cfg, pol)
     viols, ran_cr = vr + vt + vp, ran_r or ran_t or ran_p
     if not ran_cr and cfg.obs_train_df is None and cfg.obs_rolling_df is None and not cfg.probe_levers:
-        try:
-            smoke_df = proxy.forecast_batch(
-                draws.iloc[:1].reset_index(drop=True), sliced, origin=cfg.origin,
-                horizon=int(cfg.horizon), scenarios=(cfg.baseline_scenario,), seeds=(0,), overrides=None,
-            )
-            if smoke_df.empty:
-                viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:smoke", "empty smoke forecast"))
-            else:
-                ran_cr = True
-        except CleanroomError as exc:
-            viols.append(_fail(exc.failure_code, "stage2a:smoke", str(exc)))
+        sv, ran_cr = _run_stage2a_smoke(proxy, draws, sliced, cfg)
+        viols.extend(sv)
     if ran_cr and (cfg.preview_scenarios or cfg.active_scenario):
         cea_prev, cea_bv = _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg)
         if cea_prev is not None:
@@ -469,6 +490,18 @@ def _make_holdout_proxy(ctx: _HoldoutCtx):
     return CleanroomForecastProxy(ctx.app_root, forbidden_roots=forb, timeout_s=ctx.cfg.timeout_s)
 
 
+def _score_holdout_obs(ctx: _HoldoutCtx, scen_df: pd.DataFrame, obs_h: pd.DataFrame | None, sliced: HostData):
+    if obs_h is None:
+        return None, []
+    base_df = scen_df[scen_df["scenario"] == ctx.cfg.baseline_scenario] if "scenario" in scen_df.columns else scen_df
+    t_cols = resolve_obs_target_cols(ctx.manifest, obs_h, ctx.cfg.scored_targets)
+    orig_obs = sliced.observations if ctx.cfg.obs_train_df is not None else None
+    rep = score_predictions(
+        base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol, origin_obs_df=orig_obs, origin=ctx.cfg.origin
+    )
+    return rep, list(rep.violations)
+
+
 def _run_holdout_cr(ctx: _HoldoutCtx):
     viols, _ = audit_all_posteriors(ctx.app_root, ctx.manifest, ctx.pol, ctx.cfg.is_deep)
     obs_h, v_dig = load_sealed_snapshot(
@@ -489,27 +522,38 @@ def _run_holdout_cr(ctx: _HoldoutCtx):
         )
     except CleanroomError as exc:
         return None, None, {}, viols + [_fail(exc.failure_code, "holdout:cleanroom", str(exc))], False, v_dig
-    h_rep = None
-    if obs_h is not None:
-        base_df = scen_df[scen_df["scenario"] == ctx.cfg.baseline_scenario] if "scenario" in scen_df.columns else scen_df
-        t_cols = resolve_obs_target_cols(ctx.manifest, obs_h, ctx.cfg.scored_targets)
-        h_rep = score_predictions(
-            base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol,
-            origin_obs_df=sliced.observations if ctx.cfg.obs_train_df is not None else None, origin=ctx.cfg.origin,
-        )
-        viols.extend(h_rep.violations)
+    except Exception as exc:
+        return None, None, {}, viols + [_fail(FailureCode.CLEANROOM_REPLAY_MISMATCH, "holdout:cleanroom", str(exc))], False, v_dig
+    h_rep, hv = _score_holdout_obs(ctx, scen_df, obs_h, sliced)
     s_df, cea, sv = summarize_scenarios(
         scen_df, ctx.manifest, baseline_scenario=ctx.cfg.baseline_scenario,
-        discount_rate=ctx.cfg.discount_rate, periods_per_year=ctx.cfg.periods_per_year, expected_scenarios=scens,
+        discount_rate=ctx.cfg.discount_rate, periods_per_year=ctx.cfg.periods_per_year,
+        expected_scenarios=scens, origin=ctx.cfg.origin,
     )
-    return h_rep, s_df, cea, viols + sv, True, v_dig
+    return h_rep, s_df, cea, viols + hv + sv, True, v_dig
 
 
-def _recompute_cached(ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: Mapping[str, Any]) -> HostEvalReceipt:
+def _write_receipt_final(
+    app_root: Path, draft: HostEvalReceipt, scen_df: pd.DataFrame | None, *, preserve_receipt: bool = False
+) -> HostEvalReceipt:
+    scen_path, final_sha = write_holdout_outputs(app_root, draft, scen_df, preserve_receipt=preserve_receipt)
+    return HostEvalReceipt(
+        draft.committed_digest, draft.cached_receipt, draft.holdout_looks, draft.holdout_report,
+        scen_path, draft.cea_summary, draft.decision, draft.violations, draft.scenarios_rows,
+        final_sha, draft.policy_information_cutoff,
+    )
+
+
+def _recompute_cached(
+    ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: Mapping[str, Any], *, legacy_replay: bool = False
+) -> HostEvalReceipt:
     base_v = list(deserialize_violations(facts.get("violations", ())))
+    if legacy_replay:
+        base_v.extend(legacy_holdout_cap_viols(facts, ctx.pol))
     base_ist = deserialize_invariant_states(facts.get("invariant_states", {}))
     stored_v, ist = merge_stage2a_into(base_v, base_ist, ctx.cfg.stage2a_receipt)
-    if ledger.get("breach"):
+    breached = bool(ledger.get("breach"))
+    if breached:
         reasons = "; ".join(str(r) for r in ledger.get("breach_reasons", ("prior breach",)))
         stored_v.append(_fail(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:sticky_breach", reasons))
         ist[FailureCode.HOLDOUT_EXPOSURE_BREACH] = CheckState.FAIL
@@ -521,19 +565,14 @@ def _recompute_cached(ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: Mappin
     )
     dec = decide(ctx.pol, ev, stored_v, review_ledger=ctx.cfg.review_ledger)
     rows = tuple(dict(r) for r in facts.get("scenarios_rows", ()))
-    cols = list(facts.get("scenarios_cols", ()))
-    scen_df = pd.DataFrame(rows, columns=cols or None) if rows else None
+    scen_df = pd.DataFrame(rows, columns=list(facts.get("scenarios_cols", ())) or None) if (rows and not breached) else None
     cutoff = facts.get("policy_information_cutoff", ctx.cfg.policy_information_cutoff)
     draft = HostEvalReceipt(
         ctx.digest, True, int(ledger.get("holdout_looks", 1)), dict(facts.get("holdout_report", {})),
         str(facts.get("scenarios_csv_path", "")), dict(facts.get("cea_summary", {})),
         dec, tuple(stored_v), rows, str(facts.get("scenarios_sha256", "")), cutoff,
     )
-    scen_path, final_sha = write_holdout_outputs(ctx.app_root, draft, scen_df)
-    return HostEvalReceipt(
-        ctx.digest, True, int(ledger.get("holdout_looks", 1)), dict(facts.get("holdout_report", {})),
-        scen_path, dict(facts.get("cea_summary", {})), dec, tuple(stored_v), rows, final_sha, cutoff,
-    )
+    return _write_receipt_final(ctx.app_root, draft, scen_df, preserve_receipt=breached)
 
 
 def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> HostEvalReceipt:
@@ -551,36 +590,19 @@ def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> 
         ctx.digest, False, looks, {}, "", {}, decide(ctx.pol, ev, viols, ctx.cfg.review_ledger), tuple(viols),
         policy_information_cutoff=ctx.cfg.policy_information_cutoff,
     )
-    write_holdout_outputs(ctx.app_root, receipt, None)
+    write_holdout_outputs(ctx.app_root, receipt, None, preserve_receipt=True)
     return receipt
 
 
 def _build_holdout_facts(h_rep, cea, scen_info, merged_v, ist, cutoff) -> dict[str, Any]:
-    out_csv, scen_rows, scen_sha, scen_cols = scen_info
-    facts: dict[str, Any] = {
-        "holdout_report": h_rep.to_dict() if h_rep is not None else {}, "cea_summary": cea,
-        "scenarios_csv_path": out_csv, "scenarios_rows": list(scen_rows), "scenarios_cols": list(scen_cols),
-        "scenarios_sha256": scen_sha,
-        "violations": serialize_violations(merged_v), "invariant_states": serialize_invariant_states(ist),
-    }
-    if cutoff is not None:
-        facts["policy_information_cutoff"] = cutoff
-    return facts
-
-
-def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalReceipt:
-    reserve_holdout_look(ctx.ledger_file, ledger, digest=ctx.digest, eval_fingerprint=ctx.eval_fp)
-    h_rep, scen_df, cea, viols, ran_cr, v_dig = _run_holdout_cr(ctx)
-    final_fp = compute_eval_fingerprint({"cfg_fp": ctx.eval_fp}, v_dig)
-    req_inv, has_custom = _req_codes(ctx.manifest)
-    flags = _CheckFlags(True, True, True, ran_cr, holdout_seal_ok=h_rep is not None, unsupported_invariants=has_custom)
-    merged_v, ist = merge_stage2a_into(viols, compute_invariant_states(viols, flags, req_inv), ctx.cfg.stage2a_receipt)
-    ev = ExperimentEvidence(
-        ctx.cfg.claim_ids, ctx.cfg.policy_claim_ids, ctx.digest, ctx.cfg.is_deep,
-        required_invariants=req_inv, invariant_states=ist,
-        has_cross_family_review=ctx.cfg.has_cross_family_review, claim_tier_caps=ctx.cfg.claim_tier_caps,
+    return build_holdout_facts_dict(
+        h_rep, cea, scen_info, serialize_violations(merged_v), serialize_invariant_states(ist), cutoff
     )
-    dec = decide(ctx.pol, ev, merged_v, review_ledger=ctx.cfg.review_ledger)
+
+
+def _commit_scored_look(ctx: _HoldoutCtx, ledger: dict[str, Any], scored: tuple[Any, ...], dec: Any, merged_v, ist) -> HostEvalReceipt:
+    h_rep, scen_df, cea, v_dig = scored
+    final_fp = compute_eval_fingerprint({"cfg_fp": ctx.eval_fp}, v_dig)
     has_scen = scen_df is not None and not scen_df.empty
     scen_rows = tuple(scen_df.to_dict(orient="records")) if has_scen else ()
     scen_cols = tuple(str(c) for c in scen_df.columns) if has_scen else ()
@@ -592,20 +614,42 @@ def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalRec
     draft = HostEvalReceipt(
         ctx.digest, False, 1, facts["holdout_report"], out_csv, cea, dec, tuple(merged_v), scen_rows, scen_sha, cutoff
     )
-    scen_path, final_sha = write_holdout_outputs(ctx.app_root, draft, scen_df)
-    return HostEvalReceipt(
-        ctx.digest, False, 1, facts["holdout_report"], scen_path, cea, dec, tuple(merged_v), scen_rows, final_sha, cutoff
+    return _write_receipt_final(ctx.app_root, draft, scen_df)
+
+
+def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalReceipt:
+    reserve_holdout_look(ctx.ledger_file, ledger, digest=ctx.digest, eval_fingerprint=ctx.eval_fp)
+    h_rep, scen_df, cea, viols, ran_cr, v_dig = _run_holdout_cr(ctx)
+    req_inv, has_custom = _req_codes(ctx.manifest)
+    flags = _CheckFlags(True, True, True, ran_cr, holdout_seal_ok=h_rep is not None, unsupported_invariants=has_custom)
+    merged_v, ist = merge_stage2a_into(viols, compute_invariant_states(viols, flags, req_inv), ctx.cfg.stage2a_receipt)
+    ev = ExperimentEvidence(
+        ctx.cfg.claim_ids, ctx.cfg.policy_claim_ids, ctx.digest, ctx.cfg.is_deep,
+        required_invariants=req_inv, invariant_states=ist,
+        has_cross_family_review=ctx.cfg.has_cross_family_review, claim_tier_caps=ctx.cfg.claim_tier_caps,
     )
+    dec = decide(ctx.pol, ev, merged_v, review_ledger=ctx.cfg.review_ledger)
+    if not ran_cr and h_rep is None and not any(v.code == FailureCode.HOLDOUT_EXPOSURE_BREACH for v in viols):
+        reason = "; ".join(v.detail for v in viols[:3]) or "cleanroom failed before holdout scoring"
+        release_unscored_holdout_look(ctx.ledger_file, ledger, digest=ctx.digest, reason=reason)
+        return HostEvalReceipt(
+            ctx.digest, False, int(ledger.get("holdout_looks", 0)), {}, "", {},
+            dec, tuple(merged_v), (), "", ctx.cfg.policy_information_cutoff,
+        )
+    return _commit_scored_look(ctx, ledger, (h_rep, scen_df, cea, v_dig), dec, merged_v, ist)
 
 
-def _digest_mismatch_reason(digest: str, cfg: HoldoutEvalConfig) -> str | None:
-    if cfg.expected_digest is not None and digest != cfg.expected_digest:
-        return f"digest {digest} != expected_digest {cfg.expected_digest}"
-    if cfg.stage2a_receipt is not None and digest != cfg.stage2a_receipt.committed_digest:
-        return f"digest {digest} != stage2a_receipt.committed_digest {cfg.stage2a_receipt.committed_digest}"
-    if cfg.stage2a_receipt is not None and not cfg.stage2a_receipt.decision.stage2a_unlock_allowed:
-        return "stage2a_receipt did not allow Stage-2b unlock"
-    return None
+def _replay_committed(ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: dict[str, Any]) -> HostEvalReceipt:
+    v_dig = vault_data_digest(
+        ctx.vault_root, obs_holdout_df=ctx.cfg.obs_holdout_df, holdout_csv_path=ctx.cfg.holdout_csv_path
+    )
+    stored_fp = facts.get("eval_fingerprint")
+    if stored_fp == compute_eval_fingerprint({"cfg_fp": ctx.eval_fp}, v_dig):
+        return _recompute_cached(ctx, facts, ledger)
+    leg_cfg = compute_holdout_cfg_fingerprint(ctx.cfg, ctx.pol, legacy_defaults=True)
+    if leg_cfg is not None and stored_fp == compute_eval_fingerprint({"cfg_fp": leg_cfg}, v_dig):
+        return _recompute_cached(ctx, facts, ledger, legacy_replay=True)
+    return _tampered_holdout(ctx, ledger, "eval config/vault changed on replay")
 
 
 def evaluate_sealed_holdout_and_scenarios(
@@ -626,8 +670,7 @@ def evaluate_sealed_holdout_and_scenarios(
         digest = compute_bundle_digest(app_root)
     except SchemaError as exc:
         return _invalid_holdout(FailureCode.SCHEMA_VALIDATION_ERROR, str(exc), config, pol)
-    cfg_fp = compute_holdout_cfg_fingerprint(config, pol)
-    ctx = _HoldoutCtx(app_root, vault_root, ledger_file, manifest, digest, cfg_fp, config, pol)
+    ctx = _HoldoutCtx(app_root, vault_root, ledger_file, manifest, digest, compute_holdout_cfg_fingerprint(config, pol) or "", config, pol)
     with ledger_lock(ledger_file):
         try:
             ledger = load_ledger_strict(ledger_file)
@@ -635,17 +678,12 @@ def evaluate_sealed_holdout_and_scenarios(
             return _invalid_holdout(FailureCode.HOLDOUT_EXPOSURE_BREACH, str(exc), config, pol, digest=digest)
         mismatch = _digest_mismatch_reason(digest, config)
         if mismatch is not None:
-            if int(ledger.get("holdout_looks", 0)) >= 1:
-                return _tampered_holdout(ctx, ledger, mismatch)
-            return _invalid_holdout(FailureCode.FROZEN_INTEGRITY_VIOLATION, mismatch, config, pol, digest=digest)
+            return _tampered_holdout(ctx, ledger, mismatch) if int(ledger.get("holdout_looks", 0)) >= 1 else _invalid_holdout(
+                FailureCode.FROZEN_INTEGRITY_VIOLATION, mismatch, config, pol, digest=digest
+            )
         facts_map = dict(ledger.get("facts", {}))
         if digest in facts_map and ledger.get("status") == "committed":
-            v_dig = vault_data_digest(
-                vault_root, obs_holdout_df=config.obs_holdout_df, holdout_csv_path=config.holdout_csv_path
-            )
-            if facts_map[digest].get("eval_fingerprint") != compute_eval_fingerprint({"cfg_fp": cfg_fp}, v_dig):
-                return _tampered_holdout(ctx, ledger, "eval config/vault changed on replay")
-            return _recompute_cached(ctx, facts_map[digest], ledger)
+            return _replay_committed(ctx, facts_map[digest], ledger)
         if ledger.get("status") == "in_progress":
             return _tampered_holdout(ctx, ledger, "interrupted prior holdout look")
         if int(ledger.get("holdout_looks", 0)) >= 1:
@@ -669,38 +707,10 @@ def _preflight_probes_adapter(app_root, manifest, draws, pol, opts):
     return p_sum, pv
 
 
-def _parse_origin_arg(raw: str | None) -> Any:
-    if raw is None:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        return raw
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint supporting `python -m v3.host_runner preflight <app_dir>`."""
-    parser = argparse.ArgumentParser(prog="v3.host_runner", description="Host evaluation & preflight runner")
-    sub = parser.add_subparsers(dest="command", required=True)
-    pf = sub.add_parser("preflight", help="Validate manifest, digest, posteriors, and optional cleanroom smoke/probes")
-    pf.add_argument("app_dir", help="Visible study workspace directory")
-    pf.add_argument("--smoke", action="store_true", help="Run cleanroom import/interface smoke check")
-    pf.add_argument("--probes", action="store_true", help="Run cleanroom perturbation & conservation probes (no holdout)")
-    pf.add_argument("--origin", default=None, help="Forecast origin for --probes")
-    pf.add_argument("--horizon", type=int, default=None, help="Forecast horizon for --probes")
-    pf.add_argument("--baseline", default="baseline", help="Baseline scenario name for --probes")
-    pf.add_argument("--active", default=None, help="Active scenario name for --probes")
-    pf.add_argument("--standard", action="store_true", help="Use standard (non-deep) ESS floor")
-    pf.add_argument("--timeout", type=int, default=60, help="Cleanroom smoke/probe timeout in seconds")
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args, p_opts = parse_host_runner_argv(argv)
     if args.command == "preflight":
-        p_opts = {
-            "enabled": bool(args.probes),
-            "origin": _parse_origin_arg(args.origin),
-            "horizon": args.horizon,
-            "baseline": args.baseline,
-            "active": args.active,
-        }
         result, rc = run_preflight(
             Path(args.app_dir), smoke=bool(args.smoke), is_deep=not bool(args.standard),
             timeout_s=int(args.timeout), probe_opts=p_opts, probes_fn=_preflight_probes_adapter,

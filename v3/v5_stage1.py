@@ -28,6 +28,14 @@ from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_
 from v3.host_data import parse_period_key
 from v3.host_ledger import hash_bytes, verify_dir_isolation
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
+from v3.lib.v5_audit_helpers import (
+    check_driver_no_target_cols,
+    check_stage1_cli_result as _check_stage1_cli_result,
+    sanitize_visible_sources,
+    scan_visible_for_holdout_leak,
+    strip_proposal_config_for_leak_scan,
+    validate_literature_evidence,
+)
 from v3.schema import SchemaError
 from v3.v5_spec import (
     _no_dup_pairs,
@@ -75,6 +83,10 @@ Write these files with verified empirical observations (do not build models or s
    (>= `rolling_periods`, periods from rolling `origin` covering active-lever launch),
    `driver_mode` (`frozen_at_origin` or `realized_exogenous`), and
    `policy_information_cutoff`.
+5. `data_collected/literature_evidence.csv` (optional structured priors table;
+   `retrieval_note` is sealed host-side): exact columns
+   `parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi`
+   (effect sizes, natural history, unit costs).
 
 Host code deterministically seals temporal splits and scrubs post-origin rows afterward.
 """
@@ -163,8 +175,10 @@ def _req_float_bound(raw: Any, label: str, lo: float, hi: float | None = None) -
 
 
 def _req_regular(path: Path, label: str) -> Path:
-    if path.is_symlink() or not path.is_file():
-        raise SchemaError(f"Mandatory {label} missing or symlinked: {path}")
+    if path.is_symlink():
+        raise SchemaError(f"Symlink forbidden for mandatory {label}: {path}")
+    if not path.is_file():
+        raise SchemaError(f"Mandatory {label} missing: {path}")
     return path
 
 
@@ -284,7 +298,10 @@ def _validate_observations(obs_path: Path, declared_targets: tuple[str, ...] | N
         if df["stratum"].isna().any() or any(not str(x).strip() for x in df["stratum"].tolist()):
             raise SchemaError("observations.csv contains missing or blank stratum values")
         df["stratum"] = df["stratum"].astype(str).str.strip()
-    return df, _validate_obs_targets(df, declared_targets), *_index_obs_periods(df, has_s)
+    targets = _validate_obs_targets(df, declared_targets)
+    keep_cols = ["period"] + (["stratum"] if has_s else []) + list(targets)
+    df = df.loc[:, keep_cols].copy()
+    return df, targets, *_index_obs_periods(df, has_s)
 
 
 def _scrub_driver_frame(csv_p: Path, h_kind: str, h_cmp: Any, allow_future: bool) -> pd.DataFrame:
@@ -309,7 +326,14 @@ def _scrub_driver_frame(csv_p: Path, h_kind: str, h_cmp: Any, allow_future: bool
     return ddf.loc[keep].copy()
 
 
-def _load_and_scrub_drivers(drivers_dir: Path, h_kind: str, h_cmp: Any, driver_mode: str, allowed_drv) -> dict[str, pd.DataFrame]:
+def _load_and_scrub_drivers(
+    drivers_dir: Path,
+    h_kind: str,
+    h_cmp: Any,
+    driver_mode: str,
+    allowed_drv: Any,
+    targets: Sequence[str] = (),
+) -> dict[str, pd.DataFrame]:
     if not drivers_dir.exists():
         return {}
     if drivers_dir.is_symlink() or not drivers_dir.is_dir():
@@ -321,7 +345,9 @@ def _load_and_scrub_drivers(drivers_dir: Path, h_kind: str, h_cmp: Any, driver_m
         if csv_p.is_symlink() or not csv_p.is_file() or not _SAFE_NAME_RE.match(csv_p.stem):
             raise SchemaError(f"Invalid or symlinked driver CSV: {csv_p}")
         allow_future = driver_mode == "realized_exogenous" and (allowed_set is None or csv_p.stem in allowed_set)
-        out[csv_p.stem] = _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future)
+        scrubbed = _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future)
+        check_driver_no_target_cols(csv_p.name, list(scrubbed.columns), targets)
+        out[csv_p.stem] = scrubbed
     return out
 
 
@@ -331,7 +357,9 @@ def _write_csv_hashed(path: Path, df: pd.DataFrame) -> str:
     return hash_bytes(txt.encode("utf-8"))
 
 
-def _write_vault_and_host_spec(state_dir: Path, vault_dir: Path, frames, drivers, spec_doc) -> tuple[Path, dict[str, str]]:
+def _write_vault_and_host_spec(
+    state_dir: Path, vault_dir: Path, frames, drivers, spec_doc, host_sources=None
+) -> tuple[Path, dict[str, str]]:
     vault_dir.mkdir(parents=True, exist_ok=True)
     hs = state_dir / "host_spec"
     _clear_dir_contents_nofollow(hs)
@@ -342,12 +370,16 @@ def _write_vault_and_host_spec(state_dir: Path, vault_dir: Path, frames, drivers
         ("host_obs_rolling_csv", hs / "obs_rolling.csv", frames["rolling"]),
         *((f"driver_{n}_csv", hs / "drivers" / f"{n}.csv", ddf) for n, ddf in sorted(drivers.items())),
     )}
+    if host_sources is not None:
+        hsrc_txt = json.dumps(host_sources, indent=2, sort_keys=True) + "\n"
+        write_text_atomic(vault_dir / "sources_host.json", hsrc_txt)
+        digs["host_sources_json"] = hash_bytes(hsrc_txt.encode("utf-8"))
     sp, txt = hs / "v5_spec.yaml", yaml.safe_dump(dict(spec_doc), sort_keys=False)
     write_text_atomic(sp, txt)
     return sp, {**digs, "v5_spec_yaml": hash_bytes(txt.encode("utf-8"))}
 
 
-def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs) -> dict[str, str]:
+def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs, ev_df: pd.DataFrame | None = None) -> dict[str, str]:
     app_dir.mkdir(parents=True, exist_ok=True)
     dst, tok = app_dir / "data_collected", secrets.token_hex(4)
     stage, bak = app_dir / f".data_collected_stage_{tok}", app_dir / f".data_collected_bak_{tok}"
@@ -356,6 +388,8 @@ def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs)
         digs = {"app_observations_csv": _write_csv_hashed(stage / "observations.csv", vis_df)}
         for name, ddf in sorted(drivers.items()):
             _write_csv_hashed(stage / "drivers" / f"{name}.csv", ddf)
+        if ev_df is not None:
+            digs["literature_evidence_csv"] = _write_csv_hashed(stage / "literature_evidence.csv", ev_df)
         for key, fn, txt in (
             ("sources_json", "sources.json", json.dumps(docs["sources"], indent=2, sort_keys=True) + "\n"),
             ("study_proposal_yaml", "study_proposal.yaml", yaml.safe_dump(docs["sanitized_proposal"], sort_keys=False)),
@@ -412,14 +446,55 @@ def seal_stage1_acquisition(
     frames, split, h_cmp, meta = prepare_stage1_splits(
         obs_df, row_cmps, ord_cmps, p_map, prop, holdout_periods=holdout_periods, rolling_periods=rolling_periods,
     )
-    drivers = _load_and_scrub_drivers(data_root / "drivers", p_kind, h_cmp, prop["driver_mode"], prop["allowed_realized_drivers"])
+    drivers = _load_and_scrub_drivers(
+        data_root / "drivers", p_kind, h_cmp, prop["driver_mode"], prop["allowed_realized_drivers"], targets
+    )
+    ev_df = validate_literature_evidence(data_root / "literature_evidence.csv")
+    visible_sources = sanitize_visible_sources(sources_doc)
     vault_csv = (vault / "holdout.csv").resolve()
-    docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), sources_doc)
-    spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"])
+    docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), visible_sources)
+    vis_texts = {
+        "sources.json": json.dumps(docs["sources"], indent=2, sort_keys=True) + "\n",
+        "study_proposal.yaml": strip_proposal_config_for_leak_scan(docs["sanitized_proposal"]),
+    }
+    scan_visible_for_holdout_leak(frames["holdout"], frames["visible"], targets, vis_texts, drivers, h_cmp, evidence_df=ev_df)
+    spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"], host_sources=sources_doc)
     load_v5_study_bundle(spec_path, app_dir=app, state_dir=state)
-    digests.update(_replace_app_data_atomic(app, frames["visible"], drivers, docs))
+    digests.update(_replace_app_data_atomic(app, frames["visible"], drivers, docs, ev_df=ev_df))
     _write_seal_receipt(state, spec_path, vault_csv, split, {**meta, "targets": list(targets), "n_sources": n_sources}, digests)
     return spec_path
+
+
+def _run_stage1_attempts(
+    instruction: str,
+    acquire_fn: Callable[[str, Path], Mapping[str, Any]],
+    dirs: tuple[Path, Path, Path, Path],
+) -> tuple[Path | None, bool, bool]:
+    staging_dir, app, state, vault = dirs
+    sealed_ok = False
+    purge_on_security = False
+    spec_path: Path | None = None
+    prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
+    for attempt in range(2):
+        try:
+            acquire_fn(prompt, staging_dir)
+        except SchemaError:
+            purge_on_security = True
+            raise
+        try:
+            spec_path = seal_stage1_acquisition(staging_dir, app, state, vault)
+            sealed_ok = True
+            break
+        except SchemaError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            is_sec = any(k in low for k in ("symlink", "already sealed", "physically outside"))
+            if is_sec:
+                purge_on_security = True
+            if attempt or (vault / "holdout.csv").exists() or is_sec:
+                raise
+            prompt = f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\nFix the schema defect in place."
+    return spec_path, sealed_ok, purge_on_security
 
 
 def run_stage1_and_seal(
@@ -449,27 +524,22 @@ def run_stage1_and_seal(
         raise SchemaError("acquire_fn is required when prepared_intake=False")
     staging_dir = state / "stage1_staging"
     _assert_no_symlinks_tree(staging_dir, "stage1_staging")
-    _clear_dir_contents_nofollow(staging_dir)
     (staging_dir / "data_collected").mkdir(parents=True, exist_ok=True)
-    sealed_ok = False
+    sealed_ok = purge_on_security = False
     try:
-        prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
-        for attempt in range(2):
-            acquire_fn(prompt, staging_dir)
-            try:
-                spec_path = seal_stage1_acquisition(staging_dir, app, state, vault)
-                sealed_ok = True
-                break
-            except SchemaError as exc:
-                msg = str(exc)
-                if attempt or (vault / "holdout.csv").exists() or any(k in msg.lower() for k in ("symlink", "sealed", "outside")):
-                    raise
-                prompt = f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\nFix the schema defect in place."
+        spec_path, sealed_ok, purge_on_security = _run_stage1_attempts(instruction, acquire_fn, (staging_dir, app, state, vault))
+    except SchemaError as exc:
+        if any(k in str(exc).lower() for k in ("symlink", "sealed", "outside")):
+            purge_on_security = True
+        raise
     finally:
-        _clear_dir_contents_nofollow(staging_dir)
+        if sealed_ok or purge_on_security:
+            _clear_dir_contents_nofollow(staging_dir)
     if sealed_ok:
         raw = (state / "stage1_seal_receipt.json").read_bytes()
         write_json_atomic(staging_dir / "stage1_seal_receipt.json", {**json.loads(raw), "receipt_sha256": hash_bytes(raw)})
+    if spec_path is None:
+        raise SchemaError("Stage-1 failed to emit v5_spec.yaml")
     return spec_path
 
 
@@ -518,18 +588,18 @@ def make_stage1_acquire_fn(args: Any, vault_dir: Path, state_dir: Path | None = 
             "timeout_s": getattr(args, "stage1_timeout_s", None),
             "extra_env": env,
         }
+        rr: Mapping[str, Any] = {"quiesced": False, "inspection_ok": False}
         try:
             res = _run_stage1_provider_cli(
                 str(args.builder), prompt, model=str(args.builder_model),
                 cwd=staging_dir, cfg_dir=cfg_dir, log_path=log_path, opts=opts,
             )
         finally:
-            reap_tagged_processes_detailed([tok], grace_s=2.0)
+            rr = reap_tagged_processes_detailed([tok], grace_s=2.0)
             for rt_dir in (tmp_dir, cfg_dir):
                 _safe_rmtree_nofollow(rt_dir)
-        if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
-            raise RuntimeError(f"Stage-1 acquisition CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
-        return res
+        ok_q = bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
+        return _check_stage1_cli_result(res, staging_dir, log_path, ok_q=ok_q)
 
     return _acquire
 

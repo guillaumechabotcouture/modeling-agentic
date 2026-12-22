@@ -26,6 +26,7 @@ from v3.lib.dmb_format import (
     parse_wide_scenarios as _parse_wide_scenarios,
     rows_for_split as _rows_for_split,
 )
+from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, render_host_reproduce_source
 from v3.schema import SchemaError
 
 __all__ = ["export_v5_to_dmb"]
@@ -34,46 +35,6 @@ _SCENARIO_HEADER = ("scenario", "target_id", "point", "ci_low", "ci_high", "unit
 _CAL_FIT_HEADER = (
     "split", "target", "n_rows", "wape", "coverage_95", "mean_crps", "persistence_wape", "beats_persistence"
 )
-
-_REPRODUCE_TEMPLATE = '''#!/usr/bin/env python3
-"""Deterministic v5 DMB reproduction verifier (never accesses holdout vaults)."""
-from __future__ import annotations
-
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-APP_DIR = Path(__file__).resolve().parents[1]
-PREFLIGHT_FLAGS = {preflight_flags!r}
-
-
-def _check_regular(path: Path, label: str) -> None:
-    if path.is_symlink() or not path.is_file():
-        raise SystemExit(f"Missing or symlinked {{label}}: {{path}}")
-
-
-def main() -> int:
-    manifest = APP_DIR / "output" / "manifest.yaml"
-    answer = APP_DIR / "output" / "answer.json"
-    scenarios = APP_DIR / "output" / "scenarios.csv"
-    _check_regular(manifest, "manifest.yaml")
-    cmd = [sys.executable, "-m", "v3.host_runner", "preflight", str(APP_DIR), "--smoke", *PREFLIGHT_FLAGS]
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode != 0:
-        raise SystemExit(proc.returncode)
-    _check_regular(answer, "answer.json")
-    _check_regular(scenarios, "scenarios.csv")
-    parsed = json.loads(answer.read_text(encoding="utf-8"))
-    if not isinstance(parsed, dict) or parsed.get("pipeline") != "v5":
-        raise SystemExit("Invalid v5 output/answer.json payload")
-    print(f"[reproduce] ok verdict={{parsed.get('verdict')}} state={{parsed.get('final_state')}}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
 
 
 def _refuse_symlink(path: Path, label: str) -> None:
@@ -187,7 +148,9 @@ def _write_reproduce_py(app_dir: Path, is_deep: bool) -> tuple[Path, str | None]
     model_dir.mkdir(parents=True, exist_ok=True)
     repro_path = model_dir / "reproduce.py"
     _refuse_symlink(repro_path, "model/reproduce.py")
-    write_text_atomic(repro_path, _REPRODUCE_TEMPLATE.format(preflight_flags=[] if is_deep else ["--standard"]))
+    if repro_path.exists() and not is_host_authored_reproduce_py(repro_path, model_dir):
+        raise SchemaError("Refusing to overwrite non-canonical builder-authored model/reproduce.py")
+    write_text_atomic(repro_path, render_host_reproduce_source(is_deep))
     post_digest: str | None = None
     manifest_p = app_dir / "output" / "manifest.yaml"
     if manifest_p.is_file() and not manifest_p.is_symlink():
