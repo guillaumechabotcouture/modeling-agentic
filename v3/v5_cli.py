@@ -27,6 +27,7 @@ from v3.lib.research_builder import (
     extract_critic_findings_json,
     provider_family,
     resolve_v5_dirs,
+    resolve_v5_workflow_tuning,
     safe_log_slug,
 )
 from v3.schema import SchemaError
@@ -84,6 +85,30 @@ def _watch_cancel_token(cancel_event, done_ev, token: str) -> None:
             return
 
 
+def _finalize_builder_result(
+    res: Mapping[str, Any],
+    br_tok: str,
+    cancel_event: threading.Event | None,
+    role_err: tuple[str, type[Exception]],
+) -> dict[str, Any]:
+    if res.get("read_only_mutations"):
+        raise ReadOnlyMutationError(f"Read-only {role_err[0]} mutated workspace files: {res['read_only_mutations'][:5]}")
+    from v3.adapters._proc import reap_tagged_processes_detailed
+
+    is_can = cancel_event is not None and cancel_event.is_set()
+    rr = reap_tagged_processes_detailed([br_tok], grace_s=2.0 if is_can else 1.0)
+    ok_q = bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
+    if is_can:
+        return {**res, "cancelled": True, "reap_quiesced": ok_q}
+    if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
+        err = role_err[1](f"{role_err[0]} CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
+        setattr(err, "reap_quiesced", ok_q)
+        raw_c = res.get("cost_usd") if res.get("cost_usd") is not None else res.get("est_cost_usd")
+        setattr(err, "cost_usd", float(raw_c) if isinstance(raw_c, (int, float)) and not isinstance(raw_c, bool) else 0.0)
+        raise err
+    return {**res, "reap_quiesced": ok_q}
+
+
 def _run_cancellable_builder(
     args_or_prov: Any,
     full_prompt: str,
@@ -109,21 +134,17 @@ def _run_cancellable_builder(
         watcher.start()
     try:
         res = _run_provider_cli(prov, full_prompt, model=model, cwd=work_dir, cfg_dir=cfg_dir, log_path=log_path, opts=run_opts)
+    except Exception as exc:
+        from v3.adapters._proc import reap_tagged_processes_detailed
+
+        rr = reap_tagged_processes_detailed([br_tok], grace_s=2.0)
+        setattr(exc, "reap_quiesced", bool(rr.get("quiesced")) and bool(rr.get("inspection_ok")))
+        raise
     finally:
         done_ev.set()
         if watcher is not None:
             watcher.join(timeout=0.5)
-    if res.get("read_only_mutations"):
-        raise ReadOnlyMutationError(f"Read-only {role_err[0]} mutated workspace files: {res['read_only_mutations'][:5]}")
-    if cancel_event is not None and cancel_event.is_set():
-        from v3.adapters._proc import reap_tagged_processes_detailed
-
-        rr = reap_tagged_processes_detailed([br_tok], grace_s=2.0)
-        ok_q = bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
-        return {**res, "cancelled": True, "reap_quiesced": ok_q}
-    if int(res.get("rc", 1)) != 0 or bool(res.get("timed_out", False)):
-        raise role_err[1](f"{role_err[0]} CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
-    return {**res, "reap_quiesced": True}
+    return _finalize_builder_result(res, br_tok, cancel_event, role_err)
 
 
 def _make_ro_runner(args: Any, instruction: str, state_dir: Path, log_dir: Path) -> Any:
@@ -131,10 +152,11 @@ def _make_ro_runner(args: Any, instruction: str, state_dir: Path, log_dir: Path)
 
     def _ro(key: str, raw_tag: str, prompt: str, work_dir: Path, role: str, cancel_event: Any = None) -> dict[str, Any]:
         slug = safe_log_slug(raw_tag)
-        sub = f"{key}_{slug}" if key == "advisory" else key
+        is_aux = key not in ("critic", "critic_closure")
+        sub = f"{key}_{slug}" if is_aux else key
         tmp_dir = tmp_root / sub
         tmp_dir.mkdir(parents=True, exist_ok=True)
-        lpath = (advisory_log_root(log_dir, state_dir, work_dir) if key == "advisory" else log_dir) / f"v5_{key}_{slug}.jsonl"
+        lpath = (advisory_log_root(log_dir, state_dir, work_dir) if is_aux else log_dir) / f"v5_{key}_{slug}.jsonl"
         lpath.parent.mkdir(parents=True, exist_ok=True)
         c_opts = {
             "read_only": True, "idle_timeout_s": args.idle_timeout,
@@ -150,33 +172,129 @@ def _make_ro_runner(args: Any, instruction: str, state_dir: Path, log_dir: Path)
     return _ro
 
 
-def _wrap_harness_builder(args: Any, raw_builder: Any, ro_fn: Any, par_n: int) -> Any:
-    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain")
-    if harness == "plain":
-        return raw_builder
-    from v3.lib.research_builder import wrap_builder_fn
+def _make_sprint_evals(spec: Any, state_dir: Path, vault_dir: Path | None) -> tuple[Any, Any]:
+    import dataclasses
+    from v3.host_runner import evaluate_stage2a_bundle
 
-    return wrap_builder_fn(
-        raw_builder, harness=harness, parallel_branches=par_n,
-        advisory_fn=lambda p, wd, t, *, cancel_event=None: ro_fn("advisory", t, p, wd, "Advisory", cancel_event),
+    s2a_base = getattr(spec, "stage2a_config", None) if spec is not None else None
+    if s2a_base is None or not dataclasses.is_dataclass(s2a_base):
+        return None, None
+    forb = [str((state_dir / "holdout_ledger.json").resolve())]
+    if vault_dir is not None:
+        forb.append(str(vault_dir.resolve()))
+    h_csv = getattr(getattr(spec, "holdout_config", None), "holdout_csv_path", None)
+    if h_csv is not None:
+        forb.append(str(Path(h_csv).resolve()))
+    base_forb = tuple(dict.fromkeys((*(getattr(s2a_base, "forbidden_roots", ()) or ()), *forb)))
+    pol = getattr(spec, "policy", None)
+    t_cfg = dataclasses.replace(
+        s2a_base, obs_rolling_df=None, fold_key=None, require_fold_posterior=False, forbidden_roots=base_forb
+    )
+    has_roll = getattr(s2a_base, "obs_rolling_df", None) is not None
+    r_cfg = dataclasses.replace(s2a_base, forbidden_roots=base_forb) if has_roll else None
+    return (
+        lambda wd: evaluate_stage2a_bundle(wd, t_cfg, policy=pol),
+        (lambda wd: evaluate_stage2a_bundle(wd, r_cfg, policy=pol)) if r_cfg is not None else None,
     )
 
 
-def make_cli_agents(args: Any, instruction: str, log_dir: Path, state_dir: Path) -> tuple[Any, Any, Any, Any]:
+def _make_sprint_llm(args: Any, state_dir: Path) -> Any:
+    if str(getattr(args, "v5_sprint_evaluator", "none") or "none").strip().lower() != "llm":
+        return None
+    from v3.adapters.openai_api import run_openai_api
+
+    ro_cwd = state_dir / "sprints" / "_eval_ro_cwd"
+    ro_cwd.mkdir(parents=True, exist_ok=True)
+
+    def _eval_llm(
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        schema: dict[str, Any],
+        log_path: Path | None,
+        cancel_event: Any = None,
+        max_budget_usd: float | None = None,
+    ) -> dict[str, Any]:
+        cap = 0.50 if max_budget_usd is None else min(0.50, max(0.01, float(max_budget_usd)))
+        return run_openai_api(
+            user_prompt,
+            model=str(getattr(args, "critic_model", "") or ""),
+            fallback_model=getattr(args, "critic_fallback_model", None) or None,
+            cwd=ro_cwd,
+            log_path=log_path or (state_dir / "sprints" / "evaluator.jsonl"),
+            read_only=True, enable_tools=False, max_turns=1, response_format=schema,
+            system_prompt=system_prompt,
+            idle_timeout_s=min(float(getattr(args, "idle_timeout", 180) or 180), 180.0),
+            max_budget_usd=cap, cancel_event=cancel_event,
+        )
+
+    return _eval_llm
+
+
+def _wrap_harness_builder(
+    args: Any,
+    raw_builder: Any,
+    par_n: int,
+    state_dir: Path,
+    *,
+    spec: Any = None,
+    vault_dir: Path | None = None,
+) -> Any:
+    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain").strip().lower()
+    if harness == "plain":
+        return raw_builder
+    if harness == "sprint":
+        from v3.lib.sprint_coordinator import build_sprint_config, wrap_sprint_builder
+
+        t_eval, r_eval = _make_sprint_evals(spec, state_dir, vault_dir)
+        scfg = build_sprint_config(args, spec, state_dir=state_dir, parallel_branches=par_n)
+        return wrap_sprint_builder(
+            raw_builder, config=scfg, train_eval_fn=t_eval, rolling_eval_fn=r_eval,
+            evaluator_llm_fn=_make_sprint_llm(args, state_dir),
+        )
+    from v3.lib.research_builder import wrap_builder_fn
+
+    return wrap_builder_fn(raw_builder, harness=harness, parallel_branches=par_n)
+
+
+def _make_raw_builder(
+    args: Any, instruction: str, log_dir: Path, state_dir: Path, b_base: Mapping[str, Any], par_n: int
+) -> Any:
+    sessions_root, tmp_root = state_dir / "cli_sessions", state_dir / "tmp"
+
+    def _raw_builder(
+        prompt: str, work_dir: Path, tag: str, *, cancel_event: Any = None, max_budget_usd: float | None = None
+    ) -> dict[str, Any]:
+        safe_tag, base = safe_log_slug(tag), safe_log_slug(tag.split(":", 1)[0])
+        cap = b_base["max_budget_usd"]
+        if max_budget_usd is not None:
+            cap = float(max_budget_usd) if cap is None else min(float(cap), float(max_budget_usd))
+        opts = {**b_base, "max_budget_usd": cap, "extra_env": branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
+        return _run_cancellable_builder(
+            args, f"{instruction}\n\n{prompt}", work_dir,
+            (sessions_root / f"builder_{base}", log_dir / f"v5_builder_{safe_tag}.jsonl"), opts, cancel_event,
+        )
+
+    return _raw_builder
+
+
+def make_cli_agents(
+    args: Any,
+    instruction: str,
+    log_dir: Path,
+    state_dir: Path,
+    *,
+    spec: Any = None,
+    vault_dir: Path | None = None,
+) -> tuple[Any, Any, Any, Any]:
     """Build real subprocess CLI builder, critic, publisher, and critic-closure callbacks with isolated env."""
     log_dir.mkdir(parents=True, exist_ok=True)
     sessions_root, tmp_root = state_dir / "cli_sessions", state_dir / "tmp"
     par_n = max(1, int(getattr(args, "v5_parallel_branches", 1) or 1))
     b_base = {"read_only": False, "idle_timeout_s": args.idle_timeout, "max_budget_usd": args.max_budget_usd}
     ro_fn = _make_ro_runner(args, instruction, state_dir, log_dir)
-
-    def _raw_builder(prompt: str, work_dir: Path, tag: str, *, cancel_event: threading.Event | None = None) -> dict[str, Any]:
-        safe_tag, base = safe_log_slug(tag), safe_log_slug(tag.split(":", 1)[0])
-        paths = (sessions_root / f"builder_{base}", log_dir / f"v5_builder_{safe_tag}.jsonl")
-        opts = {**b_base, "extra_env": branch_env(tmp_root, f"builder_{base}", parallel_branches=par_n)}
-        return _run_cancellable_builder(args, f"{instruction}\n\n{prompt}", work_dir, paths, opts, cancel_event)
-
-    builder_fn = _wrap_harness_builder(args, _raw_builder, ro_fn, par_n)
+    raw_b = _make_raw_builder(args, instruction, log_dir, state_dir, b_base, par_n)
+    builder_fn = _wrap_harness_builder(args, raw_b, par_n, state_dir, spec=spec, vault_dir=vault_dir)
 
     def critic_fn(prompt: str, work_dir: Path, committed_digest: str) -> list[dict[str, Any]]:
         return extract_critic_findings_json(str(ro_fn("critic", committed_digest, prompt, work_dir, "Critic").get("final_text", "")))
@@ -204,21 +322,24 @@ def _make_workflow_config(
     from v3.v5_workflow import V5WorkflowConfig
 
     app_dir, state_dir, vault_dir = dirs
-
-    def _opt(attr: str, fallback: Any) -> Any:
-        return fallback if (val := getattr(args, attr, None)) is None else val
-
-    spec_cr = 1 if spec.max_critic_repair_rounds is None else spec.max_critic_repair_rounds
+    tuning = resolve_v5_workflow_tuning(args, spec)
     return V5WorkflowConfig(
         app_dir=app_dir, state_dir=state_dir, vault_dir=vault_dir,
         stage2a_config=spec.stage2a_config, holdout_config=spec.holdout_config,
-        max_repair_rounds=int(getattr(args, "max_cal_repairs", 2)), parallel_branches=int(args.v5_parallel_branches),
+        max_repair_rounds=tuning["max_repair_rounds"], parallel_branches=int(args.v5_parallel_branches),
         builder_family=provider_family(args.builder), critic_family=provider_family(args.critic), is_deep=is_deep,
-        max_critic_repair_rounds=int(_opt("v5_max_critic_repairs", spec_cr)),
-        branch_deadline_s=_opt("v5_branch_deadline", spec.branch_deadline_s),
-        post_unlock_grace_s=_opt("v5_post_unlock_grace", spec.post_unlock_grace_s),
-        critic_repair_deadline_s=_opt("v5_critic_repair_deadline", spec.critic_repair_deadline_s),
+        max_critic_repair_rounds=tuning["max_critic_repair_rounds"],
+        branch_deadline_s=tuning["branch_deadline_s"],
+        post_unlock_grace_s=tuning["post_unlock_grace_s"],
+        critic_repair_deadline_s=tuning["critic_repair_deadline_s"],
     )
+
+
+def _build_agents_compat(args: Any, instr: str, log_dir: Path, state_dir: Path, spec: Any, vault_dir: Path) -> tuple[Any, ...]:
+    from v3.adapters._proc import accepts_kwarg
+
+    kw = {"spec": spec, "vault_dir": vault_dir} if accepts_kwarg(make_cli_agents, "spec") else {}
+    return (*make_cli_agents(args, instr, log_dir, state_dir, **kw), None)[:4]
 
 
 def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: str | None = None) -> int:
@@ -241,7 +362,9 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
         d.mkdir(parents=True, exist_ok=True)
     from v3.v5_workflow import V5Workflow, WorkflowState
 
-    builder_fn, critic_fn, publisher_fn, critic_closure_fn = (*make_cli_agents(args, instr, log_dir, state_dir), None)[:4]
+    builder_fn, critic_fn, publisher_fn, critic_closure_fn = _build_agents_compat(
+        args, instr, log_dir, state_dir, spec, vault_dir
+    )
     wf_cfg = _make_workflow_config(args, spec, (app_dir, state_dir, vault_dir), is_deep)
     res = V5Workflow(
         wf_cfg, builder_fn=builder_fn, critic_fn=critic_fn, publisher_fn=publisher_fn,

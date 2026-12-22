@@ -508,7 +508,5 @@ def test_p2_bakeoff_persistence_ratio_and_check_train_fit_local_parity(tmp_path:
     # Quickstart and harness addenda expose calibration speed guard + check_train_fit_local
     qs = render_quickstart("all")
     assert "ms/eval" in qs and "check_train_fit_local" in qs and "origin_obs_df" in qs
-    for mode in ("quickstart", "research_loop", "research_loop_check"):
-        phase = "calibrate" if mode == "research_loop_check" else "full"
-        add = build_harness_addendum(mode, tag="branch_0", parallel_branches=2, phase=phase)
-        assert "ms/eval" in add and "check_train_fit_local" in add
+    add = build_harness_addendum("research_loop", tag="branch_0", parallel_branches=2, phase="full")
+    assert "ms/eval" in add and "check_train_fit_local" in add

@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from v3.adapters._proc import _terminate_pg, build_cli_path, redact_secrets
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, _snapshot_dir_hashes, estimate_openai_cost
+from v3.lib.sprint_evaluator import build_openai_request_body
 
 __all__ = ["DEFAULT_OPENAI_API_MODEL", "DEFAULT_OPENAI_BASE_URL", "run_openai_api"]
 
@@ -62,6 +63,7 @@ _ALLOWED_KWARGS = frozenset({
     "fallback_model", "cfg_dir", "idle_timeout_s", "max_budget_usd", "max_turns", "timeout_s",
     "reasoning_effort", "max_completion_tokens", "api_style", "max_transient_retries",
     "backoff_schedule_s", "cancel_event", "urlopen_fn", "sleep_fn",
+    "enable_tools", "response_format", "system_prompt",
 })
 
 
@@ -114,6 +116,9 @@ def _parse_extra_tuning(env: Mapping[str, str], kwargs: Mapping[str, Any]) -> di
     return {
         "reasoning_effort": effort, "max_completion_tokens": max_ct, "api_style": style,
         "max_transient_retries": retries, "backoff_schedule_s": sched,
+        "enable_tools": bool(kwargs.get("enable_tools", True)),
+        "response_format": kwargs.get("response_format"),
+        "system_prompt": kwargs.get("system_prompt"),
     }
 
 
@@ -281,15 +286,12 @@ def _retry_delay(attempt: int, schedule: tuple[float, ...], headers: Any = None)
 def _build_request_body(
     style: str, model: str, conv: list[dict[str, Any]], cfg: SimpleNamespace
 ) -> tuple[str, dict[str, Any]]:
-    is_resp = style == "responses"
-    tool_def = {"name": "run_bash", "description": _TOOL_DESC, "parameters": _TOOL_PARAMS}
-    tool = {"type": "function", **tool_def} if is_resp else {"type": "function", "function": tool_def}
-    payload: dict[str, Any] = {"model": model, "tools": [tool], ("input" if is_resp else "messages"): conv}
-    if cfg.reasoning_effort:
-        payload["reasoning" if is_resp else "reasoning_effort"] = {"effort": cfg.reasoning_effort} if is_resp else cfg.reasoning_effort
-    if cfg.max_completion_tokens is not None:
-        payload["max_output_tokens" if is_resp else "max_completion_tokens"] = cfg.max_completion_tokens
-    return f"{cfg.base_url}/{'responses' if is_resp else 'chat/completions'}", payload
+    tool_spec = {"name": "run_bash", "description": _TOOL_DESC, "parameters": _TOOL_PARAMS}
+    return build_openai_request_body(
+        style, model, conv, base_url=cfg.base_url, enable_tools=cfg.enable_tools, tool_spec=tool_spec,
+        response_format=cfg.response_format, reasoning_effort=cfg.reasoning_effort,
+        max_completion_tokens=cfg.max_completion_tokens,
+    )
 
 
 def _post_once(
@@ -582,6 +584,10 @@ def _process_parsed_turn(
             cfg.env,
         )
         return True
+    if parsed.tool_calls and not cfg.enable_tools:
+        st.rc, st.stop_reason, st.final_text = 1, "tools_disabled_violation", ""
+        _write_event(lf, {"type": "error", "subtype": "tools_disabled_violation"}, cfg.env)
+        return True
     if not parsed.tool_calls:
         st.final_text, st.rc, st.stop_reason = parsed.text, 0, "completed"
         return True
@@ -612,10 +618,8 @@ def _pre_turn_stop(cfg: SimpleNamespace, st: _RunState) -> bool:
 
 def _run_agent_loop(prompt: str, cfg: SimpleNamespace, st: _RunState, lf: Any) -> None:
     style = _select_api_style(st.model, cfg.api_style)
-    conv: list[dict[str, Any]] = [
-        {"role": "system", "content": _system_prompt(cfg.cwd, cfg.read_only)},
-        {"role": "user", "content": prompt},
-    ]
+    sys_msg = str(cfg.system_prompt) if cfg.system_prompt else _system_prompt(cfg.cwd, cfg.read_only)
+    conv: list[dict[str, Any]] = [{"role": "system", "content": sys_msg}, {"role": "user", "content": prompt}]
     while st.turns < cfg.max_turns:
         if _pre_turn_stop(cfg, st):
             return

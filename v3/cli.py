@@ -258,6 +258,8 @@ def _set_orchestrator_process_name(name: str = "v3-orch") -> bool:
 
 
 def _validate_v4_only_args(args: Any, ap: argparse.ArgumentParser) -> None:
+    if args.max_cal_repairs is None:
+        args.max_cal_repairs = 4
     if "openai_api" in (args.builder, args.critic):
         ap.error("--builder/--critic 'openai_api' is only supported with --pipeline v5")
     if args.local_data_exclude_regex:
@@ -273,20 +275,21 @@ def main(argv: list[str] | None = None) -> int:
     pre_args, _ = pre.parse_known_args(argv)
     loaded_env = load_dotenv_files(pre_args.env_file)
 
+    env = os.environ.get
     ap = argparse.ArgumentParser(description="Run modeling-agentic v3 autonomous multi-model scientist pipeline")
     ap.add_argument("--check", action="store_true", help="Run a zero-dollar pre-flight environment & CLI check and exit")
     ap.add_argument("--env-file", action="append", default=[], help="Optional .env file(s) with API keys / model defaults")
     ap.add_argument("--instruction-file", help="Path to commission / task instruction markdown file (required unless --check)")
-    ap.add_argument("--app-dir", default=os.environ.get("V3_APP_DIR", "/app"), help="Workspace root directory")
+    ap.add_argument("--app-dir", default=env("V3_APP_DIR", "/app"), help="Workspace root directory")
     ap.add_argument("--log-dir", default="", help="Directory for stage logs and run metadata (default: <app-dir>/v3_logs)")
     ap.add_argument("--state-dir", type=Path, help="Private directory outside workspace and logs for resume checkpoints")
     ap.add_argument("--resume-from", choices=CHECKPOINTS)
     ap.add_argument("--prepared-intake", action="store_true", help="Use staged inputs and seal them before any agent access")
-    ap.add_argument("--builder", choices=_PROVIDER_CHOICES, default=os.environ.get("V3_BUILDER", "claude"))
-    ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
-    ap.add_argument("--critic", choices=_PROVIDER_CHOICES, default=os.environ.get("V3_CRITIC", "codex"))
-    ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
-    ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
+    ap.add_argument("--builder", choices=_PROVIDER_CHOICES, default=env("V3_BUILDER", "claude"))
+    ap.add_argument("--builder-model", default=env("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
+    ap.add_argument("--critic", choices=_PROVIDER_CHOICES, default=env("V3_CRITIC", "codex"))
+    ap.add_argument("--critic-model", default=env("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
+    ap.add_argument("--critic-fallback-model", default=env("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     cons_grp = ap.add_mutually_exclusive_group()
     cons_grp.add_argument("--consortium-boxloop", dest="consortium_boxloop", action="store_true", default=None)
@@ -302,9 +305,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-after", choices=STOP_AFTER_POINTS, default=None, help="Stop cleanly after a pipeline phase (holdout remains sealed)")
     ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto")
     ap.add_argument("--compute-cap-core-hours", type=float, default=None)
-    ap.add_argument("--max-cal-repairs", type=int, default=4)
+    ap.add_argument("--max-cal-repairs", type=int, default=None)
     ap.add_argument("--max-verify-repairs", type=int, default=3)
-    ap.add_argument("--idle-timeout", type=int, default=int(os.environ.get("V3_IDLE_TIMEOUT_S", "480")))
+    ap.add_argument("--idle-timeout", type=int, default=int(env("V3_IDLE_TIMEOUT_S", "480")))
     ap.add_argument("--run-deadline", type=int, default=_env_int("V3_RUN_DEADLINE_S"))
     ap.add_argument("--max-budget-usd", type=float, default=None)
     ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
@@ -316,9 +319,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pre-access-holdout-seal", type=Path, default=None, help="Optional YAML/JSON holdout_seal spec applied by host BEFORE Stage 1 agent access")
     ap.add_argument("--intervention-contract", type=Path, default=None, help="Optional shared intervention_contract.yaml defining common eligibility, costing, and study phase")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
-    ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
+    ap.add_argument("--repro-timeout", type=int, default=int(env("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
-    ap.add_argument("--launcher", default=os.environ.get("MA_LAUNCHER", ""), help="Optional launcher identifier for run metadata")
+    ap.add_argument("--launcher", default=env("MA_LAUNCHER", ""), help="Optional launcher identifier for run metadata")
     ap.add_argument("--allow-unverified-exit0", action="store_true", help="Exit 0 even if final verification fails")
     add_v5_cli_args(ap)
     args = ap.parse_args(argv)
@@ -443,13 +446,10 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     status = str(meta.get("status") or "")
-    if status == "consortium_execution_failed":
-        return 1
-    return (
-        0
-        if (meta.get("verify_ok") or status in ("stopped_after_intake", "stopped_after_consortium") or args.allow_unverified_exit0)
-        else 1
+    ok_exit = status != "consortium_execution_failed" and (
+        meta.get("verify_ok") or status in ("stopped_after_intake", "stopped_after_consortium") or args.allow_unverified_exit0
     )
+    return 0 if ok_exit else 1
 
 
 if __name__ == "__main__":
