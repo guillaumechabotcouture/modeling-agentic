@@ -42,6 +42,7 @@ from v3.lib.v5_audit_helpers import (
     check_ledger_fields_unopened as _check_ledger_fields_unopened,
     has_valid_holdout_receipt_on_disk,
     release_unscored_look as _release_unscored_look,
+    sanitize_public_holdout_receipt,
 )
 from v3.schema import ClosureEvent, ReviewFinding, ReviewLedger, SchemaError
 
@@ -396,10 +397,10 @@ def write_holdout_outputs(
         write_text_atomic(sp, csv_text)
         scen_path, scen_sha = str(sp), hash_bytes(csv_text.encode("utf-8"))
     if not keep_existing:
-        r_dict = receipt.to_dict()
-        if scen_path:
-            r_dict["scenarios_csv_path"], r_dict["scenarios_sha256"] = scen_path, scen_sha
-        write_json_atomic(out_dir / "host_holdout_receipt.json", r_dict)
+        write_json_atomic(
+            out_dir / "host_holdout_receipt.json",
+            sanitize_public_holdout_receipt(receipt.to_dict(), scen_path, scen_sha),
+        )
     write_json_atomic(out_dir / "host_decision.json", decision_to_dict(receipt.decision))
     return scen_path, scen_sha
 

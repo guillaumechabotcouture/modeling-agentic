@@ -27,6 +27,7 @@ import yaml
 from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
 from v3.host_data import parse_period_key
 from v3.host_ledger import hash_bytes, verify_dir_isolation
+from v3.lib.dmb_format import build_stage1_data_manifest
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
 from v3.lib.v5_audit_helpers import (
     check_driver_no_target_cols,
@@ -386,11 +387,16 @@ def _replace_app_data_atomic(app_dir: Path, vis_df: pd.DataFrame, drivers, docs,
     stage.mkdir(parents=True, exist_ok=True)
     try:
         digs = {"app_observations_csv": _write_csv_hashed(stage / "observations.csv", vis_df)}
+        m_recs = [("observations.csv", digs["app_observations_csv"], "Visible empirical observations series")]
         for name, ddf in sorted(drivers.items()):
-            _write_csv_hashed(stage / "drivers" / f"{name}.csv", ddf)
+            d_sha = _write_csv_hashed(stage / "drivers" / f"{name}.csv", ddf)
+            m_recs.append((f"drivers/{name}.csv", d_sha, f"Exogenous driver series ({name})"))
         if ev_df is not None:
             digs["literature_evidence_csv"] = _write_csv_hashed(stage / "literature_evidence.csv", ev_df)
+            m_recs.append(("literature_evidence.csv", digs["literature_evidence_csv"], "Structured literature evidence"))
+        d_man_txt = json.dumps(build_stage1_data_manifest(m_recs, docs["sources"], ev_df=ev_df), indent=2, sort_keys=True) + "\n"
         for key, fn, txt in (
+            ("data_manifest_json", "manifest.json", d_man_txt),
             ("sources_json", "sources.json", json.dumps(docs["sources"], indent=2, sort_keys=True) + "\n"),
             ("study_proposal_yaml", "study_proposal.yaml", yaml.safe_dump(docs["sanitized_proposal"], sort_keys=False)),
         ):

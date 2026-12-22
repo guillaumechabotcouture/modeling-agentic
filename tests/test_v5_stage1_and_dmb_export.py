@@ -501,33 +501,36 @@ def test_stage1_to_real_v5_workflow_and_dmb_export_published(tmp_path: Path) -> 
     assert answer["scenarios"]["arm_a"]["cases"]["point"] is not None
     assert "R:decision:verdict" in answer["host_numbers"]
 
-    # Verify output/calibration_fit.csv
+    # Verify output/calibration_fit.csv (per-observation DMB contract, Issue #605) + output/calibration.json (aggregates)
     with (app_dir / "output" / "calibration_fit.csv").open("r", encoding="utf-8", newline="") as fh:
         cal_rows = list(csv.DictReader(fh))
         cal_cols = list(cal_rows[0].keys())
     assert cal_cols == [
-        "split", "target", "n_rows", "wape", "coverage_95", "mean_crps", "persistence_wape", "beats_persistence"
+        "split", "period", "stratum", "metric", "observed", "modeled", "ci_low", "ci_high"
     ]
-    splits_seen = {(r["split"], r["target"]) for r in cal_rows}
-    for req_pair in (("train", "cases"), ("train", "overall"), ("rolling", "cases"), ("holdout", "cases"), ("holdout", "overall")):
+    splits_seen = {(r["split"], r["metric"]) for r in cal_rows}
+    for req_pair in (("train", "cases"), ("val", "cases"), ("holdout", "cases")):
         assert req_pair in splits_seen
+    cal_json = json.loads((app_dir / "output" / "calibration.json").read_text(encoding="utf-8"))
+    assert {"train", "rolling", "holdout"} <= set(cal_json["splits"])
 
     # Verify output/report.md matches rendered brief with substituted tokens
     report_txt = (app_dir / "output" / "report.md").read_text(encoding="utf-8")
     assert "CERTIFIED" in report_txt and "{{R:" not in report_txt
 
-    # Verify ZERO vault leakage across all exported files
+    # Verify ZERO vault path leakage across all exported files, and ZERO vault holdout values in model/answer/scenarios/report
     for p in (
         app_dir / "output" / "answer.json",
         app_dir / "output" / "scenarios.csv",
-        app_dir / "output" / "calibration_fit.csv",
         app_dir / "output" / "report.md",
         app_dir / "model" / "reproduce.py",
+        app_dir / "model" / "_dmb_repro" / "repro_config.json",
     ):
         txt = p.read_text(encoding="utf-8")
         assert str(vault_dir) not in txt
         assert "200.5678" not in txt
         assert "190.1234" not in txt
+    assert str(vault_dir) not in (app_dir / "output" / "calibration_fit.csv").read_text(encoding="utf-8")
 
     # Run model/reproduce.py in a subprocess after removing vault_dir to prove zero vault access!
     import shutil
@@ -569,7 +572,7 @@ def test_dmb_export_blocked_run_and_symlink_refusal(tmp_path: Path) -> None:
     assert len(answer["blocking_violations"]) >= 1
     assert answer["holdout_metrics"]["holdout_looks"] == 0
     assert "scenarios_note" in answer
-    assert (app_dir / "output" / "scenarios.csv").read_text(encoding="utf-8").startswith("scenario,target_id,")
+    assert (app_dir / "output" / "scenarios.csv").read_text(encoding="utf-8").startswith("scenario,metric,target_id,")
     assert (app_dir / "output" / "calibration_fit.csv").is_file()
     report_md = (app_dir / "output" / "report.md").read_text(encoding="utf-8")
     assert "BLOCKED" in report_md and "POSTERIOR_RHAT_FAIL" in report_md
@@ -925,9 +928,11 @@ def test_p1_dmb_export_ignores_stale_artifacts_on_blocked_and_verifies_published
     assert ans["scenarios"] == {} and ans["host_numbers"] == {}
     assert "0.011" not in (out_dir / "report.md").read_text(encoding="utf-8")
     assert "Study certified" not in (out_dir / "report.md").read_text(encoding="utf-8")
-    assert (out_dir / "scenarios.csv").read_text(encoding="utf-8").strip() == "scenario,target_id,point,ci_low,ci_high,units_or_kind"
+    assert (out_dir / "scenarios.csv").read_text(encoding="utf-8").strip() == "scenario,metric,target_id,point,ci_low,ci_high,units_or_kind"
     cal_txt = (out_dir / "calibration_fit.csv").read_text(encoding="utf-8")
-    assert "holdout," not in cal_txt and "train,cases" in cal_txt
+    assert "holdout," not in cal_txt
+    cal_j = json.loads((out_dir / "calibration.json").read_text(encoding="utf-8"))
+    assert "holdout" not in cal_j["splits"] and "train" in cal_j["splits"]
 
     # (b) PUBLISHED run with digest mismatch between host_decision.json and host_holdout_receipt.json MUST fail closed
     (out_dir / "host_decision.json").write_text(

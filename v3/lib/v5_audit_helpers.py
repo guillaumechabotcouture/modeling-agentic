@@ -12,6 +12,7 @@ and Layer-1 (`v3.host_data`). Zero domain literals; Py3.10 syntax compatible.
 from __future__ import annotations
 
 import ctypes
+import datetime as dt
 import json
 import math
 import os
@@ -652,7 +653,7 @@ def filter_scenarios_after_origin(
 # #599: Host-Authored reproduce.py Canonical Exclusion & Unscored Look Release
 # ---------------------------------------------------------------------------
 
-HOST_REPRODUCE_TEMPLATE = '''#!/usr/bin/env python3
+_PREV_HOST_REPRODUCE_TEMPLATE = '''#!/usr/bin/env python3
 """Deterministic v5 DMB reproduction verifier (never accesses holdout vaults)."""
 from __future__ import annotations
 
@@ -692,6 +693,561 @@ if __name__ == "__main__":
     raise SystemExit(main())
 '''
 
+HOST_REPRODUCE_TEMPLATE = '''#!/usr/bin/env python3
+"""Deterministic v5 DMB offline reproduction verifier (never accesses holdout vaults)."""
+from __future__ import annotations
+
+import calendar
+import csv
+import datetime as dt
+import hashlib
+import importlib
+import importlib.util
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+APP_DIR = Path(__file__).resolve().parents[1]
+PREFLIGHT_FLAGS = {preflight_flags!r}
+_ISO_Y = re.compile(r"^(\\d{{4}})$")
+_ISO_YM = re.compile(r"^(\\d{{4}})-(0[1-9]|1[0-2])$")
+_ISO_YMD = re.compile(r"^(\\d{{4}})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$")
+_ISO_W = re.compile(r"^(\\d{{4}})-W(0[1-9]|[1-4]\\d|5[0-3])$")
+
+
+def _check_regular(path: Path, label: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Missing or symlinked {{label}}: {{path}}")
+
+
+def _read_visible_observations(data_dir: Path) -> pd.DataFrame:
+    obs_csv = data_dir / "observations.csv"
+    if obs_csv.is_file() and not obs_csv.is_symlink():
+        return pd.read_csv(obs_csv, dtype={{"stratum": str}})
+    return pd.DataFrame({{"period": []}})
+
+
+def _parse_period(val):
+    if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+        return ("int", int(val))
+    if isinstance(val, (float, np.floating)) and not isinstance(val, bool):
+        return ("float", float(val))
+    s = str(val).strip()
+    if m := _ISO_YMD.match(s):
+        d = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return ("iso:D", (d, d))
+    if m := _ISO_YM.match(s):
+        y, mo = int(m.group(1)), int(m.group(2))
+        return ("iso:M", (dt.date(y, mo, 1), dt.date(y, mo, calendar.monthrange(y, mo)[1])))
+    if m := _ISO_W.match(s):
+        y, w = int(m.group(1)), int(m.group(2))
+        return ("iso:W", (dt.date.fromisocalendar(y, w, 1), dt.date.fromisocalendar(y, w, 7)))
+    if m := _ISO_Y.match(s):
+        y = int(m.group(1))
+        return ("iso:Y", (dt.date(y, 1, 1), dt.date(y, 12, 31)))
+    try:
+        fv = float(s)
+        return ("int", int(fv)) if fv.is_integer() and "." not in s else ("float", fv)
+    except ValueError:
+        return ("str", s)
+
+
+def _cmp_key(kind, key):
+    return key[1] if kind.startswith("iso:") else key
+
+
+def _period_ord_key(val):
+    k, v = _parse_period(val)
+    return (0, float(v)) if k in ("int", "float") else ((1, v[1]) if k.startswith("iso:") else (2, str(v)))
+
+
+def _elapsed_years(periods, ppy):
+    parsed = [_parse_period(p) for p in periods]
+    if not parsed:
+        return np.array([], dtype=float)
+    k0, v0 = parsed[0]
+    out = []
+    for k, v in parsed:
+        if k0 in ("int", "float") and k in ("int", "float"):
+            out.append(max(0.0, (float(v) - float(v0)) / ppy))
+        elif k0 == "iso:Y" and k == "iso:Y":
+            out.append(max(0.0, float(v[0].year - v0[0].year)))
+        elif k0 == "iso:M" and k == "iso:M":
+            out.append(max(0.0, (v[0].year - v0[0].year) + (v[0].month - v0[0].month) / 12.0))
+        elif k0 in ("iso:D", "iso:W") and k in ("iso:D", "iso:W"):
+            out.append(max(0.0, (v[0] - v0[0]).days / 365.25))
+        else:
+            out.append(max(0.0, float(len(out)) / ppy))
+    return np.array(out, dtype=float)
+
+
+def _infer_pre_period(periods):
+    ordered = sorted(set(periods), key=_period_ord_key)
+    first = ordered[0]
+    k, v = _parse_period(first)
+    if k == "int":
+        return int(v) - 1
+    if k == "float":
+        step = (float(_parse_period(ordered[1])[1]) - float(v)) if len(ordered) >= 2 else 1.0
+        return float(v) - (step if step > 0.0 else 1.0)
+    if k == "iso:Y":
+        return f"{{v[0].year - 1:04d}}"
+    if k == "iso:M":
+        return f"{{v[0].year - 1:04d}}-12" if v[0].month == 1 else f"{{v[0].year:04d}}-{{v[0].month - 1:02d}}"
+    if k == "iso:D":
+        return (v[0] - dt.timedelta(days=1)).isoformat()
+    if k == "iso:W":
+        iso = (v[0] - dt.timedelta(days=7)).isocalendar()
+        return f"{{iso.year:04d}}-W{{iso.week:02d}}"
+    return first
+
+
+def _period_span(periods):
+    ordered = sorted(set(periods), key=_period_ord_key)
+    if len(ordered) <= 1:
+        return len(ordered)
+    k0, v0 = _parse_period(ordered[0])
+    _, v1 = _parse_period(ordered[-1])
+    if k0 == "int":
+        return max(len(ordered), int(v1) - int(v0) + 1)
+    if k0 == "iso:Y":
+        return max(len(ordered), (v1[0].year - v0[0].year) + 1)
+    if k0 == "iso:M":
+        return max(len(ordered), (v1[0].year - v0[0].year) * 12 + (v1[0].month - v0[0].month) + 1)
+    return len(ordered)
+
+
+class _SimpleHostData:
+    def __init__(self, obs_df, drivers, driver_mode="frozen_at_origin", allowed_realized_drivers=None):
+        self.observations = obs_df
+        self.exogenous_drivers = drivers
+        self.driver_mode = driver_mode
+        self.allowed_realized_drivers = allowed_realized_drivers
+
+    def slice_for_origin(self, origin):
+        ok, ov = _parse_period(origin)
+        oc = _cmp_key(ok, ov)
+
+        def _filt(df, allow_cross):
+            if df.empty or "period" not in df.columns:
+                return df.copy()
+            keep = []
+            for p in df["period"].tolist():
+                pk, pv = _parse_period(p)
+                if allow_cross and ok.startswith("iso:") and pk.startswith("iso:"):
+                    keep.append(_cmp_key(pk, pv) <= oc)
+                else:
+                    keep.append(_period_ord_key(p) <= _period_ord_key(origin))
+            return df.loc[keep].copy()
+
+        obs = _filt(self.observations, False)
+        drvs = {{}}
+        for k, ddf in (self.exogenous_drivers or {{}}).items():
+            allow = self.driver_mode == "realized_exogenous" and (
+                self.allowed_realized_drivers is None or k in self.allowed_realized_drivers
+            )
+            drvs[k] = ddf.copy() if allow else _filt(ddf, True)
+        return _SimpleHostData(obs, drvs, self.driver_mode, self.allowed_realized_drivers)
+
+
+def _slug(raw: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw or "").strip()).strip("_")
+
+
+def _put_scalar(scalars, used_raw, base_name, raw_id, entry):
+    key = _slug(base_name)
+    if key in used_raw and used_raw[key] != raw_id:
+        h = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:6]
+        key = f"{{key}}_h{{h}}"
+    used_raw[key] = raw_id
+    scalars[key] = entry
+
+
+def _eff_frontier(names, costs, effects, tol=1e-12):
+    n = len(names)
+    c, e = np.asarray(costs, dtype=float), np.asarray(effects, dtype=float)
+    order = sorted(range(n), key=lambda i: (c[i], -e[i]))
+    strict_dom, survivors = set(), []
+    best_e, best_c = -float("inf"), float("inf")
+    for i in order:
+        tie = bool(survivors) and abs(c[i] - best_c) <= tol and abs(e[i] - best_e) <= tol
+        if survivors and (e[i] <= best_e + tol) and not tie:
+            strict_dom.add(i)
+        else:
+            survivors.append(i)
+            if not tie:
+                best_e, best_c = float(e[i]), float(c[i])
+    groups = []
+    for idx in survivors:
+        if groups and abs(c[idx] - c[groups[-1][0]]) <= tol and abs(e[idx] - e[groups[-1][0]]) <= tol:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+    hull, ext_dom = [], set()
+    for grp in groups:
+        idx = grp[0]
+        while len(hull) >= 2:
+            a, b = hull[-2][0], hull[-1][0]
+            if (c[b] - c[a]) / max(e[b] - e[a], tol) >= (c[idx] - c[b]) / max(e[idx] - e[b], tol) - tol:
+                ext_dom.update(hull.pop())
+            else:
+                break
+        hull.append(grp)
+    hpos = {{idx: pos for pos, grp in enumerate(hull) for idx in grp}}
+    out = []
+    for i in order:
+        if i in strict_dom or i in ext_dom:
+            continue
+        pos = hpos[i]
+        if pos == 0:
+            out.append((str(names[i]), 0.0, 0.0, None))
+        else:
+            p = hull[pos - 1][0]
+            ic, ie = float(c[i] - c[p]), float(e[i] - e[p])
+            out.append((str(names[i]), ic, ie, float(ic / ie) if ie > tol else None))
+    return out
+
+
+def _load_iface(app_dir: Path):
+    root_s = str(app_dir.resolve())
+    if sys.path[:1] != [root_s]:
+        sys.path.insert(0, root_s)
+    for k in [m for m in list(sys.modules) if m == "model" or m.startswith("model.")]:
+        del sys.modules[k]
+    mod = importlib.import_module("model.interface")
+    fb = getattr(mod, "forecast_batch", None)
+    if callable(fb):
+        return fb
+    f1 = getattr(mod, "forecast", None)
+    if not callable(f1):
+        raise SystemExit("model/interface.py missing callable forecast_batch or forecast")
+
+    def _wrapped(draws, data, *, origin, horizon, scenarios, seeds, overrides=None):
+        parts = []
+        for did, row in draws.reset_index(drop=True).iterrows():
+            dmap = row.to_dict()
+            for sc in scenarios:
+                for sd in seeds:
+                    df = f1(dmap, data, origin=origin, horizon=horizon, scenario=sc, seed=sd, overrides=overrides)
+                    df = df.copy()
+                    df["scenario"], df["draw_id"], df["seed"] = sc, int(did), int(sd)
+                    parts.append(df)
+        return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+    return _wrapped
+
+
+def _load_draws_csv(path: Path) -> pd.DataFrame:
+    return pd.read_csv(path, dtype={{"hypothesis_id": str}})
+
+
+def _collapse_for_obs(p_df: pd.DataFrame, obs_df: pd.DataFrame, t_cols: list[str]) -> pd.DataFrame:
+    if "stratum" not in p_df.columns or "stratum" in obs_df.columns:
+        return p_df
+    gcols = [c for c in ("scenario", "draw_id", "seed", "period") if c in p_df.columns] or ["period"]
+    return p_df.groupby(gcols, sort=False, as_index=False)[t_cols].sum()
+
+
+def _append_cal_rows(cal_rows, sp_name, p_df, sub_o, t_cols):
+    if sub_o.empty or not t_cols or p_df.empty:
+        return
+    p_use = _collapse_for_obs(p_df, sub_o, t_cols)
+    has_s = "stratum" in sub_o.columns and "stratum" in p_use.columns
+    for _, orow in sub_o.iterrows():
+        per = orow["period"]
+        p_sub = p_use.loc[p_use["period"] == per]
+        if has_s:
+            p_sub = p_sub.loc[p_sub["stratum"].astype(str) == str(orow["stratum"])]
+        if p_sub.empty:
+            continue
+        for col in t_cols:
+            vals = p_sub[col].to_numpy(dtype=float)
+            obs_v = float(orow[col])
+            if not (math.isfinite(obs_v) and np.isfinite(vals).all()):
+                raise SystemExit(f"Non-finite calibration forecast for {{sp_name}}:{{col}}")
+            cal_rows.append({{
+                "split": sp_name, "period": per,
+                "stratum": str(orow["stratum"]) if has_s else "",
+                "metric": col, "observed": obs_v,
+                "modeled": float(np.median(vals)),
+                "ci_low": float(np.quantile(vals, 0.025)), "ci_high": float(np.quantile(vals, 0.975)),
+            }})
+
+
+def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
+    repro_dir = app_dir / "model" / "_dmb_repro"
+    cfg = json.loads((repro_dir / "repro_config.json").read_text(encoding="utf-8"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    meta = dict(cfg.get("answer_meta") or {{}})
+    base_ans = {{k: v for k, v in meta.items() if k != "host_decision_meta"}}
+    scen_hdr = ["scenario", "metric", "target_id", "point", "ci_low", "ci_high", "units_or_kind"]
+    cal_hdr = ["split", "period", "stratum", "metric", "observed", "modeled", "ci_low", "ci_high"]
+    if not cfg.get("published", False):
+        (out_dir / "scenarios.csv").write_text(",".join(scen_hdr) + "\\n", encoding="utf-8")
+        (out_dir / "calibration_fit.csv").write_text(",".join(cal_hdr) + "\\n", encoding="utf-8")
+        ans = {{**base_ans, "scenarios": {{}}, "scalar_outputs": {{}}}}
+        (out_dir / "answer.json").write_text(json.dumps(ans, indent=2, sort_keys=True, allow_nan=False) + "\\n", encoding="utf-8")
+        return ans
+
+    obs_df = _read_visible_observations(data_dir)
+    drivers = {{}}
+    drv_dir = data_dir / "drivers"
+    if drv_dir.is_dir():
+        for dp in sorted(drv_dir.glob("*.csv")):
+            if dp.is_file() and not dp.is_symlink():
+                drivers[dp.stem] = pd.read_csv(dp, dtype={{"stratum": str}})
+    allow_raw = cfg.get("allowed_realized_drivers")
+    allow = frozenset(str(x) for x in allow_raw) if isinstance(allow_raw, list) else None
+    hd = _SimpleHostData(obs_df, drivers, str(cfg.get("driver_mode") or "frozen_at_origin"), allow)
+    h_origin = cfg.get("holdout_origin", 0)
+    h_hor = int(cfg.get("holdout_horizon") or 1)
+    base_sc = str(cfg.get("baseline_scenario") or "baseline")
+    scens = tuple(dict.fromkeys([base_sc, *(str(s) for s in (cfg.get("scenarios") or ()))]))
+    sliced = hd if (obs_df.empty and not drivers) else hd.slice_for_origin(h_origin)
+    draws = _load_draws_csv(repro_dir / "draws.csv")
+    man = yaml.safe_load((repro_dir / "manifest.yaml").read_text(encoding="utf-8")) or {{}}
+    runner = _load_iface(app_dir)
+    raw_df = runner(draws, sliced, origin=h_origin, horizon=h_hor, scenarios=scens, seeds=(0,), overrides=None)
+    if raw_df.empty:
+        raise SystemExit("Offline reproduction produced empty scenario forecast")
+    if "period" in raw_df.columns and h_origin is not None:
+        raw_df = raw_df.loc[[_period_ord_key(v) > _period_ord_key(h_origin) for v in raw_df["period"].tolist()]].copy()
+    targets = [t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id") in raw_df.columns]
+    if raw_df.empty or not targets:
+        raise SystemExit("Offline reproduction produced no post-origin target forecasts")
+    for t in targets:
+        if not np.isfinite(raw_df[t["target_id"]].to_numpy(dtype=float)).all():
+            raise SystemExit(f"Non-finite forecast values in scenario target {{t['target_id']}}")
+    dr_raw = cfg.get("discount_rate")
+    dr = 0.03 if dr_raw is None else float(dr_raw)
+    ppy_raw = cfg.get("periods_per_year")
+    ppy = 1.0 if (ppy_raw is None or float(ppy_raw) <= 0.0) else float(ppy_raw)
+    has_s = "stratum" in raw_df.columns
+    gcols = ["scenario", "draw_id"] + (["seed"] if "seed" in raw_df.columns else [])
+    u_rows, d_rows = [], []
+    for kvals, grp in raw_df.groupby(gcols, sort=False):
+        k_t = kvals if isinstance(kvals, tuple) else (kvals,)
+        base_r = dict(zip(gcols, k_t))
+        by_p = grp.groupby("period", sort=False).agg(
+            {{t["target_id"]: ("min" if t.get("conservation_role") == "min_state" else "sum") for t in targets}}
+        ).reset_index() if has_s else grp
+        order = sorted(range(len(by_p)), key=lambda i: _period_ord_key(by_p["period"].iloc[i]))
+        ordered = by_p.iloc[order]
+        dvec = np.power(1.0 + dr, -_elapsed_years(ordered["period"].tolist(), ppy))
+        ur, dr_row = dict(base_r), dict(base_r)
+        for t in targets:
+            tid, kind = t["target_id"], str(t.get("kind") or "")
+            vals = ordered[tid].to_numpy(dtype=float)
+            if t.get("conservation_role") == "min_state":
+                uv = dv = float(np.min(vals))
+            elif kind == "event_metric":
+                uv = dv = float(np.mean(vals))
+            else:
+                uv = float(np.sum(vals))
+                already = "discounted" in str(t.get("cost_basis") or "").lower().split("_")
+                dv = float(np.dot(vals, dvec)) if (kind in ("cost_flow", "health_flow") and not already and dr != 0.0) else uv
+            ur[tid], dr_row[tid] = uv, dv
+        u_rows.append(ur)
+        d_rows.append(dr_row)
+    udf, ddf = pd.DataFrame(u_rows), pd.DataFrame(d_rows)
+    s_out_rows, scen_map, scalars, used_raw = [], {{}}, {{}}, {{}}
+    for sc in sorted(str(s) for s in udf["scenario"].unique()):
+        sub = udf.loc[udf["scenario"] == sc]
+        for t in targets:
+            tid, kind = t["target_id"], str(t.get("kind") or "count")
+            vals = sub[tid].to_numpy(dtype=float)
+            pt, lo, hi = float(np.median(vals)), float(np.quantile(vals, 0.025)), float(np.quantile(vals, 0.975))
+            if not (math.isfinite(pt) and math.isfinite(lo) and math.isfinite(hi)):
+                raise SystemExit(f"Non-finite quantile for {{sc}}:{{tid}}")
+            s_out_rows.append({{"scenario": sc, "metric": tid, "target_id": tid, "point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind}})
+            scen_map.setdefault(sc, {{}})[tid] = {{"point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind}}
+            _put_scalar(scalars, used_raw, f"{{sc}}_{{tid}}", f"scen:{{sc}}\\x00{{tid}}", {{"point": pt, "ci_low": lo, "ci_high": hi, "unit": kind}})
+    with (out_dir / "scenarios.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=scen_hdr, lineterminator="\\n")
+        w.writeheader()
+        w.writerows(s_out_rows)
+    cea_sp = cfg.get("cea_spec")
+    if isinstance(cea_sp, dict) and cea_sp.get("cost_targets") and cea_sp.get("health_target"):
+        c_cols, h_col = list(cea_sp["cost_targets"]), str(cea_sp["health_target"])
+        higher = bool(cea_sp.get("higher_is_better", False))
+        if h_col in ddf.columns and all(c in ddf.columns for c in c_cols):
+            means = ddf.groupby("scenario", sort=True)[list(dict.fromkeys([*c_cols, h_col]))].mean()
+            if base_sc in means.index:
+                bh = float(means.loc[base_sc, h_col])
+                names_l = [str(s) for s in means.index]
+                costs_l = [float(sum(means.loc[s, c] for c in c_cols)) for s in names_l]
+                effs_l = [float(means.loc[s, h_col]) if higher else float(bh - means.loc[s, h_col]) for s in names_l]
+                for st, ic, ie, icer in _eff_frontier(names_l, costs_l, effs_l):
+                    for fk, fv, unit in (("icer", icer, "cost_per_health_unit"), ("inc_cost", ic, "cost"), ("inc_effect", ie, "health_unit")):
+                        if fv is not None and math.isfinite(fv):
+                            _put_scalar(scalars, used_raw, f"{{st}}_{{fk}}", f"cea:{{st}}\\x00{{fk}}", {{"point": float(fv), "ci_low": None, "ci_high": None, "unit": unit}})
+    cal_rows = []
+    t_orig = cfg.get("train_origin")
+    if not obs_df.empty and t_orig is not None:
+        t_hor = int(cfg.get("train_horizon") or 1)
+        t_cols = [c for c in (cfg.get("scored_targets") or []) if c in obs_df.columns]
+        tr_draws = _load_draws_csv(repro_dir / "train_draws.csv") if (repro_dir / "train_draws.csv").is_file() else draws
+        rl_draws = _load_draws_csv(repro_dir / "rolling_draws.csv") if (repro_dir / "rolling_draws.csv").is_file() else tr_draws
+        tr_hd = hd.slice_for_origin(t_orig)
+        tr_obs = tr_hd.observations
+        if not tr_obs.empty and t_cols:
+            obs_ps = list(dict.fromkeys(tr_obs["period"].tolist()))
+            ppc_o, ppc_h = _infer_pre_period(obs_ps), _period_span(obs_ps)
+            p_tr = runner(tr_draws, hd.slice_for_origin(ppc_o), origin=ppc_o, horizon=int(ppc_h), scenarios=(base_sc,), seeds=(0,), overrides=None)
+            if "scenario" in p_tr.columns:
+                p_tr = p_tr.loc[p_tr["scenario"] == base_sc]
+            _append_cal_rows(cal_rows, "train", p_tr, tr_obs, t_cols)
+        val_obs = obs_df.loc[~obs_df.index.isin(tr_obs.index)].copy()
+        if not val_obs.empty and t_cols:
+            p_v = runner(rl_draws, tr_hd, origin=t_orig, horizon=t_hor, scenarios=(base_sc,), seeds=(0,), overrides=None)
+            if "scenario" in p_v.columns:
+                p_v = p_v.loc[p_v["scenario"] == base_sc]
+            _append_cal_rows(cal_rows, "val", p_v, val_obs, t_cols)
+    with (out_dir / "calibration_fit.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cal_hdr, lineterminator="\\n")
+        w.writeheader()
+        w.writerows(cal_rows)
+    ans = {{**base_ans, "scenarios": scen_map, "scalar_outputs": scalars}}
+    (out_dir / "answer.json").write_text(json.dumps(ans, indent=2, sort_keys=True, allow_nan=False) + "\\n", encoding="utf-8")
+    return ans
+
+
+def main() -> int:
+    env_out = os.environ.get("DMB_OUT_DIR", "").strip()
+    env_data = os.environ.get("DMB_DATA_DIR", "").strip()
+    data_dir = Path(env_data) if env_data else (APP_DIR / "data_collected")
+    out_dir = Path(env_out) if env_out else (APP_DIR / "output")
+    _read_visible_observations(data_dir)
+    manifest = APP_DIR / "output" / "manifest.yaml"
+    repro_cfg = APP_DIR / "model" / "_dmb_repro" / "repro_config.json"
+    in_place = (not env_out) or (out_dir.resolve() == (APP_DIR / "output").resolve())
+    if not (in_place and manifest.is_file()):
+        _check_regular(repro_cfg, "repro_config.json")
+        try:
+            from v3.lib.dmb_format import run_dmb_repro_offline
+        except ModuleNotFoundError:
+            parsed = _run_standalone_repro(APP_DIR, out_dir, data_dir)
+        else:
+            parsed = run_dmb_repro_offline(APP_DIR, out_dir, data_dir)
+        print(f"[reproduce] ok verdict={{parsed.get('verdict')}} state={{parsed.get('final_state')}}")
+        return 0
+    _check_regular(manifest, "manifest.yaml")
+    if importlib.util.find_spec("v3") is not None:
+        cmd = [sys.executable, "-m", "v3.host_runner", "preflight", str(APP_DIR), "--smoke", *PREFLIGHT_FLAGS]
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise SystemExit(proc.returncode)
+    else:
+        _check_regular(repro_cfg, "repro_config.json")
+        with tempfile.TemporaryDirectory(prefix="dmb_repro_verify_") as td:
+            _run_standalone_repro(APP_DIR, Path(td), data_dir)
+    answer = out_dir / "answer.json"
+    scenarios = out_dir / "scenarios.csv"
+    _check_regular(answer, "answer.json")
+    _check_regular(scenarios, "scenarios.csv")
+    parsed = json.loads(answer.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("pipeline") != "v5":
+        raise SystemExit("Invalid v5 output/answer.json payload")
+    print(f"[reproduce] ok verdict={{parsed.get('verdict')}} state={{parsed.get('final_state')}}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def sanitize_public_holdout_receipt(
+    receipt_dict: Mapping[str, Any],
+    scen_path: str = "",
+    scen_sha: str = "",
+) -> dict[str, Any]:
+    """Return workspace-safe holdout receipt with raw holdout fit_rows stripped until publication."""
+    out = dict(receipt_dict)
+    if scen_path:
+        out["scenarios_csv_path"], out["scenarios_sha256"] = scen_path, scen_sha
+    hr = out.get("holdout_report")
+    if isinstance(hr, Mapping) and "fit_rows" in hr:
+        out["holdout_report"] = {k: v for k, v in hr.items() if k != "fit_rows"}
+    return out
+
+
+def make_fit_row(
+    split: str,
+    key: tuple[Any, ...],
+    has_stratum: bool,
+    metric: str,
+    observed: float,
+    cell: Sequence[float],
+) -> dict[str, Any]:
+    """Create one JSON-safe per-observation calibration_fit row from a scored host cell."""
+    p0 = key[0]
+    if isinstance(p0, (pd.Timestamp, dt.datetime, dt.date)):
+        p0 = p0.isoformat()
+    elif isinstance(p0, pd.Period):
+        p0 = str(p0)
+    elif isinstance(p0, np.integer):
+        p0 = int(p0)
+    elif isinstance(p0, np.floating):
+        p0 = float(p0)
+    return {
+        "split": str(split),
+        "period": p0,
+        "stratum": str(key[1]) if (has_stratum and len(key) > 1) else "",
+        "metric": str(metric),
+        "observed": float(observed),
+        "modeled": float(cell[3]),
+        "ci_low": float(cell[4]),
+        "ci_high": float(cell[5]),
+    }
+
+
+def record_scored_cell(
+    split: str,
+    key: tuple[Any, ...],
+    has_stratum: bool,
+    col: str,
+    y: float,
+    cell: Sequence[float],
+    buckets: tuple[list[Any], list[Any], list[Any], list[Any], list[Any]],
+) -> None:
+    """Append scored cell diagnostics and per-observation fit row into target accumulators."""
+    covs, crps_v, pers_rows, s_rows, fit_rows = buckets
+    covs.append(cell[1])
+    crps_v.append(cell[2])
+    pers_rows.append((key[0], key[1] if has_stratum else None, y, cell[0]))
+    if has_stratum:
+        s_rows.append((str(key[1]), cell[0], abs(y), cell[1], cell[2]))
+    fit_rows.append(make_fit_row(split, key, has_stratum, col, y, cell))
+
+
+def merge_target_acc(
+    acc: Sequence[Any],
+    t_sum: Mapping[str, Any],
+    dest: tuple[set[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]],
+) -> tuple[float, float]:
+    """Merge per-target accumulator slices into split-level lists and return (abs_err, obs_abs)."""
+    all_k, all_cov, all_crps, all_sr, all_fit, wapes, sc_crps = dest
+    all_k.update(acc[0])
+    all_cov.extend(acc[3])
+    all_crps.extend(acc[4])
+    all_sr.extend(acc[5])
+    all_fit.extend(acc[7])
+    if t_sum["wape"] is not None:
+        wapes.append(float(t_sum["wape"]))
+    if t_sum["scaled_crps"] is not None:
+        sc_crps.append(float(t_sum["scaled_crps"]))
+    return float(acc[1]), float(acc[2])
+
 
 def render_host_reproduce_source(is_deep: bool) -> str:
     """Render canonical host-authored DMB reproduce.py source."""
@@ -701,6 +1257,8 @@ def render_host_reproduce_source(is_deep: bool) -> str:
 _CANONICAL_REPRODUCE_BYTES: frozenset[bytes] = frozenset({
     render_host_reproduce_source(True).encode("utf-8"),
     render_host_reproduce_source(False).encode("utf-8"),
+    _PREV_HOST_REPRODUCE_TEMPLATE.format(preflight_flags=[]).encode("utf-8"),
+    _PREV_HOST_REPRODUCE_TEMPLATE.format(preflight_flags=["--standard"]).encode("utf-8"),
 })
 
 
@@ -1414,7 +1972,9 @@ def read_posterior_fit_max_period(artifact_path: Path) -> Any:
             with xr.open_datatree(p, engine="h5netcdf") as tree:
                 if "sample_stats" in tree.children:
                     ss = tree["sample_stats"]
-                    ds = getattr(ss, "ds", None)
+                    ds = getattr(ss, "dataset", None)
+                    if ds is None:
+                        ds = getattr(ss, "ds", None)
                     if ds is not None and "fit_max_period" in ds.data_vars:
                         items = _decode_prov_items(ds["fit_max_period"].values)
                         return items if len(items) > 1 else (items[0] if items else "")

@@ -417,8 +417,8 @@ def _collect_model_files(app_root: Path) -> list[Path]:
         raise SchemaError(f"model directory symlink escapes app_dir: {model_dir}")
     files: list[Path] = []
     for root, dirs, names in os.walk(model_dir, followlinks=False):
-        dirs[:] = [d for d in sorted(dirs) if d != "__pycache__"]
         root_p = Path(root)
+        dirs[:] = [d for d in sorted(dirs) if d != "__pycache__" and not (root_p == model_dir and d == "_dmb_repro")]
         for name in sorted(names):
             if name.endswith((".pyc", ".pyo")):
                 continue

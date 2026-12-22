@@ -17,6 +17,8 @@ from typing import Any, Mapping
 import yaml
 
 from v3.error_codes import StudyVerdict
+from v3.host_cleanroom import write_text_atomic
+from v3.lib.dmb_format import extract_export_spec_config, persist_export_spec_config
 from v3.lib.research_builder import (
     ReadOnlyMutationError,
     add_v5_cli_args,
@@ -389,6 +391,7 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
         ap.error(f"--v5-spec invalid: {exc}")
     for d in (app_dir, state_dir, vault_dir):
         d.mkdir(parents=True, exist_ok=True)
+    persist_export_spec_config(state_dir, spec, write_text_atomic)
     from v3.v5_workflow import V5Workflow, WorkflowState
 
     builder_fn, critic_fn, publisher_fn, critic_closure_fn = _build_agents_compat(
@@ -399,7 +402,12 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
         wf_cfg, builder_fn=builder_fn, critic_fn=critic_fn, publisher_fn=publisher_fn,
         critic_closure_fn=critic_closure_fn, policy=spec.policy,
     ).run()
-    dmb_info = export_v5_to_dmb(app_dir, state_dir, workflow_receipt=res.to_dict()) if getattr(args, "v5_dmb_export", False) else None
+    exp_cfg = extract_export_spec_config(spec)
+    dmb_info = (
+        export_v5_to_dmb(app_dir, state_dir, workflow_receipt=res.to_dict(), spec_config=exp_cfg)
+        if getattr(args, "v5_dmb_export", False)
+        else None
+    )
     exp_note = f" dmb_export={dmb_info['answer_json']}" if dmb_info else ""
     print(
         f"[v5] state={res.final_state.value} verdict={res.decision.verdict.value} "

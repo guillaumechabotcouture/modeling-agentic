@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Mapping
 
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
+from v3.lib.dmb_format import format_validated_v5_harbor_flag
 
 V3_PKG_DIR = Path(__file__).resolve().parent
 CONTAINER_V3_ROOT = "/opt/modeling-agentic-v3"
@@ -221,14 +222,28 @@ def resolve_run_env(
     return run_env
 
 
+_V5_OPT_FLAGS: tuple[tuple[str, str, str], ...] = (
+    ("v5_spec", "--v5-spec", "str"),
+    ("v5_builder_harness", "--v5-builder-harness", "str"),
+    ("v5_max_sprints", "--v5-max-sprints", "int"),
+    ("v5_sprint_budget_usd", "--v5-sprint-budget-usd", "float"),
+    ("v5_sprint_evaluator", "--v5-sprint-evaluator", "str"),
+    ("v5_branch_deadline", "--v5-branch-deadline", "float"),
+    ("v5_post_unlock_grace", "--v5-post-unlock-grace", "float"),
+    ("v5_max_critic_repairs", "--v5-max-critic-repairs", "int"),
+    ("v5_critic_repair_deadline", "--v5-critic-repair-deadline", "float"),
+)
+
+
 def _append_pipeline_flags(flags: list[str], opts: Any) -> None:
     pipeline = str(getattr(opts, "pipeline", "v4") or "v4").strip()
     if pipeline == "v5":
         flags.append("--pipeline v5")
         flags.append(f"--v5-parallel-branches {int(getattr(opts, 'v5_parallel_branches', 2))}")
-        v5_spec = getattr(opts, "v5_spec", None)
-        if v5_spec:
-            flags.append(f"--v5-spec {shlex.quote(str(v5_spec))}")
+        for attr, flag, kind in _V5_OPT_FLAGS:
+            fmt = format_validated_v5_harbor_flag(attr, kind, getattr(opts, attr, None), shlex.quote)
+            if fmt is not None:
+                flags.append(f"{flag} {fmt}")
         if bool(getattr(opts, "v5_dmb_export", True)):
             flags.append("--v5-dmb-export")
         return
@@ -345,7 +360,7 @@ if _HARBOR_AVAILABLE:
 
     class V3AgentOptions(AgentOptions):
         builder: str = "claude"
-        builder_model: str = "claude-fable-5-2"
+        builder_model: str = "claude-opus-5-5"
         critic: str = "codex"
         critic_model: str = DEFAULT_CODEX_MODEL
         critic_fallback_model: str = DEFAULT_CODEX_FALLBACK_MODEL
@@ -354,6 +369,14 @@ if _HARBOR_AVAILABLE:
         v5_spec: str | None = None
         v5_parallel_branches: int = 2
         v5_dmb_export: bool = True
+        v5_builder_harness: str = "plain"
+        v5_max_sprints: int = 4
+        v5_sprint_budget_usd: float | None = None
+        v5_sprint_evaluator: str = "none"
+        v5_branch_deadline: float | None = None
+        v5_post_unlock_grace: float | None = None
+        v5_max_critic_repairs: int | None = None
+        v5_critic_repair_deadline: float | None = None
         consortium_boxloop: bool | None = None
         consortium_timeout_s: int | None = None
         idle_timeout_s: int = 480
