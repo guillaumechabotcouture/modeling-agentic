@@ -921,7 +921,13 @@ def test_v534_audit_hardening_stratum_withheld_and_standalone_parity(tmp_path: P
         repro_py.write_text(render_host_reproduce_source(True), encoding="utf-8")
 
         out_v3 = tmp_path / f"out_v3_{verdict.lower()}"
-        ans_v3 = run_dmb_repro_offline(app_p, out_v3, app_p / "data_collected")
+        saved_path = list(sys.path)
+        try:
+            ans_v3 = run_dmb_repro_offline(app_p, out_v3, app_p / "data_collected")
+        finally:
+            sys.path[:] = saved_path
+            for mod_k in [m for m in list(sys.modules) if m == "model" or m.startswith("model.")]:
+                del sys.modules[mod_k]
 
         out_sa = tmp_path / f"out_sa_{verdict.lower()}"
         # Execute standalone reproduce.py with v3 blocked from import!

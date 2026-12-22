@@ -1068,21 +1068,25 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
     base_sc = str(cfg.get("baseline_scenario") or "baseline")
     scens = tuple(dict.fromkeys([base_sc, *(str(s) for s in (cfg.get("scenarios") or ()))]))
     sliced = hd if (hd.observations.empty and not hd.exogenous_drivers) else hd.slice_for_origin(h_origin)
-    runner = _load_interface_runner(model_dir)
-    raw_df = runner(draws, sliced, origin=h_origin, horizon=h_horizon, scenarios=scens, seeds=(0,), overrides=None)
-    dr, ppy = fin_or_none(cfg.get("discount_rate")), fin_or_none(cfg.get("periods_per_year"))
-    s_df, cea, viols = summarize_scenarios(
-        raw_df, manifest, baseline_scenario=base_sc, discount_rate=0.03 if dr is None else dr,
-        periods_per_year=1.0 if (ppy is None or ppy <= 0.0) else ppy, expected_scenarios=scens, origin=h_origin,
-    )
-    if viols or s_df.empty:
-        detail = "; ".join(f"{v.code.value}:{v.detail}" for v in viols[:3]) or "empty summarized scenarios"
-        raise SchemaError(f"Offline reproduction forecast validation failed: {detail}")
-    scen_txt, scen_map, has_rows = normalize_scenarios_csv_text(s_df.to_csv(index=False))
-    if not has_rows or not scen_map:
-        raise SchemaError("Offline reproduction produced no valid scenario rows")
-    (out_p / "scenarios.csv").write_text(scen_txt, encoding="utf-8")
-    _write_repro_cal_fit(runner, manifest, (tr_draws, rl_draws), hd, obs_df, cfg, out_p)
+    saved_sp = list(sys.path)
+    try:
+        runner = _load_interface_runner(model_dir)
+        raw_df = runner(draws, sliced, origin=h_origin, horizon=h_horizon, scenarios=scens, seeds=(0,), overrides=None)
+        dr, ppy = fin_or_none(cfg.get("discount_rate")), fin_or_none(cfg.get("periods_per_year"))
+        s_df, cea, viols = summarize_scenarios(
+            raw_df, manifest, baseline_scenario=base_sc, discount_rate=0.03 if dr is None else dr,
+            periods_per_year=1.0 if (ppy is None or ppy <= 0.0) else ppy, expected_scenarios=scens, origin=h_origin,
+        )
+        if viols or s_df.empty:
+            detail = "; ".join(f"{v.code.value}:{v.detail}" for v in viols[:3]) or "empty summarized scenarios"
+            raise SchemaError(f"Offline reproduction forecast validation failed: {detail}")
+        scen_txt, scen_map, has_rows = normalize_scenarios_csv_text(s_df.to_csv(index=False))
+        if not has_rows or not scen_map:
+            raise SchemaError("Offline reproduction produced no valid scenario rows")
+        (out_p / "scenarios.csv").write_text(scen_txt, encoding="utf-8")
+        _write_repro_cal_fit(runner, manifest, (tr_draws, rl_draws), hd, obs_df, cfg, out_p)
+    finally:
+        sys.path[:] = saved_sp
     is_wh = str(base_ans.get("verdict") or "") == "WITHHELD"
     proj_scen, proj_est, proj_nums = _project_answer_estimands(
         scen_map, cea, base_ans.get("host_numbers") or {}, published=True, withheld=is_wh,
