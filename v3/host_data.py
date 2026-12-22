@@ -84,22 +84,23 @@ def _filter_period_df(
     label: str,
     *,
     allow_cross_iso: bool = False,
+    allowed_drivers: frozenset[str] | None = None,
 ) -> pd.DataFrame:
     if period_col not in df.columns:
         raise SchemaError(f"{label} missing period column {period_col!r}")
     origin_cmp = _cmp_key(origin_kind, origin_key)
     table_kind: str | None = None
+    drvs = df["driver"].tolist() if allowed_drivers is not None else (None,) * len(df)
     keep: list[bool] = []
-    for raw in df[period_col].tolist():
+    for raw, drv_name in zip(df[period_col].tolist(), drvs):
         kind, key = parse_period_key(raw)
         if table_kind is None:
             table_kind = kind
         elif kind != table_kind:
             raise SchemaError(f"{label} mixes period granularities {table_kind!r} and {kind!r}")
-        cross_iso = allow_cross_iso and origin_kind.startswith("iso:") and kind.startswith("iso:")
-        if not cross_iso and kind != origin_kind:
+        if not (allow_cross_iso and origin_kind.startswith("iso:") and kind.startswith("iso:")) and kind != origin_kind:
             raise SchemaError(f"{label} period kind {kind!r} != origin kind {origin_kind!r}")
-        keep.append(_cmp_key(kind, key) <= origin_cmp)
+        keep.append((allowed_drivers is not None and str(drv_name) in allowed_drivers) or _cmp_key(kind, key) <= origin_cmp)
     return df.loc[keep].copy()
 
 
@@ -111,28 +112,12 @@ def _slice_single_driver(
     driver_mode: str,
     allowed: frozenset[str] | None,
 ) -> pd.DataFrame:
-    if driver_mode == "frozen_at_origin":
-        return _filter_period_df(df, period_col, origin_kind, origin_key, "exogenous_drivers", allow_cross_iso=True)
-    if allowed is None:
+    if driver_mode != "frozen_at_origin" and allowed is None:
         return df.copy()
-    if "driver" not in df.columns:
-        return _filter_period_df(df, period_col, origin_kind, origin_key, "exogenous_drivers", allow_cross_iso=True)
-    origin_cmp = _cmp_key(origin_kind, origin_key)
-    if period_col not in df.columns:
-        raise SchemaError(f"exogenous_drivers missing period column {period_col!r}")
-    table_kind: str | None = None
-    keep: list[bool] = []
-    for raw_p, drv_name in zip(df[period_col].tolist(), df["driver"].tolist()):
-        kind, key = parse_period_key(raw_p)
-        if table_kind is None:
-            table_kind = kind
-        elif kind != table_kind:
-            raise SchemaError(f"exogenous_drivers mixes period granularities {table_kind!r} and {kind!r}")
-        cross_iso = origin_kind.startswith("iso:") and kind.startswith("iso:")
-        if not cross_iso and kind != origin_kind:
-            raise SchemaError(f"exogenous_drivers period kind {kind!r} != origin kind {origin_kind!r}")
-        keep.append(str(drv_name) in allowed or _cmp_key(kind, key) <= origin_cmp)
-    return df.loc[keep].copy()
+    allow_set = allowed if (driver_mode != "frozen_at_origin" and "driver" in df.columns) else None
+    return _filter_period_df(
+        df, period_col, origin_kind, origin_key, "exogenous_drivers", allow_cross_iso=True, allowed_drivers=allow_set,
+    )
 
 
 @dataclass(frozen=True)
@@ -196,42 +181,43 @@ def _strict_int_values(series: pd.Series) -> list[int] | None:
     return [int(v) for v in vals]
 
 
+def _grid_fail(tag: str, detail: str) -> list[Violation]:
+    return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail=detail)]
+
+
 def _check_cartesian_grid(df, exp_scenarios, exp_seeds, n_draws, tag):
     cell_cols = ["period", "stratum"] if "stratum" in df.columns else ["period"]
     ref_cells = None
     for _, grp in df.groupby(["scenario", "seed", "draw_id"], sort=False):
         cells = frozenset(grp[cell_cols].itertuples(index=False, name=None))
         if not cells:
-            return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="empty grid slice")]
+            return _grid_fail(tag, "empty grid slice")
         if ref_cells is None:
             ref_cells = cells
         elif cells != ref_cells:
-            return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="incomplete Cartesian grid")]
+            return _grid_fail(tag, "incomplete Cartesian grid")
     expected_rows = len(exp_scenarios) * len(exp_seeds) * n_draws * (len(ref_cells) if ref_cells else 0)
-    if len(df) != expected_rows:
-        msg = f"row count {len(df)} != Cartesian {expected_rows}"
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail=msg)]
-    return []
+    return _grid_fail(tag, f"row count {len(df)} != Cartesian {expected_rows}") if len(df) != expected_rows else []
 
 
 def validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag) -> list[Violation]:
     """Validate Cartesian (scenario, seed, draw_id, period[, stratum]) completeness."""
     if df["scenario"].isna().any() or set(df["scenario"].unique()) != set(exp_scenarios):
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="unexpected scenario set")]
+        return _grid_fail(tag, "unexpected scenario set")
     seeds = _strict_int_values(df["seed"])
     if seeds is None or set(seeds) != {int(s) for s in exp_seeds}:
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="invalid/NaN or unexpected seeds")]
+        return _grid_fail(tag, "invalid/NaN or unexpected seeds")
     draws = _strict_int_values(df["draw_id"])
     if draws is None or set(draws) != set(range(n_draws)):
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="invalid/NaN or incomplete draw_id")]
+        return _grid_fail(tag, "invalid/NaN or incomplete draw_id")
     if df["period"].isna().any() or int(df["period"].nunique()) < 1:
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="missing or empty periods")]
+        return _grid_fail(tag, "missing or empty periods")
     has_stratum = "stratum" in df.columns
     if has_stratum and df["stratum"].isna().any():
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail="null stratum values")]
+        return _grid_fail(tag, "null stratum values")
     keys = ["scenario", "seed", "draw_id", "period"] + (["stratum"] if has_stratum else [])
     if df.duplicated(subset=keys).any():
-        return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail=f"duplicate rows on {keys}")]
+        return _grid_fail(tag, f"duplicate rows on {keys}")
     return _check_cartesian_grid(df, exp_scenarios, exp_seeds, n_draws, tag)
 
 
@@ -246,9 +232,9 @@ def merge_strict(left: pd.DataFrame, right: pd.DataFrame, cols, *, seed_key: str
             left[keep], right[keep], on=keys, how="outer", suffixes=("_l", "_r"), indicator=True, validate="one_to_one"
         )
     except Exception as exc:
-        return None, [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, "grid_merge", detail=f"merge error: {exc}")]
+        return None, _grid_fail("grid_merge", f"merge error: {exc}")
     if len(merged) != len(left) or len(merged) != len(right) or not (merged["_merge"] == "both").all():
-        return None, [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, "grid_merge", detail="mismatched row keys")]
+        return None, _grid_fail("grid_merge", "mismatched row keys")
     return merged, []
 
 
@@ -333,6 +319,6 @@ def check_period_column(df: pd.DataFrame, pcol: str, subj: str) -> list[Violatio
     for pv in df[pcol].tolist():
         pk = safe_period_cmp(pv)
         if pk is None or (p_kind is not None and pk[0] != p_kind):
-            return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, subj, detail=f"invalid/mixed period {pv!r}")]
+            return _grid_fail(subj, f"invalid/mixed period {pv!r}")
         p_kind = pk[0]
     return []

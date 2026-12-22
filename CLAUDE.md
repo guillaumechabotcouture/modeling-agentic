@@ -1,5 +1,8 @@
 # CLAUDE.md — `modeling-agentic v5.3` Engineering Rules
 
+> **Dev Workflow:** Follow `docs/DEV_WORKFLOW.md` (Intersection-First fan-out across Antigravity + Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`, plus Sol-HC `gpt-6.2-sol-healthcare` for scientific autopsies;
+> single upfront Go/No-Go gate after spec synthesis, dual Codex+Claude diff audit before PRs, and pause before paid Coiled sweeps).
+
 ## Non-Negotiable Architecture & Anti-Bloat Rules
 1. **Branch Target & Workspace Safety:** All `v5` PRs target `feat/v501-phase2-host-eval-runner` — **NEVER** merge to `main`. Never touch the root `v2` checkout, read-only benchmark repos, or unrelated Coiled clusters.
 2. **Anti-Bloat & Zero Zone-B Smuggling:** Zone B (`ZONE_B_SCIENTIFIC_ALLOWLIST` in `tests/test_arch_complexity_budgets.py`) is strictly for builder-facing scientific kernels (`calib_samplers`, `cea`, `sbc`, `acquire`, etc.). **Never** smuggle control-plane/orchestration/audit helpers into `v3/lib/`, and **never** bump `zone_a_aggregate_ast` or `control_helper_aggregate_ast`. Any new file under `v3/lib/` outside `ZONE_B_SCIENTIFIC_ALLOWLIST` automatically falls under Zone-A strict ceilings.

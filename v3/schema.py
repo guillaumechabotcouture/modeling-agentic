@@ -4,6 +4,8 @@ Stdlib + PyYAML + v3.error_codes only; zero domain literals.
 """
 from __future__ import annotations
 
+import calendar
+import datetime as dt
 import math
 import re
 from dataclasses import asdict, dataclass, field
@@ -24,6 +26,9 @@ FlowRole = Literal["treated", "billed", "wasted", "screened_negative"]
 ConservationRole = Literal["min_state", "total_mass", "ledger_residual"]
 CostRole = Literal["total", "component"]
 HealthDirection = Literal["benefit", "burden"]
+AggregationKind = Literal["sum", "mean", "last"]
+EstimandReducer = Literal["sum", "snapshot", "mean", "last"]
+EstimandContrast = Literal["level", "difference", "relative_reduction"]
 ParameterRole = Literal["calibrated", "marginalized", "prior_propagated", "operational_psa"]
 FindingImpact = Literal["pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"]
 RemediationKind = Literal["model", "analysis", "external_evidence", "host_contract"]
@@ -37,6 +42,9 @@ _FLOW_ROLES = frozenset({"treated", "billed", "wasted", "screened_negative"})
 _CONSERVATION_ROLES = frozenset({"min_state", "total_mass", "ledger_residual"})
 _COST_ROLES = frozenset({"total", "component"})
 _HEALTH_DIRECTIONS = frozenset({"benefit", "burden"})
+_AGG_KINDS = frozenset({"sum", "mean", "last"})
+_ESTIMAND_REDUCERS = frozenset({"sum", "snapshot", "mean", "last"})
+_ESTIMAND_CONTRASTS = frozenset({"level", "difference", "relative_reduction"})
 _PARAM_ROLES = frozenset({"calibrated", "marginalized", "prior_propagated", "operational_psa"})
 _IMPACTS = frozenset({"pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"})
 _REMEDIATIONS = frozenset({"model", "analysis", "external_evidence", "host_contract"})
@@ -175,6 +183,69 @@ def _validate_scoped_params(params: Sequence[ParameterSpec], active_ids: set[str
         prior.update(covered)
 
 
+_ISO_Y_RE = re.compile(r"^(\d{4})$")
+_ISO_YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+_ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+_ISO_W_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
+
+
+def _bound_cmp_key(value: Any, ctx: str) -> tuple[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise SchemaError(f"{ctx}: period bound cannot be bool")
+    if isinstance(value, (int, float)):
+        return ("num", _req_finite(value, ctx))
+    text = _req_str(value, ctx)
+    try:
+        if m := _ISO_YMD_RE.match(text):
+            return ("iso:D", dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+        if m := _ISO_YM_RE.match(text):
+            y, mo = int(m.group(1)), int(m.group(2))
+            return ("iso:M", dt.date(y, mo, calendar.monthrange(y, mo)[1]))
+        if m := _ISO_W_RE.match(text):
+            return ("iso:W", dt.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 7))
+        if m := _ISO_Y_RE.match(text):
+            return ("iso:Y", dt.date(int(m.group(1)), 12, 31))
+    except ValueError as exc:
+        raise SchemaError(f"{ctx}: invalid ISO calendar period bound {text!r}: {exc}") from exc
+    raise SchemaError(f"{ctx}: period bound must be int, float, or ISO period string, got {text!r}")
+
+
+def _validate_estimands(estimands: Sequence[EstimandSpec], targets: Sequence[TargetSpec]) -> None:
+    _check_unique([e.estimand_id for e in estimands], "ManifestV2.estimands")
+    by_tid = {t.target_id: t for t in targets}
+    reserved: set[str] = set(by_tid)
+    for tid in by_tid:
+        reserved.update((f"incremental_{tid}", f"{tid}_averted", f"{tid}_pct_change", f"{tid}_pct_reduction"))
+    for e in estimands:
+        if e.estimand_id in reserved:
+            raise SchemaError(
+                f"EstimandSpec({e.estimand_id}): estimand_id collides with target or default contrast name"
+            )
+        t = by_tid.get(e.target_id)
+        if t is None:
+            raise SchemaError(f"EstimandSpec({e.estimand_id}): unknown target_id {e.target_id!r}")
+        if e.reducer == "sum":
+            additive = t.kind in ("health_flow", "resource_flow", "cost_flow") or t.aggregation == "sum"
+            if not additive or t.conservation_role == "min_state" or t.aggregation in ("mean", "last"):
+                raise SchemaError(
+                    f"EstimandSpec({e.estimand_id}): reducer='sum' forbidden on non-additive target {t.target_id!r} ({t.kind})"
+                )
+
+
+def _from_mapping(cls: type[Any], raw: Any, ctx: str, tuple_fields: tuple[str, ...] = ()) -> Any:
+    data = dict(_req_mapping(raw, ctx))
+    _deny_unknown(data, cls._KEYS, ctx)
+    for fname in tuple_fields:
+        if fname in data and data[fname] is not None:
+            data[fname] = _req_str_tuple(data[fname], f"{ctx}.{fname}")
+    try:
+        return cls(**data)
+    except TypeError as exc:
+        raise SchemaError(f"{ctx}: {exc}") from exc
+
+
 def _to_plain(obj: Any) -> Any:
     if isinstance(obj, (tuple, list)):
         return [_to_plain(v) for v in obj]
@@ -212,16 +283,7 @@ class HypothesisRef:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "active_hypotheses") -> HypothesisRef:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        return cls(
-            id=_req_str(data.get("id"), f"{ctx}.id"),
-            weight=_req_finite(data.get("weight"), f"{ctx}.weight"),
-            posterior_path=_req_str(data.get("posterior_path"), f"{ctx}.posterior_path"),
-            fold_posteriors=_req_str_dict(data.get("fold_posteriors", {}), f"{ctx}.fold_posteriors"),
-            inference_kind=_req_choice(data.get("inference_kind", "mcmc"), _INFERENCE_KINDS, f"{ctx}.inference_kind"),
-            uses_surrogate=_req_bool(data.get("uses_surrogate", False), f"{ctx}.uses_surrogate"),
-        )
+        return _from_mapping(cls, raw, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain(asdict(self))
@@ -241,9 +303,7 @@ class RejectedHypothesisRef:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "rejected_hypotheses") -> RejectedHypothesisRef:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        return cls(id=_req_str(data.get("id"), f"{ctx}.id"), reason=_req_str(data.get("reason"), f"{ctx}.reason"))
+        return _from_mapping(cls, raw, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -273,15 +333,7 @@ class EngineSpec:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "engine") -> EngineSpec:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        return cls(
-            kind=_req_choice(data.get("kind"), _ENGINE_KINDS, f"{ctx}.kind"),
-            discretization=_req_choice(data.get("discretization"), _DISCRETIZATION_KINDS, f"{ctx}.discretization"),
-            crn_in_place_efficacy=_req_bool(data.get("crn_in_place_efficacy", True), f"{ctx}.crn_in_place_efficacy"),
-            crn_zero_coverage=_req_bool(data.get("crn_zero_coverage", True), f"{ctx}.crn_zero_coverage"),
-            probe_replicates=_req_int(data.get("probe_replicates", 8), f"{ctx}.probe_replicates", min_value=1),
-        )
+        return _from_mapping(cls, raw, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -301,60 +353,90 @@ class TargetSpec:
     lever_priced_id: str | None = None
     cost_role: CostRole | None = None
     health_direction: HealthDirection | None = None
+    aggregation: AggregationKind | None = None
     _KEYS = frozenset({
         "target_id", "kind", "lever_id", "flow_role", "conservation_role",
-        "perspective", "cost_basis", "lever_priced_id", "cost_role", "health_direction",
+        "perspective", "cost_basis", "lever_priced_id", "cost_role", "health_direction", "aggregation",
     })
 
     def __post_init__(self) -> None:
-        _req_str(self.target_id, "TargetSpec.target_id")
-        _req_choice(self.kind, _TARGET_KINDS, f"TargetSpec({self.target_id}).kind")
-        if self.flow_role is not None:
-            _req_choice(self.flow_role, _FLOW_ROLES, f"TargetSpec({self.target_id}).flow_role")
-        if self.conservation_role is not None:
-            _req_choice(self.conservation_role, _CONSERVATION_ROLES, f"TargetSpec({self.target_id}).conservation_role")
-            if self.kind != "conservation":
-                raise SchemaError(f"TargetSpec({self.target_id}): conservation_role only allowed on conservation targets")
-        if self.cost_role is not None:
-            _req_choice(self.cost_role, _COST_ROLES, f"TargetSpec({self.target_id}).cost_role")
-            if self.kind != "cost_flow":
-                raise SchemaError(f"TargetSpec({self.target_id}): cost_role only allowed on cost_flow targets")
-        if self.health_direction is not None:
-            _req_choice(self.health_direction, _HEALTH_DIRECTIONS, f"TargetSpec({self.target_id}).health_direction")
-            if self.kind not in ("health_flow", "observable"):
-                raise SchemaError(f"TargetSpec({self.target_id}): health_direction only allowed on health_flow/observable")
+        tid = _req_str(self.target_id, "TargetSpec.target_id")
+        _req_choice(self.kind, _TARGET_KINDS, f"TargetSpec({tid}).kind")
+        for attr, allowed, req_kinds in (
+            ("flow_role", _FLOW_ROLES, None),
+            ("conservation_role", _CONSERVATION_ROLES, ("conservation",)),
+            ("cost_role", _COST_ROLES, ("cost_flow",)),
+            ("health_direction", _HEALTH_DIRECTIONS, ("health_flow", "observable")),
+            ("aggregation", _AGG_KINDS, None),
+        ):
+            val = getattr(self, attr)
+            if val is not None:
+                _req_choice(val, allowed, f"TargetSpec({tid}).{attr}")
+                if req_kinds is not None and self.kind not in req_kinds:
+                    raise SchemaError(f"TargetSpec({tid}): {attr} only allowed on {'/'.join(req_kinds)} targets")
         for attr in ("lever_id", "perspective", "cost_basis", "lever_priced_id"):
-            _opt_str(getattr(self, attr), f"TargetSpec({self.target_id}).{attr}")
+            _opt_str(getattr(self, attr), f"TargetSpec({tid}).{attr}")
         if self.lever_id is not None and self.lever_priced_id is not None and self.lever_id != self.lever_priced_id:
-            raise SchemaError(f"TargetSpec({self.target_id}): conflicting lever_id and lever_priced_id")
+            raise SchemaError(f"TargetSpec({tid}): conflicting lever_id and lever_priced_id")
         if self.kind == "resource_flow" and (self.lever_id is None or self.flow_role is None):
-            raise SchemaError(f"TargetSpec({self.target_id}): resource_flow requires lever_id and flow_role")
+            raise SchemaError(f"TargetSpec({tid}): resource_flow requires lever_id and flow_role")
         if self.kind == "cost_flow" and self.perspective is None:
-            raise SchemaError(f"TargetSpec({self.target_id}): cost_flow requires perspective")
+            raise SchemaError(f"TargetSpec({tid}): cost_flow requires perspective")
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "targets") -> TargetSpec:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        flow_raw = data.get("flow_role")
-        cons_raw = data.get("conservation_role")
-        crole_raw = data.get("cost_role")
-        hdir_raw = data.get("health_direction")
-        return cls(
-            target_id=_req_str(data.get("target_id"), f"{ctx}.target_id"),
-            kind=_req_choice(data.get("kind"), _TARGET_KINDS, f"{ctx}.kind"),
-            lever_id=_opt_str(data.get("lever_id"), f"{ctx}.lever_id"),
-            flow_role=None if flow_raw is None else _req_choice(flow_raw, _FLOW_ROLES, f"{ctx}.flow_role"),
-            conservation_role=None if cons_raw is None else _req_choice(cons_raw, _CONSERVATION_ROLES, f"{ctx}.conservation_role"),
-            perspective=_opt_str(data.get("perspective"), f"{ctx}.perspective"),
-            cost_basis=_opt_str(data.get("cost_basis"), f"{ctx}.cost_basis"),
-            lever_priced_id=_opt_str(data.get("lever_priced_id"), f"{ctx}.lever_priced_id"),
-            cost_role=None if crole_raw is None else _req_choice(crole_raw, _COST_ROLES, f"{ctx}.cost_role"),
-            health_direction=None if hdir_raw is None else _req_choice(hdir_raw, _HEALTH_DIRECTIONS, f"{ctx}.health_direction"),
-        )
+        return _from_mapping(cls, raw, ctx)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if out.get("aggregation") is None:
+            out.pop("aggregation", None)
+        return out
+
+
+@dataclass(frozen=True)
+class EstimandSpec:
+    """Typed host-computed policy estimand evaluated on matched posterior draws."""
+
+    estimand_id: str
+    target_id: str
+    scenario: str
+    reducer: EstimandReducer = "sum"
+    contrast: EstimandContrast = "level"
+    comparator: str | None = None
+    stratum: str | None = None
+    period_start: int | float | str | None = None
+    period_end: int | float | str | None = None
+    unit: str | None = None
+    direction: HealthDirection | None = None
+    _KEYS = frozenset({
+        "estimand_id", "target_id", "scenario", "reducer", "contrast",
+        "comparator", "stratum", "period_start", "period_end", "unit", "direction",
+    })
+
+    def __post_init__(self) -> None:
+        for attr in ("estimand_id", "target_id", "scenario"):
+            _req_str(getattr(self, attr), f"EstimandSpec.{attr}")
+        eid = self.estimand_id
+        _req_choice(self.reducer, _ESTIMAND_REDUCERS, f"EstimandSpec({eid}).reducer")
+        _req_choice(self.contrast, _ESTIMAND_CONTRASTS, f"EstimandSpec({eid}).contrast")
+        for attr in ("comparator", "stratum", "unit"):
+            _opt_str(getattr(self, attr), f"EstimandSpec({eid}).{attr}")
+        if self.contrast == "level" and self.comparator is not None:
+            raise SchemaError(f"EstimandSpec({eid}): comparator forbidden when contrast='level'")
+        if self.direction is not None:
+            _req_choice(self.direction, _HEALTH_DIRECTIONS, f"EstimandSpec({eid}).direction")
+        lo_k = _bound_cmp_key(self.period_start, f"EstimandSpec({eid}).period_start")
+        hi_k = _bound_cmp_key(self.period_end, f"EstimandSpec({eid}).period_end")
+        if lo_k is not None and hi_k is not None and lo_k[0] == hi_k[0] and lo_k[1] > hi_k[1]:
+            raise SchemaError(f"EstimandSpec({eid}): period_start ({self.period_start!r}) > period_end ({self.period_end!r})")
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str = "estimands") -> EstimandSpec:
+        return _from_mapping(cls, raw, ctx)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_plain(asdict(self))
 
 
 @dataclass(frozen=True)
@@ -383,16 +465,7 @@ class ParameterSpec:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "parameters") -> ParameterSpec:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        hids_raw = data.get("hypothesis_ids")
-        return cls(
-            name=_req_str(data.get("name"), f"{ctx}.name"),
-            role=_req_choice(data.get("role"), _PARAM_ROLES, f"{ctx}.role"),
-            lower=_opt_finite(data.get("lower"), f"{ctx}.lower"),
-            upper=_opt_finite(data.get("upper"), f"{ctx}.upper"),
-            hypothesis_ids=None if hids_raw is None else _req_str_tuple(hids_raw, f"{ctx}.hypothesis_ids"),
-        )
+        return _from_mapping(cls, raw, ctx, ("hypothesis_ids",))
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain(asdict(self))
@@ -410,10 +483,11 @@ class ManifestV2:
     parameters: tuple[ParameterSpec, ...] = ()
     contract_levers: tuple[str, ...] = ()
     invariants: tuple[str, ...] = ()
+    estimands: tuple[EstimandSpec, ...] = ()
     notes: str = ""
     _KEYS = frozenset({
         "schema_version", "active_hypotheses", "rejected_hypotheses", "engine",
-        "targets", "parameters", "contract_levers", "invariants", "notes",
+        "targets", "parameters", "contract_levers", "invariants", "estimands", "notes",
     })
 
     def __post_init__(self) -> None:
@@ -436,34 +510,27 @@ class ManifestV2:
         _validate_scoped_params(self.parameters, set(active_ids))
         _check_unique(self.contract_levers, "ManifestV2.contract_levers")
         _validate_invariants(self.invariants)
+        _validate_estimands(self.estimands, self.targets)
         _req_str(self.notes, "ManifestV2.notes", allow_empty=True)
 
     @classmethod
     def from_dict(cls, raw: Any) -> ManifestV2:
         data = _req_mapping(raw, "ManifestV2")
         _deny_unknown(data, cls._KEYS, "ManifestV2")
+        def _seq(key: str, item_cls: type[Any], default: Any = ()) -> tuple[Any, ...]:
+            items = _req_seq(data.get(key, default) if default is not None else data.get(key), f"ManifestV2.{key}")
+            return tuple(item_cls.from_dict(x, f"{key}[{i}]") for i, x in enumerate(items))
         return cls(
-            schema_version=_req_int(data.get("schema_version"), "ManifestV2.schema_version"),
-            active_hypotheses=tuple(
-                HypothesisRef.from_dict(x, f"active_hypotheses[{i}]")
-                for i, x in enumerate(_req_seq(data.get("active_hypotheses"), "ManifestV2.active_hypotheses"))
-            ),
-            rejected_hypotheses=tuple(
-                RejectedHypothesisRef.from_dict(x, f"rejected_hypotheses[{i}]")
-                for i, x in enumerate(_req_seq(data.get("rejected_hypotheses", ()), "ManifestV2.rejected_hypotheses"))
-            ),
+            schema_version=data.get("schema_version"),  # type: ignore[arg-type]
+            active_hypotheses=_seq("active_hypotheses", HypothesisRef, None),
+            rejected_hypotheses=_seq("rejected_hypotheses", RejectedHypothesisRef),
             engine=EngineSpec.from_dict(data.get("engine"), "engine"),
-            targets=tuple(
-                TargetSpec.from_dict(x, f"targets[{i}]")
-                for i, x in enumerate(_req_seq(data.get("targets", ()), "ManifestV2.targets"))
-            ),
-            parameters=tuple(
-                ParameterSpec.from_dict(x, f"parameters[{i}]")
-                for i, x in enumerate(_req_seq(data.get("parameters", ()), "ManifestV2.parameters"))
-            ),
+            targets=_seq("targets", TargetSpec),
+            parameters=_seq("parameters", ParameterSpec),
             contract_levers=_req_str_tuple(data.get("contract_levers", ()), "ManifestV2.contract_levers"),
             invariants=_req_str_tuple(data.get("invariants", ()), "ManifestV2.invariants"),
-            notes=_req_str(data.get("notes", ""), "ManifestV2.notes", allow_empty=True),
+            estimands=_seq("estimands", EstimandSpec),
+            notes=data.get("notes", ""),  # type: ignore[arg-type]
         )
 
     @classmethod
@@ -478,7 +545,13 @@ class ManifestV2:
         return cls.from_dict(payload)
 
     def to_dict(self) -> dict[str, Any]:
-        return _to_plain(asdict(self))
+        out = _to_plain(asdict(self))
+        if not self.estimands:
+            out.pop("estimands", None)
+        for t in out.get("targets", ()):
+            if isinstance(t, dict) and t.get("aggregation") is None:
+                t.pop("aggregation", None)
+        return out
 
 
 @dataclass(frozen=True)
@@ -512,21 +585,7 @@ class ReviewFinding:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "ReviewFinding") -> ReviewFinding:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        return cls(
-            finding_id=_req_str(data.get("finding_id"), f"{ctx}.finding_id"),
-            reviewer=_req_str(data.get("reviewer"), f"{ctx}.reviewer"),
-            reviewer_family=_req_str(data.get("reviewer_family"), f"{ctx}.reviewer_family"),
-            artifact_digest=_req_str(data.get("artifact_digest"), f"{ctx}.artifact_digest"),
-            entity=_req_str(data.get("entity"), f"{ctx}.entity"),
-            check=_req_str(data.get("check"), f"{ctx}.check"),
-            impact=_req_choice(data.get("impact"), _IMPACTS, f"{ctx}.impact"),
-            affected_claims=_req_str_tuple(data.get("affected_claims", ()), f"{ctx}.affected_claims"),
-            explanation=_req_str(data.get("explanation"), f"{ctx}.explanation"),
-            requested_evidence=_req_str(data.get("requested_evidence", ""), f"{ctx}.requested_evidence", allow_empty=True),
-            remediation=_req_choice(data.get("remediation", "model"), _REMEDIATIONS, f"{ctx}.remediation"),
-        )
+        return _from_mapping(cls, raw, ctx, ("affected_claims",))
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain(asdict(self))
@@ -556,16 +615,7 @@ class ClosureEvent:
 
     @classmethod
     def from_dict(cls, raw: Any, ctx: str = "ClosureEvent") -> ClosureEvent:
-        data = _req_mapping(raw, ctx)
-        _deny_unknown(data, cls._KEYS, ctx)
-        return cls(
-            finding_id=_req_str(data.get("finding_id"), f"{ctx}.finding_id"),
-            reviewer=_req_str(data.get("reviewer"), f"{ctx}.reviewer"),
-            reviewer_family=_req_str(data.get("reviewer_family"), f"{ctx}.reviewer_family"),
-            reviewed_artifact_digest=_req_str(data.get("reviewed_artifact_digest"), f"{ctx}.reviewed_artifact_digest"),
-            resolution=_req_choice(data.get("resolution"), _RESOLUTIONS, f"{ctx}.resolution"),
-            evidence_note=_req_str(data.get("evidence_note"), f"{ctx}.evidence_note"),
-        )
+        return _from_mapping(cls, raw, ctx)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

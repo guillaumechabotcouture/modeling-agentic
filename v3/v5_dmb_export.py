@@ -46,32 +46,29 @@ def _refuse_symlink(path: Path, label: str) -> None:
         raise SchemaError(f"Refusing symlink {label}: {path}")
 
 
-def _read_json_optional(path: Path, label: str, *, allow_list: bool = False) -> Any:
+def _read_parsed_optional(path: Path, label: str, loader: Any, kind_name: str, allowed: tuple[type, ...]) -> Any:
     _refuse_symlink(path, label)
     if not path.exists():
         return None
     if not path.is_file():
         raise SchemaError(f"Expected regular file for {label}: {path}")
     try:
-        raw = json.loads(read_text_nofollow(path))
+        raw = loader(read_text_nofollow(path))
     except Exception as exc:
-        raise SchemaError(f"Invalid JSON in {label} ({path}): {exc}") from exc
-    if not isinstance(raw, (dict, list) if allow_list else dict):
-        raise SchemaError(f"{label} has unexpected JSON type: {type(raw).__name__}")
-    return raw
+        raise SchemaError(f"Invalid {kind_name} in {label} ({path}): {exc}") from exc
+    if not isinstance(raw, allowed):
+        if allowed == (Mapping,):
+            return None
+        raise SchemaError(f"{label} has unexpected {kind_name} type: {type(raw).__name__}")
+    return dict(raw) if allowed == (Mapping,) else raw
+
+
+def _read_json_optional(path: Path, label: str, *, allow_list: bool = False) -> Any:
+    return _read_parsed_optional(path, label, json.loads, "JSON", (dict, list) if allow_list else (dict,))
 
 
 def _read_yaml_optional(path: Path, label: str) -> dict[str, Any] | None:
-    _refuse_symlink(path, label)
-    if not path.exists():
-        return None
-    if not path.is_file():
-        raise SchemaError(f"Expected regular file for {label}: {path}")
-    try:
-        raw = yaml.safe_load(read_text_nofollow(path))
-    except Exception as exc:
-        raise SchemaError(f"Invalid YAML in {label} ({path}): {exc}") from exc
-    return dict(raw) if isinstance(raw, Mapping) else None
+    return _read_parsed_optional(path, label, yaml.safe_load, "YAML", (Mapping,))
 
 
 def _ensure_scenarios_csv(

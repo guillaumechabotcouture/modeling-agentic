@@ -170,9 +170,9 @@
   "control_helper_ratchet": {
     "v3/lib/dmb_format.py": {
       "mod_ast": 15110,
-      "mod_branches": 650,
-      "max_fn_cc": 52,
-      "max_fn_ast": 1057,
+      "mod_branches": 616,
+      "max_fn_cc": 36,
+      "max_fn_ast": 872,
       "max_fn_args": 7,
       "long_code_lines": 0
     },

@@ -141,53 +141,48 @@ def _emit_group_token(tokens: dict[str, Any], scen: str, tgt: str, rows: Sequenc
             tokens[f"R:scen:{scen}:{tgt}:{per}:point"] = pt
 
 
-def _populate_long_scenarios(rows: Sequence[Mapping[str, Any]], tgt_col: str, tokens: dict[str, Any]) -> None:
+def _populate_long_scenarios(
+    rows: Sequence[Mapping[str, Any]], tgt_col: str, tokens: dict[str, Any], skip_targets: frozenset[str] = frozenset(),
+) -> None:
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
     for row in rows:
         scen, tgt = str(row.get("scenario", "")).strip(), str(row.get(tgt_col, "")).strip()
-        if scen and tgt:
+        if scen and tgt and tgt not in skip_targets:
             grouped.setdefault((scen, tgt), []).append(row)
     for (scen, tgt), grp in sorted(grouped.items()):
         _emit_group_token(tokens, scen, tgt, grp)
 
 
-def _populate_wide_scenarios(rows: Sequence[Mapping[str, Any]], fieldnames: Sequence[str], tokens: dict[str, Any]) -> None:
-    target_cols = [c for c in fieldnames if c and c not in _INDEX_COLS]
+def _populate_scenario_tokens(
+    receipt: Any, tokens: dict[str, Any], app_dir: Path, skip_targets: frozenset[str] = frozenset(),
+) -> None:
+    rows: list[Mapping[str, Any]] = list(_get_field(receipt, "scenarios_rows") or ())
+    if not rows:
+        csv_path_raw = _get_field(receipt, "scenarios_csv_path")
+        if not csv_path_raw:
+            return
+        csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
+        if not csv_path.is_file() or csv_path.is_symlink():
+            return
+        expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
+        if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
+            raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
+        with csv_path.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+    if not rows or "scenario" not in rows[0]:
+        return
+    fnames = list(rows[0].keys())
+    if (tgt_col := next((c for c in ("target_id", "target", "metric") if c in fnames), "")):
+        _populate_long_scenarios(rows, tgt_col, tokens, skip_targets)
+        return
+    t_cols = [c for c in fnames if c and c not in _INDEX_COLS and c not in skip_targets]
     by_scen: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
         if scen := str(row.get("scenario", "")).strip():
             by_scen.setdefault(scen, []).append(row)
     for scen, grp in sorted(by_scen.items()):
         if len(grp) == 1:
-            tokens.update({f"R:scen:{scen}:{c}:point": v for c in target_cols if (v := _to_finite(grp[0].get(c))) is not None})
-
-
-def _populate_scenario_tokens(receipt: Any, tokens: dict[str, Any], app_dir: Path) -> None:
-    in_mem = _get_field(receipt, "scenarios_rows")
-    if in_mem:
-        rows = list(in_mem)
-        fnames = list(rows[0].keys()) if rows else []
-        if (tgt_col := next((c for c in ("target_id", "target") if c in fnames), "")):
-            _populate_long_scenarios(rows, tgt_col, tokens)
-            return
-    csv_path_raw = _get_field(receipt, "scenarios_csv_path")
-    if not csv_path_raw:
-        return
-    csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
-    if not csv_path.is_file() or csv_path.is_symlink():
-        return
-    expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
-    if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
-        raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
-    with csv_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        fnames, rows = list(reader.fieldnames or ()), list(reader)
-    if not rows or "scenario" not in fnames:
-        return
-    if (tgt_col := next((c for c in ("target", "target_id") if c in fnames), "")):
-        _populate_long_scenarios(rows, tgt_col, tokens)
-    else:
-        _populate_wide_scenarios(rows, fnames, tokens)
+            tokens.update({f"R:scen:{scen}:{c}:point": v for c in t_cols if (v := _to_finite(grp[0].get(c))) is not None})
 
 
 def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
@@ -214,19 +209,34 @@ def _set_scalar_token(tokens: dict[str, Any], key: str, val: Any) -> None:
         tokens[key] = val
 
 
-def _populate_cea_tokens(cea: Any, tokens: dict[str, Any]) -> None:
+def _emit_table_tokens(rows: Any, id_key: str, prefix: str, fields: Sequence[tuple[str, str]], tokens: dict[str, Any]) -> None:
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return
+    for row in rows:
+        if isinstance(row, Mapping) and isinstance(rid := row.get(id_key), str) and rid:
+            for fk, suf in fields:
+                if row.get(fk) is not None:
+                    _set_scalar_token(tokens, f"{prefix}:{rid}:{suf}", row[fk])
+
+
+def _populate_cea_tokens(cea: Any, tokens: dict[str, Any], *, withheld: bool = False) -> None:
     if not isinstance(cea, Mapping):
         return
+    f_cols = tuple((k, k) for k in ("cost", "effect", "inc_cost", "inc_effect", "icer", "comparator", "status"))
+    e_cols = (("point", "point"), ("ci_low", "lo"), ("ci_high", "hi"), ("status", "status"), ("reason", "reason"))
     for key, val in sorted(cea.items()):
         if isinstance(val, Mapping):
             for sk, sv in sorted(val.items()):
                 _set_scalar_token(tokens, f"R:cea:{key}:{sk}", sv)
-        elif key == "frontier" and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
-            for row in val:
-                if isinstance(row, Mapping) and isinstance(strat := row.get("strategy"), str) and strat:
-                    for fk in ("cost", "effect", "inc_cost", "inc_effect", "icer", "comparator", "status"):
-                        if fk in row:
-                            _set_scalar_token(tokens, f"R:cea:frontier:{strat}:{fk}", row[fk])
+        elif key == "frontier":
+            _emit_table_tokens(val, "strategy", "R:cea:frontier", f_cols, tokens)
+        elif key == "estimands":
+            if withheld and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+                for row in val:
+                    if isinstance(row, Mapping) and isinstance(rid := row.get("estimand_id"), str) and rid:
+                        tokens[f"R:est:{rid}:status"] = "withheld"
+            else:
+                _emit_table_tokens(val, "estimand_id", "R:est", e_cols, tokens)
         else:
             _set_scalar_token(tokens, f"R:cea:{key}", val)
 
@@ -234,6 +244,7 @@ def _populate_cea_tokens(cea: Any, tokens: dict[str, Any]) -> None:
 def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
     """Render authoritative immutable output/host_numbers.json reference tokens."""
     decision = holdout_receipt.decision
+    withheld = decision.verdict.value == "WITHHELD"
     tokens: dict[str, Any] = {
         "R:meta:committed_digest": str(holdout_receipt.committed_digest),
         "R:meta:holdout_looks": int(holdout_receipt.holdout_looks),
@@ -245,9 +256,16 @@ def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
         tokens["R:meta:policy_information_cutoff"] = (
             cutoff if isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool) else str(cutoff)
         )
+    cea = _get_field(holdout_receipt, "cea_summary")
+    est_rows = cea.get("estimands") if isinstance(cea, Mapping) else None
+    skip_est = (
+        frozenset(str(r["estimand_id"]) for r in est_rows if isinstance(r, Mapping) and r.get("estimand_id"))
+        if (withheld and isinstance(est_rows, Sequence) and not isinstance(est_rows, (str, bytes)))
+        else frozenset()
+    )
     _populate_holdout_tokens(_get_field(holdout_receipt, "holdout_report"), tokens)
-    _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir))
-    _populate_cea_tokens(_get_field(holdout_receipt, "cea_summary"), tokens)
+    _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir), skip_est)
+    _populate_cea_tokens(cea, tokens, withheld=withheld)
     return write_json_nofollow(Path(app_dir) / "output" / "host_numbers.json", tokens)
 
 
@@ -356,15 +374,16 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     return (br, f"brief_render: unmatched={unm}, malformed={malf}") if (unm or malf) else (br, None)
 
 
+def _deadline_note(deadline_s: float | None) -> str:
+    if deadline_s is None:
+        return ""
+    dl_min = max(1, int(round(deadline_s / 60.0)))
+    return f"Wall-clock deadline: ~{dl_min} min ({int(deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+
+
 def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: float | None = None) -> str:
     """Compose the Stage-2a builder prompt with optional wall-clock branch deadline guidance."""
-    dl_note = (
-        f"Wall-clock deadline: ~{max(1, int(round(branch_deadline_s / 60.0)))} min ({int(branch_deadline_s)}s); "
-        "finish preflight and stop cleanly before timeout.\n"
-        if branch_deadline_s is not None
-        else ""
-    )
-    return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n{dl_note}"
+    return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n{_deadline_note(branch_deadline_s)}"
 
 
 def compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
@@ -392,13 +411,9 @@ def compose_critic_repair_prompt(
 ) -> str:
     """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
     payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
-    extras = ""
-    if has_support:
-        extras += "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n"
-    if deadline_s is not None:
-        dl_min = max(1, int(round(deadline_s / 60.0)))
-        extras += f"Wall-clock deadline: ~{dl_min} min ({int(deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
-    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{extras}```json\n{payload}\n```\n"
+    sup = "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n" if has_support else ""
+    dl = _deadline_note(deadline_s)
+    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{sup}{dl}```json\n{payload}\n```\n"
 
 
 def compose_critic_closure_prompt(

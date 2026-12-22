@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -864,10 +865,12 @@ def _slug(raw: str) -> str:
 
 
 def _put_scalar(scalars, used_raw, base_name, raw_id, entry):
-    key = _slug(base_name)
-    if key in used_raw and used_raw[key] != raw_id:
-        h = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:6]
-        key = f"{{key}}_h{{h}}"
+    base = _slug(base_name)
+    key, salt = base, 0
+    while key in used_raw and used_raw[key] != raw_id:
+        tag = f"{{raw_id}}\\x00{{salt}}" if salt else raw_id
+        key = f"{{base}}_h{{hashlib.sha256(tag.encode('utf-8')).hexdigest()[:6]}}"
+        salt += 1
     used_raw[key] = raw_id
     scalars[key] = entry
 
@@ -1021,25 +1024,90 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         raise SystemExit("Offline reproduction produced empty scenario forecast")
     if "period" in raw_df.columns and h_origin is not None:
         raw_df = raw_df.loc[[_period_ord_key(v) > _period_ord_key(h_origin) for v in raw_df["period"].tolist()]].copy()
-    targets = [t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id") in raw_df.columns]
+    targets = sorted(
+        [t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id") in raw_df.columns],
+        key=lambda t: str(t["target_id"]),
+    )
     if raw_df.empty or not targets:
         raise SystemExit("Offline reproduction produced no post-origin target forecasts")
     for t in targets:
         if not np.isfinite(raw_df[t["target_id"]].to_numpy(dtype=float)).all():
             raise SystemExit(f"Non-finite forecast values in scenario target {{t['target_id']}}")
-    dr_raw = cfg.get("discount_rate")
+    dr_raw, ppy_raw = cfg.get("discount_rate"), cfg.get("periods_per_year")
     dr = 0.03 if dr_raw is None else float(dr_raw)
-    ppy_raw = cfg.get("periods_per_year")
     ppy = 1.0 if (ppy_raw is None or float(ppy_raw) <= 0.0) else float(ppy_raw)
     has_s = "stratum" in raw_df.columns
     gcols = ["scenario", "draw_id"] + (["seed"] if "seed" in raw_df.columns else [])
     u_rows, d_rows = [], []
+
+    def _t_red(t):
+        if t.get("conservation_role") == "min_state":
+            return "min"
+        if t.get("aggregation"):
+            return str(t["aggregation"])
+        k = str(t.get("kind") or "")
+        return "mean" if k == "event_metric" else ("last" if k == "observable" else "sum")
+
+    def _t_sagg(t):
+        if not isinstance(t, dict):
+            return "mean"
+        if t.get("conservation_role") == "min_state":
+            return "min"
+        if str(t.get("kind") or "") in ("health_flow", "resource_flow", "cost_flow") or t.get("aggregation") == "sum":
+            return "sum"
+        return "mean"
+
+    def _r_ser(vals, red):
+        if red == "min":
+            return float(np.min(vals))
+        if red in ("last", "snapshot"):
+            return float(vals[-1])
+        return float(np.mean(vals)) if red == "mean" else float(np.sum(vals))
+
+    def _h_dir(t):
+        ex = t.get("health_direction")
+        if ex == "benefit":
+            return True
+        if ex == "burden":
+            return False
+        low = re.sub(r"[^a-z0-9]+", "_", str(t.get("target_id") or "").strip().lower()).strip("_")
+        toks = set(low.split("_")) if low else set()
+        inv = bool(toks & {{"averted", "prevented", "saved", "avoided", "reduced", "reduction"}})
+        bur_ph = ("years_of_life_lost", "life_years_lost", "years_lived_with_disability")
+        ben_ph = ("life_years_gained", "life_years_saved", "qalys_gained")
+        if any(p in low for p in bur_ph) or bool(toks & {{"daly", "dalys", "yll", "yld"}}):
+            return True if inv else False
+        if any(p in low for p in ben_ph):
+            return None if (toks & {{"lost", "loss", "burden"}}) else True
+        ben_b = "life_year" in low or "life_years" in low or bool(toks & {{"qaly", "qalys", "lyg"}})
+        bur_toks = {{
+            "death", "deaths", "mortality", "case", "cases", "infection", "infections",
+            "incidence", "hospitalization", "hospitalizations", "hosp", "burden", "loss", "lost",
+        }}
+        bur = bool(toks & bur_toks)
+        gain = bool(toks & {{"gain", "gained", "benefit"}})
+        if inv and (bur or ben_b or not (toks & {{"lost", "loss"}})):
+            return True
+        if ben_b and not bur:
+            return True
+        if bur and not ben_b and not gain:
+            return False
+        if gain and not bur:
+            return True
+        return None
+
+    def _est_pkey(val):
+        k, v = _parse_period(val)
+        if k == "str":
+            raise ValueError(f"invalid period {{val!r}}")
+        return ("num", float(v)) if k in ("int", "float") else (k, _cmp_key(k, v))
+
     for kvals, grp in raw_df.groupby(gcols, sort=False):
         k_t = kvals if isinstance(kvals, tuple) else (kvals,)
         base_r = dict(zip(gcols, k_t))
-        by_p = grp.groupby("period", sort=False).agg(
-            {{t["target_id"]: ("min" if t.get("conservation_role") == "min_state" else "sum") for t in targets}}
-        ).reset_index() if has_s else grp
+        reds = {{t["target_id"]: _t_red(t) for t in targets}}
+        saggs = {{t["target_id"]: _t_sagg(t) for t in targets}}
+        by_p = grp.groupby("period", sort=False).agg(saggs).reset_index() if has_s else grp
         order = sorted(range(len(by_p)), key=lambda i: _period_ord_key(by_p["period"].iloc[i]))
         ordered = by_p.iloc[order]
         dvec = np.power(1.0 + dr, -_elapsed_years(ordered["period"].tolist(), ppy))
@@ -1047,34 +1115,180 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         for t in targets:
             tid, kind = t["target_id"], str(t.get("kind") or "")
             vals = ordered[tid].to_numpy(dtype=float)
-            if t.get("conservation_role") == "min_state":
-                uv = dv = float(np.min(vals))
-            elif kind == "event_metric":
-                uv = dv = float(np.mean(vals))
-            else:
-                uv = float(np.sum(vals))
-                already = "discounted" in str(t.get("cost_basis") or "").lower().split("_")
-                dv = float(np.dot(vals, dvec)) if (kind in ("cost_flow", "health_flow") and not already and dr != 0.0) else uv
-            ur[tid], dr_row[tid] = uv, dv
+            red = reds[tid]
+            uv = _r_ser(vals, red)
+            already = "discounted" in str(t.get("cost_basis") or "").lower().split("_")
+            use_d = red == "sum" and kind in ("cost_flow", "health_flow") and not already and dr != 0.0
+            ur[tid], dr_row[tid] = uv, (float(np.dot(vals, dvec)) if use_d else uv)
         u_rows.append(ur)
         d_rows.append(dr_row)
     udf, ddf = pd.DataFrame(u_rows), pd.DataFrame(d_rows)
     s_out_rows, scen_map, scalars, used_raw = [], {{}}, {{}}, {{}}
-    for sc in sorted(str(s) for s in udf["scenario"].unique()):
+    _skip_k = frozenset({{"conservation", "resource_flow"}})
+    _skip_t = frozenset({{"min_state", "ledger_residual"}})
+    is_wh = str(base_ans.get("verdict") or "") == "WITHHELD"
+    sc_list = sorted(str(s) for s in udf["scenario"].unique())
+
+    def _add_srow(sc, tid, vals, kind, *, to_map=True, to_scal=True):
+        pt, lo, hi = float(np.median(vals)), float(np.quantile(vals, 0.025)), float(np.quantile(vals, 0.975))
+        if not (math.isfinite(pt) and math.isfinite(lo) and math.isfinite(hi)):
+            raise SystemExit(f"Non-finite quantile for {{sc}}:{{tid}}")
+        s_out_rows.append({{
+            "scenario": sc, "metric": tid, "target_id": tid,
+            "point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind,
+        }})
+        if to_map:
+            scen_map.setdefault(sc, {{}})[tid] = {{"point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind}}
+        if to_scal and kind not in _skip_k and tid not in _skip_t:
+            ent = {{"point": pt, "ci_low": lo, "ci_high": hi, "unit": kind}}
+            _put_scalar(scalars, used_raw, f"{{sc}}_{{tid}}", f"scen:{{sc}}\\x00{{tid}}", ent)
+        return pt, lo, hi
+
+    for sc in sc_list:
         sub = udf.loc[udf["scenario"] == sc]
         for t in targets:
-            tid, kind = t["target_id"], str(t.get("kind") or "count")
-            vals = sub[tid].to_numpy(dtype=float)
-            pt, lo, hi = float(np.median(vals)), float(np.quantile(vals, 0.025)), float(np.quantile(vals, 0.975))
-            if not (math.isfinite(pt) and math.isfinite(lo) and math.isfinite(hi)):
-                raise SystemExit(f"Non-finite quantile for {{sc}}:{{tid}}")
-            s_out_rows.append({{"scenario": sc, "metric": tid, "target_id": tid, "point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind}})
-            scen_map.setdefault(sc, {{}})[tid] = {{"point": pt, "ci_low": lo, "ci_high": hi, "units_or_kind": kind}}
-            _put_scalar(scalars, used_raw, f"{{sc}}_{{tid}}", f"scen:{{sc}}\\x00{{tid}}", {{"point": pt, "ci_low": lo, "ci_high": hi, "unit": kind}})
+            _add_srow(sc, t["target_id"], sub[t["target_id"]].to_numpy(dtype=float), str(t.get("kind") or "count"))
+    if base_sc in sc_list:
+        dkeys = ["draw_id"] + (["seed"] if "seed" in udf.columns else [])
+        ex_tids = {{t["target_id"] for t in targets}}
+        bdf = udf.loc[udf["scenario"] == base_sc].set_index(dkeys)
+        for t in targets:
+            if t.get("kind") != "health_flow" and not (t.get("kind") == "observable" and t.get("health_direction")):
+                continue
+            hi_b = _h_dir(t)
+            if hi_b is None:
+                continue
+            tid = t["target_id"]
+            dn = f"incremental_{{tid}}" if hi_b else f"{{tid}}_averted"
+            pn = f"{{tid}}_pct_change" if hi_b else f"{{tid}}_pct_reduction"
+            dk = "contrast_incremental" if hi_b else "contrast_averted"
+            pk = "contrast_pct_change" if hi_b else "contrast_pct_reduction"
+            for sc in sc_list:
+                s_idx = udf.loc[udf["scenario"] == sc, [*dkeys, tid]].set_index(dkeys)
+                al = s_idx.join(bdf[[tid]], lsuffix="_s", rsuffix="_b", how="inner")
+                if al.empty:
+                    continue
+                sv, bv = al[f"{{tid}}_s"].to_numpy(dtype=float), al[f"{{tid}}_b"].to_numpy(dtype=float)
+                diff = (sv - bv) if hi_b else (bv - sv)
+                if dn not in ex_tids:
+                    _add_srow(sc, dn, diff, dk)
+                if pn not in ex_tids and np.all(np.abs(bv) > 1e-12):
+                    _add_srow(sc, pn, 100.0 * diff / np.abs(bv), pk)
+    t_by_id = {{t["target_id"]: t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id")}}
+    est_records = []
+    all_eids = set()
+    for est in (man.get("estimands") or []):
+        if not isinstance(est, dict):
+            continue
+        eid, tid, esc = str(est.get("estimand_id") or ""), str(est.get("target_id") or ""), str(est.get("scenario") or "")
+        red, con = str(est.get("reducer") or "sum"), str(est.get("contrast") or "level")
+        comp = (str(est.get("comparator") or base_sc)) if con != "level" else None
+        unit = str(est.get("unit") or f"estimand_{{con}}")
+        t_def = t_by_id.get(tid)
+        src_k = str(t_def.get("kind") or "") if isinstance(t_def, dict) else ""
+        is_diag = src_k in _skip_k or tid in _skip_t
+        if eid:
+            all_eids.add(eid)
+        base_rec = {{
+            "estimand_id": eid, "target_id": tid, "scenario": esc, "reducer": red, "contrast": con,
+            "comparator": comp, "stratum": est.get("stratum"), "period_start": est.get("period_start"),
+            "period_end": est.get("period_end"), "unit": unit, "direction": est.get("direction"),
+            "source_kind": src_k, "status": "not_produced", "reason": None,
+            "point": None, "ci_low": None, "ci_high": None,
+        }}
+        err, sub, arr = None, raw_df, None
+        if tid not in raw_df.columns:
+            err = "missing_target_column"
+        elif est.get("stratum") is not None:
+            if "stratum" not in sub.columns:
+                err = "missing_stratum_column"
+            else:
+                sub = sub.loc[sub["stratum"].astype(str) == str(est["stratum"])]
+                if sub.empty:
+                    err = "missing_stratum_rows"
+        ps, pe = est.get("period_start"), est.get("period_end")
+        if err is None and (ps is not None or pe is not None):
+            try:
+                pks = [_est_pkey(v) for v in sub["period"].tolist()]
+                lo_k = _est_pkey(ps) if ps is not None else None
+                hi_k = _est_pkey(pe) if pe is not None else None
+            except ValueError:
+                err = "invalid_period_bound"
+            else:
+                kinds = {{k for k, _ in pks}}
+                k0 = next(iter(kinds), "")
+                if len(kinds) > 1:
+                    err = "mixed_period_kinds"
+                elif (lo_k and lo_k[0] != k0) or (hi_k and hi_k[0] != k0):
+                    err = "period_kind_mismatch"
+                else:
+                    sub = sub.loc[[(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]]
+                    if sub.empty:
+                        err = "empty_period_window"
+        if err is None:
+            ekeys = ["draw_id"] + (["seed"] if "seed" in sub.columns else [])
+            sagg = _t_sagg(t_def)
+            def _er(df_in):
+                out_r = {{}}
+                for kv, g in df_in.groupby(ekeys, sort=True):
+                    bp = g.groupby("period", sort=False)[tid].agg(sagg).reset_index() if has_s else g
+                    od = sorted(range(len(bp)), key=lambda i: _period_ord_key(bp["period"].iloc[i]))
+                    out_r[kv] = _r_ser(bp.iloc[od][tid].to_numpy(dtype=float), red)
+                return pd.Series(out_r, dtype=float)
+            sdf = sub.loc[sub["scenario"] == esc]
+            if sdf.empty:
+                err = "missing_scenario_rows"
+            else:
+                sv_s = _er(sdf)
+                if con == "level":
+                    arr = sv_s.to_numpy(dtype=float)
+                else:
+                    cdf = sub.loc[sub["scenario"] == comp]
+                    if cdf.empty:
+                        err = "missing_comparator_rows"
+                    else:
+                        jn = pd.concat([sv_s.rename("s"), _er(cdf).rename("c")], axis=1, join="inner").dropna()
+                        if jn.empty:
+                            err = "unmatched_draws"
+                        else:
+                            sv_a, cv_a = jn["s"].to_numpy(dtype=float), jn["c"].to_numpy(dtype=float)
+                            ed = est.get("direction")
+                            hb = (ed == "benefit") if ed is not None else (_h_dir(t_def) if t_def else None)
+                            if con == "relative_reduction":
+                                if np.any(np.abs(cv_a) <= 1e-12):
+                                    err = "zero_comparator_denominator"
+                                else:
+                                    arr = 100.0 * ((sv_a - cv_a) if (hb is True) else (cv_a - sv_a)) / np.abs(cv_a)
+                            else:
+                                arr = (sv_a - cv_a) if (hb is not False) else (cv_a - sv_a)
+        if err is not None or arr is None:
+            rec = {{**base_rec, "status": "withheld" if is_wh else "not_produced", "reason": "study_verdict_withheld" if is_wh else err}}
+            est_records.append(rec)
+            continue
+        if (esc, eid) not in {{(r["scenario"], r["target_id"]) for r in s_out_rows}}:
+            pt_e, lo_e, hi_e = _add_srow(esc, eid, arr, unit, to_map=not is_wh, to_scal=(not is_wh and not is_diag))
+        else:
+            pt_e, lo_e, hi_e = float(np.median(arr)), float(np.quantile(arr, 0.025)), float(np.quantile(arr, 0.975))
+        if is_wh:
+            est_records.append({{**base_rec, "status": "withheld", "reason": "study_verdict_withheld"}})
+        else:
+            est_records.append({{**base_rec, "status": "produced", "point": pt_e, "ci_low": lo_e, "ci_high": hi_e}})
+            if not is_diag and eid:
+                _put_scalar(scalars, used_raw, eid, f"est:{{eid}}", {{"point": pt_e, "ci_low": lo_e, "ci_high": hi_e, "unit": unit}})
     with (out_dir / "scenarios.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=scen_hdr, lineterminator="\\n")
         w.writeheader()
         w.writerows(s_out_rows)
+    if is_wh and all_eids:
+        old_hn = base_ans.get("host_numbers") or {{}}
+        clean_hn = {{}}
+        for hk, hv in old_hn.items():
+            if hk.startswith("R:est:") and hk.rsplit(":", 1)[-1] in ("point", "lo", "hi"):
+                continue
+            if hk.startswith("R:scen:") and len(hk.split(":")) >= 4 and hk.split(":")[3] in all_eids:
+                continue
+            clean_hn[hk] = hv
+        base_ans = {{**base_ans, "host_numbers": clean_hn}}
     cea_sp = cfg.get("cea_spec")
     if isinstance(cea_sp, dict) and cea_sp.get("cost_targets") and cea_sp.get("health_target"):
         c_cols, h_col = list(cea_sp["cost_targets"]), str(cea_sp["health_target"])
@@ -1087,9 +1301,12 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
                 costs_l = [float(sum(means.loc[s, c] for c in c_cols)) for s in names_l]
                 effs_l = [float(means.loc[s, h_col]) if higher else float(bh - means.loc[s, h_col]) for s in names_l]
                 for st, ic, ie, icer in _eff_frontier(names_l, costs_l, effs_l):
-                    for fk, fv, unit in (("icer", icer, "cost_per_health_unit"), ("inc_cost", ic, "cost"), ("inc_effect", ie, "health_unit")):
+                    for fk, fv, unit in (
+                        ("icer", icer, "cost_per_health_unit"), ("inc_cost", ic, "cost"), ("inc_effect", ie, "health_unit"),
+                    ):
                         if fv is not None and math.isfinite(fv):
-                            _put_scalar(scalars, used_raw, f"{{st}}_{{fk}}", f"cea:{{st}}\\x00{{fk}}", {{"point": float(fv), "ci_low": None, "ci_high": None, "unit": unit}})
+                            ent = {{"point": float(fv), "ci_low": None, "ci_high": None, "unit": unit}}
+                            _put_scalar(scalars, used_raw, f"{{st}}_{{fk}}", f"cea:{{st}}\\x00{{fk}}", ent)
     cal_rows = []
     t_orig = cfg.get("train_origin")
     if not obs_df.empty and t_orig is not None:
@@ -1102,7 +1319,10 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         if not tr_obs.empty and t_cols:
             obs_ps = list(dict.fromkeys(tr_obs["period"].tolist()))
             ppc_o, ppc_h = _infer_pre_period(obs_ps), _period_span(obs_ps)
-            p_tr = runner(tr_draws, hd.slice_for_origin(ppc_o), origin=ppc_o, horizon=int(ppc_h), scenarios=(base_sc,), seeds=(0,), overrides=None)
+            p_tr = runner(
+                tr_draws, hd.slice_for_origin(ppc_o), origin=ppc_o, horizon=int(ppc_h),
+                scenarios=(base_sc,), seeds=(0,), overrides=None,
+            )
             if "scenario" in p_tr.columns:
                 p_tr = p_tr.loc[p_tr["scenario"] == base_sc]
             _append_cal_rows(cal_rows, "train", p_tr, tr_obs, t_cols)
@@ -1117,6 +1337,8 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         w.writeheader()
         w.writerows(cal_rows)
     ans = {{**base_ans, "scenarios": scen_map, "scalar_outputs": scalars}}
+    if est_records:
+        ans["estimands"] = est_records
     (out_dir / "answer.json").write_text(json.dumps(ans, indent=2, sort_keys=True, allow_nan=False) + "\\n", encoding="utf-8")
     return ans
 
@@ -1254,22 +1476,22 @@ def render_host_reproduce_source(is_deep: bool) -> str:
     return HOST_REPRODUCE_TEMPLATE.format(preflight_flags=[] if is_deep else ["--standard"])
 
 
-_CANONICAL_REPRODUCE_BYTES: frozenset[bytes] = frozenset({
-    render_host_reproduce_source(True).encode("utf-8"),
-    render_host_reproduce_source(False).encode("utf-8"),
-    _PREV_HOST_REPRODUCE_TEMPLATE.format(preflight_flags=[]).encode("utf-8"),
-    _PREV_HOST_REPRODUCE_TEMPLATE.format(preflight_flags=["--standard"]).encode("utf-8"),
+_CANONICAL_REPRODUCE_SHA256S: frozenset[str] = frozenset({
+    hashlib.sha256(render_host_reproduce_source(True).encode()).hexdigest(),
+    hashlib.sha256(render_host_reproduce_source(False).encode()).hexdigest(),
+    "f63740ebf95e6de9cd05d47bb6928fe993a97192640e3398c900e24200b59eab",
+    "8f0836de2dd51f2658934a36e7de996bab078dd80567ead480714a6f8b329669",
+    "be03accc3eb153c169dbdda44c3dbff0113052319ad91cdace43f15fa7a34209",
+    "548eacbd1a7ccb38f3abc58c384706eac08c9cae976ab3d48b72a7f766a2635a",
 })
 
 
 def is_host_authored_reproduce_py(path: Path, model_dir: Path) -> bool:
     """Return True ONLY when path is model/reproduce.py matching an exact canonical host export template."""
     try:
-        if path.name != "reproduce.py" or path.parent.resolve() != model_dir.resolve():
+        if path.name != "reproduce.py" or path.parent.resolve() != model_dir.resolve() or path.is_symlink() or not path.is_file():
             return False
-        if path.is_symlink() or not path.is_file():
-            return False
-        return path.read_bytes() in _CANONICAL_REPRODUCE_BYTES
+        return hashlib.sha256(path.read_bytes()).hexdigest() in _CANONICAL_REPRODUCE_SHA256S
     except OSError:
         return False
 
@@ -1288,7 +1510,7 @@ def has_valid_holdout_receipt_on_disk(app_root: Path) -> bool:
     dec = raw.get("decision")
     verdict = dec.get("verdict") if isinstance(dec, Mapping) else None
     has_rep = isinstance(raw.get("holdout_report"), Mapping) and bool(raw.get("holdout_report"))
-    return bool(has_rep or (isinstance(verdict, str) and verdict in ("CERTIFIED", "SCOPED", "WITHHELD")))
+    return bool(has_rep or verdict in ("CERTIFIED", "SCOPED", "WITHHELD"))
 
 
 _LOOK_KEYS_L = ("holdout_looks", "looks", "looks_count")
