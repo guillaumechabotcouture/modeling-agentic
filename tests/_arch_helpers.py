@@ -147,6 +147,39 @@ def check_ratchet_monotonicity(prev: dict[str, Any], curr: dict[str, Any]) -> li
             if m_name in prev_leg[rel]:
                 _check_non_inc(f"zone_a_legacy_ratchet:{rel}:{m_name}", int(prev_leg[rel][m_name]), int(new_v))
 
+    if "control_helper_aggregate_ast" in prev and "control_helper_aggregate_ast" in curr:
+        _check_non_inc(
+            "control_helper_aggregate_ast",
+            int(prev["control_helper_aggregate_ast"]),
+            int(curr["control_helper_aggregate_ast"]),
+        )
+
+    if "control_helper_ratchet" in prev:
+        prev_ctrl = prev.get("control_helper_ratchet") or {}
+        curr_ctrl = curr.get("control_helper_ratchet") or {}
+        for rel, metrics in sorted(curr_ctrl.items()):
+            if rel not in prev_ctrl:
+                key = f"control_helper_ratchet:{rel}"
+                if key not in approved:
+                    violations.append(
+                        f"newly added control helper '{rel}' in control_helper_ratchet "
+                        f"without '{key}' in ratchet_increase_approved"
+                    )
+                continue
+            for m_name, new_v in sorted(metrics.items()):
+                if m_name in prev_ctrl[rel]:
+                    _check_non_inc(f"control_helper_ratchet:{rel}:{m_name}", int(prev_ctrl[rel][m_name]), int(new_v))
+
+    if "zone_b_scientific_allowlist" in prev:
+        prev_zb = set(prev.get("zone_b_scientific_allowlist") or ())
+        curr_zb = set(curr.get("zone_b_scientific_allowlist") or ())
+        for rel in sorted(curr_zb - prev_zb):
+            key = f"zone_b_scientific_allowlist:{rel}"
+            if key not in approved:
+                violations.append(
+                    f"new Zone-B allowlist entry '{rel}' added without '{key}' in ratchet_increase_approved"
+                )
+
     prev_pb = prev.get("prompt_budgets") or {}
     curr_pb = curr.get("prompt_budgets") or {}
     if "total_bytes" in prev_pb and "total_bytes" in curr_pb:

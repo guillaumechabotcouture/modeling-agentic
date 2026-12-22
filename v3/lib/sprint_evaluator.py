@@ -98,7 +98,11 @@ EVALUATOR_SYSTEM_PROMPT = (
     "- PIVOT_FRESH: reset the workspace to a clean slate (keeping dead-end notes) when the current "
     "formulation or sampler is stalled, non-convergent, or repeatedly failing invariants.\n"
     "- STOP: stop exploration and proceed to final host OOS verification when the current best model "
-    "passes invariants and convergence with adequate interval coverage, or shows diminishing returns.\n"
+    "passes invariants (`invariants_ok=true`), convergence (`max_rhat <= 1.05` and `ess_passed=true`), "
+    "and adequate interval coverage (`cov95 >= 0.80`), or shows diminishing returns after sprint >= 2. "
+    "Never issue CONTINUE solely because an optional numeric field is null when `invariants_ok` and "
+    "`ess_passed` are both true, and do not chase near-zero training WAPE at the risk of overfitting "
+    "or shrinking posterior predictive intervals.\n"
     "Return ONLY valid JSON matching `{action, rationale, directives}` with 0..3 short directives "
     "(use `[]` when `action` is `STOP`)."
 )
@@ -157,6 +161,15 @@ def _extract_json_str(raw: str) -> str:
     return cand
 
 
+def _req_bounded_str(val: Any, label: str, max_len: int) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise SchemaError(f"{label} must be a non-empty string")
+    cleaned = val.strip()
+    if len(cleaned) > max_len:
+        raise SchemaError(f"{label} exceeds {max_len} chars ({len(cleaned)})")
+    return cleaned
+
+
 def parse_evaluator_decision(raw_text: str, *, source: str = "llm", cost_usd: float = 0.0) -> EvaluatorDecision:
     """Strictly parse and validate a 3-action evaluator JSON response."""
     body = _extract_json_str(raw_text)
@@ -174,36 +187,21 @@ def parse_evaluator_decision(raw_text: str, *, source: str = "llm", cost_usd: fl
     if not isinstance(obj, dict):
         raise SchemaError(f"Evaluator JSON must be an object, got {type(obj).__name__}")
     allowed = {"action", "rationale", "directives"}
-    extra = sorted(set(obj) - allowed)
-    missing = sorted(allowed - set(obj))
-    if extra or missing:
-        raise SchemaError(f"Evaluator JSON keys mismatch (missing={missing}, extra={extra})")
+    if set(obj) != allowed:
+        miss, ext = sorted(allowed - set(obj)), sorted(set(obj) - allowed)
+        raise SchemaError(f"Evaluator JSON keys mismatch (missing={miss}, extra={ext})")
     action = obj["action"]
     if not isinstance(action, str) or action not in EVALUATOR_ACTIONS:
         raise SchemaError(f"Invalid evaluator action {action!r}; expected one of {EVALUATOR_ACTIONS}")
-    rationale = obj["rationale"]
-    if not isinstance(rationale, str) or not rationale.strip():
-        raise SchemaError("Evaluator rationale must be a non-empty string")
-    rat_clean = rationale.strip()
-    if len(rat_clean) > 480:
-        raise SchemaError(f"Evaluator rationale exceeds 480 chars ({len(rat_clean)})")
+    rat_clean = _req_bounded_str(obj["rationale"], "Evaluator rationale", 480)
     raw_dirs = obj["directives"]
     if not isinstance(raw_dirs, list) or len(raw_dirs) > 3:
         raise SchemaError("Evaluator directives must be a list of 0..3 strings")
-    dirs: list[str] = []
-    for item in raw_dirs:
-        if not isinstance(item, str) or not item.strip():
-            raise SchemaError("Each evaluator directive must be a non-empty string")
-        d_clean = item.strip()
-        if len(d_clean) > 240:
-            raise SchemaError(f"Evaluator directive exceeds 240 chars ({len(d_clean)})")
-        dirs.append(d_clean)
-    if action == "STOP":
-        dirs = []
+    dirs = [_req_bounded_str(item, "Each evaluator directive", 240) for item in raw_dirs]
     return EvaluatorDecision(
         action=action,
         rationale=rat_clean,
-        directives=tuple(dirs),
+        directives=() if action == "STOP" else tuple(dirs),
         source=source,
         raw_valid=True,
         cost_usd=max(0.0, float(cost_usd or 0.0)),
@@ -222,13 +220,9 @@ def _compact_split(rep: Mapping[str, Any] | None) -> dict[str, Any]:
         return {}
     per_grp_covs: list[float] = []
     for key in ("per_target", "per_stratum"):
-        sub = rep.get(key)
-        if isinstance(sub, Mapping):
-            for entry in sub.values():
-                if isinstance(entry, Mapping):
-                    cv = _round_opt(entry.get("coverage_95"), 4)
-                    if cv is not None:
-                        per_grp_covs.append(cv)
+        for entry in (rep.get(key) if isinstance(rep.get(key), Mapping) else {}).values():
+            if isinstance(entry, Mapping) and (cv := _round_opt(entry.get("coverage_95"), 4)) is not None:
+                per_grp_covs.append(cv)
     out = {
         "n": rep.get("n_rows"),
         "wape": _round_opt(rep.get("pooled_wape") if rep.get("pooled_wape") is not None else rep.get("wape")),
@@ -272,6 +266,7 @@ def build_evaluator_packet(
             "n_restricting": int(current_eval.get("n_restricting", 0)),
             "max_rhat": _round_opt(current_eval.get("max_rhat"), 4),
             "min_ess": _round_opt(current_eval.get("min_ess"), 1),
+            "ess_passed": bool(current_eval.get("ess_passed")) if current_eval.get("ess_passed") is not None else None,
             "train": _compact_split(current_eval.get("train_report")),
             "local_cv_advisory": _compact_split(current_eval.get("local_cv_advisory")),
             "proper_score": _round_opt(current_eval.get("proper_score"), 4),
@@ -282,9 +277,10 @@ def build_evaluator_packet(
     }
     # Deterministic compaction ladder guaranteeing <= _MAX_PACKET_BYTES for UTF-8 and ASCII JSON.
     def _pkt_size(obj: Mapping[str, Any]) -> int:
-        b_utf8 = len(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-        b_asc = len(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
-        return max(b_utf8, b_asc)
+        return max(
+            len(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=asc).encode("utf-8"))
+            for asc in (False, True)
+        )
 
     for step in range(6):
         if _pkt_size(pkt) <= _MAX_PACKET_BYTES:
@@ -320,60 +316,61 @@ def deterministic_sprint_decision(
     min_gain_frac: float = 0.03,
 ) -> EvaluatorDecision:
     """Zero-LLM deterministic baseline stopping & pivot policy (also used as fail-safe fallback)."""
-    b = packet.get("budget") or {}
-    cur = packet.get("current") or {}
-    hist = packet.get("history") or []
-    sprints_used = int(b.get("sprints_used", 0))
-    max_sprints = int(b.get("max_sprints", 1))
-    rem_s = b.get("remaining_s")
-    rem_usd = b.get("remaining_usd")
-    stagnation = int(b.get("stagnation_streak", 0))
-    pivots_used = int(b.get("pivots_used", 0))
+    b, cur, hist = packet.get("budget") or {}, packet.get("current") or {}, packet.get("history") or []
+    sprints_used, max_sprints = int(b.get("sprints_used", 0)), int(b.get("max_sprints", 1))
+    rem_s, rem_usd = _round_opt(b.get("remaining_s"), 4), _round_opt(b.get("remaining_usd"), 4)
+    stagnation, pivots_used = int(b.get("stagnation_streak", 0)), int(b.get("pivots_used", 0))
 
-    if sprints_used >= max_sprints:
-        return EvaluatorDecision("STOP", "Reached max exploration sprint budget.", (), "deterministic")
-    if isinstance(rem_s, (int, float)) and rem_s <= 0.0:
-        return EvaluatorDecision("STOP", "Exploration wall-clock reserve exhausted.", (), "deterministic")
-    if isinstance(rem_usd, (int, float)) and rem_usd <= 0.0:
-        return EvaluatorDecision("STOP", "Cumulative USD budget cap reached.", (), "deterministic")
+    for cond, msg in (
+        (sprints_used >= max_sprints, "Reached max exploration sprint budget."),
+        (rem_s is not None and rem_s <= 0.0, "Exploration wall-clock reserve exhausted."),
+        (rem_usd is not None and rem_usd <= 0.0, "Cumulative USD budget cap reached."),
+    ):
+        if cond:
+            return EvaluatorDecision("STOP", msg, (), "deterministic")
 
     inv_ok = bool(cur.get("invariants_ok", False))
-    rhat = cur.get("max_rhat")
-    rhat_ok = isinstance(rhat, (int, float)) and math.isfinite(float(rhat)) and float(rhat) <= 1.05
-    rhat_bad = isinstance(rhat, (int, float)) and math.isfinite(float(rhat)) and float(rhat) > 1.15
+    rhat, rhat_v, ess_v = cur.get("max_rhat"), _round_opt(cur.get("max_rhat"), 4), _round_opt(cur.get("min_ess"), 4)
+    ess_ok = bool(cur["ess_passed"]) if cur.get("ess_passed") is not None else (ess_v is not None and ess_v >= 100.0)
+    rhat_ok = (rhat_v is not None and rhat_v <= 1.05) or (rhat is None and ess_ok and inv_ok)
+    rhat_bad = rhat_v is not None and rhat_v > 1.15
     tr = cur.get("train") or {}
-    cov = tr.get("cov95")
-    min_cov = tr.get("min_grp_cov95")
+    cov, min_cov = tr.get("cov95"), tr.get("min_grp_cov95")
     cov_ok = (cov is None or float(cov) >= 0.80) and (min_cov is None or float(min_cov) >= 0.60)
 
-    # Stalled without a valid converged candidate -> PIVOT_FRESH (replaces K=2 sibling rescue!)
     if not has_best_valid and (stagnation >= 1 or rhat_bad) and pivots_used < 2:
-        reason = "Current formulation failed invariants/convergence; pivoting to a clean parameterization."
-        dirs = (
-            "Reparameterize slow or correlated parameters and benchmark ms/eval before sampling.",
-            "Resolve blocking host invariant or probe violations cleanly from a fresh skeleton.",
+        return EvaluatorDecision(
+            "PIVOT_FRESH",
+            "Current formulation failed invariants/convergence; pivoting to a clean parameterization.",
+            (
+                "Reparameterize slow or correlated parameters and benchmark ms/eval before sampling.",
+                "Resolve blocking host invariant or probe violations cleanly from a fresh skeleton.",
+            ),
+            "deterministic",
         )
-        return EvaluatorDecision("PIVOT_FRESH", reason, dirs, "deterministic")
-
     if stagnation >= 2:
-        if has_best_valid:
-            return EvaluatorDecision("STOP", "Two consecutive sprints without improvement over best snapshot.", (), "deterministic")
-        return EvaluatorDecision("PIVOT_FRESH", "Stalled without valid candidate; forcing fresh pivot.", ("Change model family or sampler.",), "deterministic")
+        return (
+            EvaluatorDecision("STOP", "Two consecutive sprints without improvement over best snapshot.", (), "deterministic")
+            if has_best_valid
+            else EvaluatorDecision(
+                "PIVOT_FRESH",
+                "Stalled without valid candidate; forcing fresh pivot.",
+                ("Change model family or sampler.",),
+                "deterministic",
+            )
+        )
 
-    # Converged, invariant-clean, well-covered candidate -> check diminishing returns
-    if inv_ok and rhat_ok and cov_ok:
-        if sprints_used >= 2 and len(hist) >= 2:
-            prev_sc = hist[-2].get("proper_score")
-            cur_sc = cur.get("proper_score")
-            if (
-                isinstance(prev_sc, (int, float))
-                and isinstance(cur_sc, (int, float))
-                and prev_sc > 0
-                and (prev_sc - cur_sc) / prev_sc < min_gain_frac
-            ):
-                return EvaluatorDecision("STOP", "Converged with adequate coverage and diminishing score gains.", (), "deterministic")
+    if inv_ok and rhat_ok and ess_ok and cov_ok:
         if sprints_used >= 2:
-            return EvaluatorDecision("STOP", "Converged invariant-clean candidate with adequate coverage ready for rolling check.", (), "deterministic")
+            prev_sc = _round_opt(hist[-2].get("proper_score"), 6) if len(hist) >= 2 else None
+            cur_sc = _round_opt(cur.get("proper_score"), 6)
+            dim = bool(prev_sc and cur_sc is not None and (prev_sc - cur_sc) / prev_sc < min_gain_frac)
+            msg = (
+                "Converged with adequate coverage and diminishing score gains."
+                if dim
+                else "Converged invariant-clean candidate with adequate coverage ready for rolling check."
+            )
+            return EvaluatorDecision("STOP", msg, (), "deterministic")
         return EvaluatorDecision(
             "CONTINUE",
             "First valid converged candidate; run one focused refinement checking internal CV calibration and uncertainty.",
@@ -381,17 +378,16 @@ def deterministic_sprint_decision(
             "deterministic",
         )
 
-    # Active fixable defects -> CONTINUE with surgical deterministic guidance
-    dirs_list: list[str] = []
-    if not inv_ok:
-        codes = ", ".join(cur.get("blocking_codes") or ("invariant_failure",))
-        dirs_list.append(f"Fix blocking host violations first: {codes}.")
-    if not rhat_ok:
-        dirs_list.append(f"Improve MCMC mixing (current max_rhat={rhat}) via reparameterization or smoother likelihood.")
-    if not cov_ok:
-        dirs_list.append(
-            f"Address undercoverage (train cov95={cov}, min_group_cov95={min_cov}) with explicit process/observation overdispersion."
+    dirs_list = [
+        msg
+        for ok, msg in (
+            (inv_ok, f"Fix blocking host violations first: {', '.join(cur.get('blocking_codes') or ('invariant_failure',))}."),
+            (rhat_ok, f"Improve MCMC mixing (current max_rhat={rhat}) via reparameterization or smoother likelihood."),
+            (ess_ok, f"Increase effective sample size (min_ess={cur.get('min_ess')}) via longer chains or better parameterization."),
+            (cov_ok, f"Address undercoverage (cov95={cov}, min_grp={min_cov}) with explicit process/observation overdispersion."),
         )
+        if not ok
+    ]
     return EvaluatorDecision(
         "CONTINUE",
         "Fixable invariant, convergence, or uncertainty defects remain.",

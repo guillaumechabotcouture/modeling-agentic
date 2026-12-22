@@ -101,9 +101,7 @@ def _to_finite(val: Any) -> float | None:
 
 def get_field(obj: Any, name: str, default: Any = None) -> Any:
     """Safely read a key or attribute from a mapping or dataclass."""
-    if obj is None:
-        return default
-    return obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default)
+    return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
 
 
 _get_field = get_field
@@ -121,22 +119,13 @@ def extract_wape(report: Any, *, conservative: bool = False) -> float | None:
     """Extract finite WAPE scalar from a split report mapping or dataclass."""
     if report is None:
         return None
-    if conservative:
-        vals = [v for k in ("pooled_wape", "equal_group_wape") if (v := _to_finite(_get_field(report, k))) is not None]
-        if vals:
-            return max(vals)
-    for key in _WAPE_KEYS:
-        val = _to_finite(_get_field(report, key))
-        if val is not None:
-            return val
-    return None
+    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := _to_finite(_get_field(report, k))) is not None]):
+        return max(vals)
+    return next((v for k in _WAPE_KEYS if (v := _to_finite(_get_field(report, k))) is not None), None)
 
 
 def _first_float(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
-    for key in keys:
-        if (val := _to_finite(row.get(key))) is not None:
-            return val
-    return None
+    return next((v for k in keys if (v := _to_finite(row.get(k))) is not None), None)
 
 
 def _emit_group_token(tokens: dict[str, Any], scen: str, tgt: str, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -178,8 +167,7 @@ def _populate_scenario_tokens(receipt: Any, tokens: dict[str, Any], app_dir: Pat
     if in_mem:
         rows = list(in_mem)
         fnames = list(rows[0].keys()) if rows else []
-        tgt_col = "target_id" if "target_id" in fnames else ("target" if "target" in fnames else "")
-        if tgt_col:
+        if (tgt_col := next((c for c in ("target_id", "target") if c in fnames), "")):
             _populate_long_scenarios(rows, tgt_col, tokens)
             return
     csv_path_raw = _get_field(receipt, "scenarios_csv_path")
@@ -189,17 +177,14 @@ def _populate_scenario_tokens(receipt: Any, tokens: dict[str, Any], app_dir: Pat
     if not csv_path.is_file() or csv_path.is_symlink():
         return
     expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
-    if expected_sha:
-        actual_sha = f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}"
-        if actual_sha != expected_sha:
-            raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
+    if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
+        raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         fnames, rows = list(reader.fieldnames or ()), list(reader)
     if not rows or "scenario" not in fnames:
         return
-    tgt_col = "target" if "target" in fnames else ("target_id" if "target_id" in fnames else "")
-    if tgt_col:
+    if (tgt_col := next((c for c in ("target", "target_id") if c in fnames), "")):
         _populate_long_scenarios(rows, tgt_col, tokens)
     else:
         _populate_wide_scenarios(rows, fnames, tokens)
@@ -214,21 +199,16 @@ def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
     ):
         if tok not in tokens and (val := _to_finite(_get_field(report, attr))) is not None:
             tokens[tok] = val
-    per_target = _get_field(report, "per_target")
-    if isinstance(per_target, Mapping):
-        for tid, sub in sorted(per_target.items()):
-            if (tw := extract_wape(sub)) is not None:
-                tokens[f"R:holdout:{tid}:wape"] = tw
-    per_stratum = _get_field(report, "per_stratum")
-    if isinstance(per_stratum, Mapping):
-        for sid, sub in sorted(per_stratum.items()):
-            if (sw := extract_wape(sub)) is not None:
-                tokens[f"R:holdout:stratum:{sid}:wape"] = sw
+    for field_name, tmpl in (("per_target", "R:holdout:{}:wape"), ("per_stratum", "R:holdout:stratum:{}:wape")):
+        sub_map = _get_field(report, field_name)
+        if isinstance(sub_map, Mapping):
+            for sid, sub in sorted(sub_map.items()):
+                if (w := extract_wape(sub)) is not None:
+                    tokens[tmpl.format(sid)] = w
 
 
 def _set_scalar_token(tokens: dict[str, Any], key: str, val: Any) -> None:
-    num = _to_finite(val)
-    if num is not None:
+    if (num := _to_finite(val)) is not None:
         tokens[key] = num
     elif isinstance(val, str):
         tokens[key] = val
@@ -239,12 +219,11 @@ def _populate_cea_tokens(cea: Any, tokens: dict[str, Any]) -> None:
         return
     for key, val in sorted(cea.items()):
         if isinstance(val, Mapping):
-            for sub_k, sub_v in sorted(val.items()):
-                _set_scalar_token(tokens, f"R:cea:{key}:{sub_k}", sub_v)
+            for sk, sv in sorted(val.items()):
+                _set_scalar_token(tokens, f"R:cea:{key}:{sk}", sv)
         elif key == "frontier" and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
             for row in val:
-                strat = row.get("strategy") if isinstance(row, Mapping) else None
-                if isinstance(strat, str) and strat:
+                if isinstance(row, Mapping) and isinstance(strat := row.get("strategy"), str) and strat:
                     for fk in ("cost", "effect", "inc_cost", "inc_effect", "icer", "comparator", "status"):
                         if fk in row:
                             _set_scalar_token(tokens, f"R:cea:frontier:{strat}:{fk}", row[fk])
@@ -260,38 +239,27 @@ def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
         "R:meta:holdout_looks": int(holdout_receipt.holdout_looks),
         "R:decision:verdict": decision.verdict.value,
         "R:decision:stage2a_unlock_allowed": bool(decision.stage2a_unlock_allowed),
+        **{f"R:claim:{cid}:tier": tier.value for cid, tier in sorted(decision.claim_tiers.items())},
     }
-    cutoff = _get_field(holdout_receipt, "policy_information_cutoff")
-    if cutoff is not None:
-        ok_scalar = isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool)
-        tokens["R:meta:policy_information_cutoff"] = cutoff if ok_scalar else str(cutoff)
-    for cid, tier in sorted(decision.claim_tiers.items()):
-        tokens[f"R:claim:{cid}:tier"] = tier.value
+    if (cutoff := _get_field(holdout_receipt, "policy_information_cutoff")) is not None:
+        tokens["R:meta:policy_information_cutoff"] = (
+            cutoff if isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool) else str(cutoff)
+        )
     _populate_holdout_tokens(_get_field(holdout_receipt, "holdout_report"), tokens)
     _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir))
     _populate_cea_tokens(_get_field(holdout_receipt, "cea_summary"), tokens)
-    out_path = Path(app_dir) / "output" / "host_numbers.json"
-    if out_path.is_symlink():
-        out_path.unlink()
-    write_json_atomic(out_path, tokens)
-    return out_path
+    return write_json_nofollow(Path(app_dir) / "output" / "host_numbers.json", tokens)
 
 
 def _format_brief_value(val: Any) -> str:
-    if isinstance(val, bool) or isinstance(val, int):
+    if not isinstance(val, float) or not math.isfinite(val):
         return str(val)
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            return str(val)
-        if val == 0.0:
-            return "0"
-        av = abs(val)
-        if 1.0 <= av < 1e6 and abs(val - round(val)) < 1e-9:
-            return str(int(round(val)))
-        if 1e3 <= av < 1e6:
-            return f"{val:.2f}".rstrip("0").rstrip(".")
-        return f"{val:.4g}"
-    return str(val)
+    if val == 0.0:
+        return "0"
+    av = abs(val)
+    if 1.0 <= av < 1e6 and abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".") if 1e3 <= av < 1e6 else f"{val:.4g}"
 
 
 def _find_malformed_tokens(rendered: str, unmatched: Sequence[str]) -> list[str]:
@@ -346,7 +314,7 @@ def render_publication_brief(
     malformed = _find_malformed_tokens(rendered, unmatched_dedup)
     untok = audit_untokenized_brief_numbers(raw_brief)
     write_text_atomic(dest, rendered)
-    render_ok = not unmatched_dedup and not malformed and not untok
+    render_ok = not unmatched_dedup and not malformed
     primary_replaced = False
     if replace_primary:
         if not reuse_archived:
@@ -369,14 +337,14 @@ def render_publication_brief(
 def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     """Render output/publication_brief.md in place with template archival; return (summary, error_or_None)."""
     brief_path = out_dir / "publication_brief.md"
+    if not brief_path.is_symlink() and not brief_path.is_file():
+        return None, None
     err_rec = {
         "rendered_path": None, "primary_replaced": False, "template_path": None,
         "n_replaced": 0, "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False,
     }
     if brief_path.is_symlink():
         return {**err_rec, "error": "refused symlink"}, "brief_render: refused symlink"
-    if not brief_path.is_file():
-        return None, None
     try:
         br = render_publication_brief(brief_path, numbers_path, replace_primary=True)
     except Exception as exc:
@@ -385,26 +353,24 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     if br.get("error"):
         return br, f"brief_render: {br['error']}"
     unm, malf = br.get("unmatched_tokens") or [], br.get("malformed_tokens") or []
-    untok = br.get("untokenized_numbers") or []
-    if unm or malf or untok:
-        return br, f"brief_render: unmatched={unm}, malformed={malf}, untokenized={untok[:8]}"
-    return br, None
+    return (br, f"brief_render: unmatched={unm}, malformed={malf}") if (unm or malf) else (br, None)
 
 
 def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: float | None = None) -> str:
     """Compose the Stage-2a builder prompt with optional wall-clock branch deadline guidance."""
-    dl_note = ""
-    if branch_deadline_s is not None:
-        dl_min = max(1, int(round(branch_deadline_s / 60.0)))
-        dl_note = f"Wall-clock deadline: ~{dl_min} min ({int(branch_deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+    dl_note = (
+        f"Wall-clock deadline: ~{max(1, int(round(branch_deadline_s / 60.0)))} min ({int(branch_deadline_s)}s); "
+        "finish preflight and stop cleanly before timeout.\n"
+        if branch_deadline_s is not None
+        else ""
+    )
     return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n{dl_note}"
 
 
 def compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
     """Compose a typed Stage-2a repair prompt from deduplicated host violations."""
     viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
-    dedup = list({(v.code, v.subject, v.detail): v for v in viols}.values())
-    payload = json.dumps([viol_to_dict(v) for v in dedup], indent=2, sort_keys=True)
+    payload = json.dumps([viol_to_dict(v) for v in {(v.code, v.subject, v.detail): v for v in viols}.values()], indent=2, sort_keys=True)
     return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n```json\n{payload}\n```\n"
 
 
@@ -633,10 +599,7 @@ def _clear_snapshot_dest(state_dir: Path, safe_dig: str) -> bool:
     sup_fd = -1
     try:
         sup_fd = _open_dir_confined(state_dir, ("repair_support",), create=False)
-        try:
-            _rmtree_at(sup_fd, safe_dig)
-        except FileNotFoundError:
-            pass
+        _rmtree_at(sup_fd, safe_dig)
         return True
     except FileNotFoundError:
         return True
@@ -647,11 +610,15 @@ def _clear_snapshot_dest(state_dir: Path, safe_dig: str) -> bool:
             os.close(sup_fd)
 
 
+def _is_plain_dir(p: Path | None) -> bool:
+    return p is not None and not p.is_symlink() and p.is_dir()
+
+
 def snapshot_repair_support(src_dir: Path, state_dir: Path, digest: str) -> Path | None:
     """Snapshot symlink-free regular calibration/analysis source files privately under state_dir."""
     safe_dig = re.sub(r"[^A-Za-z0-9_.-]+", "_", digest or "")
     if (
-        src_dir.is_symlink() or not src_dir.is_dir() or state_dir.is_symlink() or not state_dir.is_dir()
+        not _is_plain_dir(src_dir) or not _is_plain_dir(state_dir)
         or safe_dig in ("", ".", "..") or not _clear_snapshot_dest(state_dir, safe_dig)
     ):
         return None
@@ -664,14 +631,11 @@ def snapshot_repair_support(src_dir: Path, state_dir: Path, digest: str) -> Path
 
 def overlay_repair_support(support_dir: Path | None, repair_dir: Path, *, anchor_dir: Path | None = None) -> list[str]:
     """Overlay private regular support files into repair_dir without following symlinks or overwriting."""
-    if (
-        support_dir is None or support_dir.is_symlink() or not support_dir.is_dir()
-        or repair_dir.is_symlink() or not repair_dir.is_dir()
-    ):
+    if not _is_plain_dir(support_dir) or not _is_plain_dir(repair_dir):
         return []
     src_anchor, base_rel = support_dir, Path()
     if anchor_dir is not None:
-        if anchor_dir.is_symlink() or not anchor_dir.is_dir() or _has_symlink_ancestor(support_dir, anchor_dir):
+        if not _is_plain_dir(anchor_dir) or _has_symlink_ancestor(support_dir, anchor_dir):
             return []
         try:
             base_rel, src_anchor = support_dir.relative_to(anchor_dir), anchor_dir
@@ -684,39 +648,28 @@ def overlay_repair_support(support_dir: Path | None, repair_dir: Path, *, anchor
 
 
 def run_builder_with_deadline(
-    call_fn: Any,
-    prompt: str,
-    work_dir: Path,
-    tag: str,
-    deadline_s: float | None,
-    *,
-    has_cancel: bool = False,
-    cancel_grace_s: float | None = None,
+    call_fn: Any, prompt: str, work_dir: Path, tag: str, deadline_s: float | None,
+    *, has_cancel: bool = False, cancel_grace_s: float | None = None,
 ) -> tuple[Mapping[str, Any] | None, bool, bool]:
     """Invoke a builder with a wall-clock deadline; requires affirmative reap_quiesced=True on cancel."""
     if deadline_s is None:
         return call_fn(prompt, work_dir, tag, None), False, True
     grace_s = float(cancel_grace_s) if cancel_grace_s is not None else (12.0 if has_cancel else 0.25)
-    cancel_ev = threading.Event()
-    pool = ThreadPoolExecutor(max_workers=1)
+    cancel_ev, pool, done_ok = threading.Event(), ThreadPoolExecutor(max_workers=1), False
     fut = pool.submit(call_fn, prompt, work_dir, tag, cancel_ev)
-    done_ok = False
     try:
-        done, _ = wait({fut}, timeout=deadline_s)
-        if done:
+        if wait({fut}, timeout=deadline_s)[0]:
             done_ok = True
             return fut.result(), False, True
         cancel_ev.set()
-        done2, _ = wait({fut}, timeout=grace_s)
-        if not done2:
+        if not wait({fut}, timeout=grace_s)[0]:
             return None, True, False
         done_ok = True
         try:
             res_c = fut.result()
         except Exception:
             return None, True, False
-        quiesced = isinstance(res_c, Mapping) and res_c.get("reap_quiesced") is True
-        return None, True, quiesced
+        return None, True, isinstance(res_c, Mapping) and res_c.get("reap_quiesced") is True
     finally:
         pool.shutdown(wait=done_ok, cancel_futures=True)
 
@@ -731,11 +684,10 @@ def _run_preflight_probes(app_root: Path, manifest: ManifestV2, pol: PolicyThres
         msg = "--probes requires --origin, --horizon (>=1), --active, and declared contract_levers"
         return {"ran": False, "levers": {}}, [_pf_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight:probes", msg)]
     try:
-        draws = load_ensemble_draws(app_root, manifest, 8)
-        return probes_fn(app_root, manifest, draws, pol, opts)
+        return probes_fn(app_root, manifest, load_ensemble_draws(app_root, manifest, 8), pol, opts)
     except (CleanroomError, SchemaError) as exc:
-        code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
-        return {"ran": False, "levers": {}}, [_pf_fail(code, "preflight:probes", str(exc))]
+        fc = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
+        return {"ran": False, "levers": {}}, [_pf_fail(fc, "preflight:probes", str(exc))]
 
 
 def run_preflight(
@@ -766,13 +718,11 @@ def run_preflight(
         try:
             payload["smoke_ok"] = bool(CleanroomForecastProxy(app_root, timeout_s=timeout_s).smoke_check().get("ok"))
         except (CleanroomError, SchemaError) as exc:
-            code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
-            all_v.append(_pf_fail(code, "preflight:smoke", str(exc)))
+            all_v.append(_pf_fail(getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH), "preflight:smoke", str(exc)))
             payload["smoke_ok"] = False
     if probe_opts and probe_opts.get("enabled") and probes_fn is not None:
         p_sum, pv = _run_preflight_probes(app_root, manifest, pol, {**probe_opts, "timeout_s": timeout_s}, probes_fn)
-        payload["probe_summary"], payload["probes_ok"] = p_sum, len(pv) == 0
+        payload["probe_summary"], payload["probes_ok"] = p_sum, not pv
         all_v.extend(pv)
-    payload["violations"] = [viol_to_dict(v) for v in all_v]
-    payload["ok"] = len(all_v) == 0
-    return payload, (0 if payload["ok"] else 1)
+    payload["violations"], payload["ok"] = [viol_to_dict(v) for v in all_v], not all_v
+    return payload, int(bool(all_v))

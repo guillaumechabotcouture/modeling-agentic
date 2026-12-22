@@ -28,7 +28,7 @@ from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds,
 from v3.eval_protocol import ProbeOverrides
 from v3.host_data import HostData
 from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, parse_cleanroom_response_json
-from v3.posterior_audit import artifact_max_rhat, audit_posterior_artifact
+from v3.posterior_audit import audit_posterior_artifact, audit_posterior_with_stats
 from v3.posterior_io import load_netcdf_bundle, load_npz_bundle
 from v3.schema import HypothesisRef, ManifestV2, ReviewFinding, SchemaError
 
@@ -431,15 +431,14 @@ def _collect_model_files(app_root: Path) -> list[Path]:
 def _collect_active_posterior_files(app_root: Path, manifest: ManifestV2) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for hyp in manifest.active_hypotheses:
-        p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
-        if not p_main.is_file():
-            raise SchemaError(f"Active posterior file not found for {hyp.id}: {hyp.posterior_path}")
-        found[p_main.relative_to(app_root).as_posix()] = p_main
-        for f_name, f_path in sorted(hyp.fold_posteriors.items()):
-            p_fold = _safe_inside(app_root, f_path, f"fold_posterior({hyp.id}:{f_name})")
-            if not p_fold.is_file():
-                raise SchemaError(f"Active fold posterior not found for {hyp.id}:{f_name}: {f_path}")
-            found[p_fold.relative_to(app_root).as_posix()] = p_fold
+        pairs = [(f"posterior_path({hyp.id})", hyp.posterior_path)] + [
+            (f"fold_posterior({hyp.id}:{fn})", fp) for fn, fp in sorted(hyp.fold_posteriors.items())
+        ]
+        for lbl, rel_p in pairs:
+            p = _safe_inside(app_root, rel_p, lbl)
+            if not p.is_file():
+                raise SchemaError(f"Active {lbl} not found: {rel_p}")
+            found[p.relative_to(app_root).as_posix()] = p
     return found
 
 
@@ -459,47 +458,51 @@ def compute_bundle_digest(app_dir: str | Path) -> str:
     return f"sha256:{hasher.hexdigest()}"
 
 
+_ESS_FAIL_CODES = frozenset({
+    FailureCode.POSTERIOR_ESS_FAIL, FailureCode.UNVERIFIED_REQUIRED_INVARIANT,
+    FailureCode.PARAMETER_ORDER_OR_BOUND_FAIL, FailureCode.SCHEMA_VALIDATION_ERROR, FailureCode.FROZEN_INTEGRITY_VIOLATION,
+})
+
+
+def _audit_one_hyp(app_root: Path, hyp: Any, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool):
+    try:
+        p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
+        h_viols, stats = audit_posterior_with_stats(p_main, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
+    except SchemaError as exc:
+        h_viols = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, hyp.id, detail=str(exc))]
+        stats = (None, True, None, True)
+    folds: dict[str, int] = {}
+    for f_name, f_path in sorted(hyp.fold_posteriors.items()):
+        try:
+            p_f = _safe_inside(app_root, f_path, f"fold_posterior({hyp.id}:{f_name})")
+            f_v = audit_posterior_artifact(p_f, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
+        except SchemaError as exc:
+            f_v = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, f"{hyp.id}:{f_name}", detail=str(exc))]
+        folds[f_name] = len(f_v)
+        h_viols.extend(f_v)
+    return h_viols, folds, stats
+
+
 def audit_all_posteriors(
-    app_root: Path,
-    manifest: ManifestV2,
-    policy: PolicyThresholds,
-    is_deep: bool,
+    app_root: Path, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool,
 ) -> tuple[list[Violation], dict[str, Any]]:
     """Audit every active posterior_path and fold_posteriors entry in manifest."""
-    viols: list[Violation] = []
-    hyp_summary: dict[str, Any] = {}
-    finite_rhats: list[float] = []
-    any_nonfin = False
+    viols, hyp_s, rhats, esses, rnf, enf = [], {}, [], [], False, False
     for hyp in manifest.active_hypotheses:
-        h_viols: list[Violation] = []
-        h_rhat, h_nonfin = None, False
-        try:
-            p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
-            h_viols.extend(audit_posterior_artifact(p_main, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep))
-            h_rhat, h_nonfin = artifact_max_rhat(p_main, spec=hyp, manifest=manifest)
-        except SchemaError as exc:
-            h_viols.append(Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, hyp.id, detail=str(exc)))
-        any_nonfin = any_nonfin or h_nonfin
-        if h_rhat is not None:
-            finite_rhats.append(h_rhat)
-        fold_res: dict[str, int] = {}
-        for f_name, f_path in sorted(hyp.fold_posteriors.items()):
-            try:
-                p_fold = _safe_inside(app_root, f_path, f"fold_posterior({hyp.id}:{f_name})")
-                f_v = audit_posterior_artifact(p_fold, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
-            except SchemaError as exc:
-                f_v = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, f"{hyp.id}:{f_name}", detail=str(exc))]
-            fold_res[f_name] = len(f_v)
-            h_viols.extend(f_v)
-        hyp_summary[hyp.id] = {
-            "passed": len(h_viols) == 0, "n_violations": len(h_viols),
-            "folds": fold_res, "max_rhat": h_rhat, "rhat_nonfinite": h_nonfin,
+        hv, folds, (hr, h_rnf, he, h_enf) = _audit_one_hyp(app_root, hyp, manifest, policy, is_deep)
+        rnf, enf = rnf or h_rnf, enf or h_enf
+        rhats.extend([hr] if hr is not None else [])
+        esses.extend([he] if he is not None else [])
+        hyp_s[hyp.id] = {
+            "passed": not hv, "n_violations": len(hv), "folds": folds,
+            "max_rhat": hr, "rhat_nonfinite": h_rnf, "min_ess": he, "ess_nonfinite": h_enf,
         }
-        viols.extend(h_viols)
-    top_rhat = None if (any_nonfin or not finite_rhats) else max(finite_rhats)
+        viols.extend(hv)
+    top_e = None if (enf or not esses) else min(esses)
+    ess_ok = bool(hyp_s) and not enf and top_e is not None and top_e > 0.0 and not any(v.code in _ESS_FAIL_CODES for v in viols)
     return viols, {
-        "all_passed": len(viols) == 0, "max_rhat": top_rhat,
-        "rhat_nonfinite": any_nonfin, "hypotheses": hyp_summary,
+        "all_passed": not viols, "max_rhat": (None if (rnf or not rhats) else max(rhats)), "rhat_nonfinite": rnf,
+        "min_ess": top_e, "ess_nonfinite": enf, "ess_passed": ess_ok, "hypotheses": hyp_s,
     }
 
 
@@ -509,18 +512,13 @@ def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
     import xarray as xr
 
     with xr.open_datatree(path, engine="h5netcdf") as tree:
-        if "operational_prior" not in tree.children:
-            return {}
-        ds = tree["operational_prior"].dataset
-        if ds is None or len(ds.data_vars) == 0:
+        ds = tree["operational_prior"].dataset if "operational_prior" in tree.children else None
+        if ds is None or not ds.data_vars:
             return {}
         out: dict[str, np.ndarray] = {}
-        for k in ds.data_vars:
-            da = ds[k]
-            dims = list(da.dims)
-            if "chain" in dims and "draw" in dims:
-                rest = [d for d in dims if d not in ("chain", "draw")]
-                da = da.transpose("chain", "draw", *rest)
+        for k, da in ds.data_vars.items():
+            if {"chain", "draw"}.issubset(da.dims):
+                da = da.transpose("chain", "draw", *[d for d in da.dims if d not in ("chain", "draw")])
             out[str(k)] = np.asarray(da.values, dtype=float)
         return out
 
@@ -528,88 +526,68 @@ def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
 def _load_operational_prior_npz(path: Path, declared_ops: frozenset[str]) -> dict[str, np.ndarray]:
     if path.suffix != ".npz" or not declared_ops:
         return {}
-    out: dict[str, np.ndarray] = {}
     with np.load(path, allow_pickle=False) as z:
-        for name in declared_ops:
-            for key in (f"operational_prior/{name}", name):
-                if key in z.files:
-                    out[name] = np.asarray(z[key], dtype=float)
-                    break
-    return out
+        return {
+            name: np.asarray(z[f"operational_prior/{name}" if f"operational_prior/{name}" in z.files else name], dtype=float)
+            for name in declared_ops
+            if f"operational_prior/{name}" in z.files or name in z.files
+        }
 
 
 def _flatten_param_cols(mapping: Mapping[str, np.ndarray]) -> tuple[dict[str, np.ndarray], int]:
-    cols: dict[str, np.ndarray] = {}
-    n_rows = 0
+    cols, n_rows = {}, 0
     for name, raw in mapping.items():
         arr = np.asarray(raw, dtype=float)
         if arr.ndim == 0:
             continue
         if arr.ndim <= 2:
-            flat = arr.reshape(-1)
-            n_rows = max(n_rows, flat.size)
-            cols[name] = flat
+            cols[name] = arr.reshape(-1)
+            n_rows = max(n_rows, cols[name].size)
         else:
-            lead = arr.shape[0] * arr.shape[1]
-            tail = int(np.prod(arr.shape[2:]))
+            lead, tail = arr.shape[0] * arr.shape[1], int(np.prod(arr.shape[2:]))
             mat = arr.reshape(lead, tail)
             n_rows = max(n_rows, lead)
-            for j in range(tail):
-                cols[f"{name}[{j}]"] = mat[:, j]
+            cols.update({f"{name}[{j}]": mat[:, j] for j in range(tail)})
     return cols, n_rows
 
 
 def _sample_indices(n_total: int, k: int, sample_stats: Mapping[str, np.ndarray]) -> np.ndarray:
     k_use = max(1, min(int(k), int(n_total)))
-    lw_raw = sample_stats.get("log_weight")
-    if lw_raw is None:
+    if (lw_raw := sample_stats.get("log_weight")) is None:
         return np.linspace(0, n_total - 1, k_use, dtype=int)
     lw = np.asarray(lw_raw, dtype=float).ravel()
-    if lw.size != n_total:
-        raise SchemaError(f"sample_stats.log_weight length {lw.size} != n_draws {n_total}")
-    if np.any(np.isnan(lw) | np.isposinf(lw)):
-        raise SchemaError("sample_stats.log_weight contains NaN or +inf")
-    fin_mask = np.isfinite(lw)
-    if not np.any(fin_mask):
-        raise SchemaError("sample_stats.log_weight has zero finite entries")
-    # Uniform shortcut ONLY when EVERY particle has finite equal log weight (no -inf zero-prob particles!).
-    if bool(np.all(fin_mask)) and float(np.ptp(lw)) <= 1e-12:
+    fin = np.isfinite(lw)
+    if lw.size != n_total or np.any(np.isnan(lw) | np.isposinf(lw)) or not np.any(fin):
+        raise SchemaError("Invalid sample_stats.log_weight (length mismatch, NaN/+inf, or no finite entries)")
+    if bool(np.all(fin)) and float(np.ptp(lw)) <= 1e-12:
         return np.linspace(0, n_total - 1, k_use, dtype=int)
-    max_lw = float(np.max(lw[fin_mask]))
-    w = np.where(fin_mask, np.exp(np.where(fin_mask, lw - max_lw, -np.inf)), 0.0)
+    w = np.where(fin, np.exp(np.where(fin, lw - float(np.max(lw[fin])), -np.inf)), 0.0)
     w_sum = float(w.sum())
     if not (math.isfinite(w_sum) and w_sum > 0.0):
         raise SchemaError("Normalized posterior weights sum to zero or non-finite")
-    cdf = np.cumsum(w / w_sum)
     u = (np.arange(k_use, dtype=float) + 0.5) / float(k_use)
-    idx = np.clip(np.searchsorted(cdf, u, side="right"), 0, n_total - 1).astype(int)
-    # Guarantee zero-probability particles are never selected due to floating-point boundary ties
-    pos_idx = np.flatnonzero(w > 0.0)
-    return np.where(w[idx] > 0.0, idx, pos_idx[-1]).astype(int)
+    idx = np.clip(np.searchsorted(np.cumsum(w / w_sum), u, side="right"), 0, n_total - 1).astype(int)
+    return np.where(w[idx] > 0.0, idx, np.flatnonzero(w > 0.0)[-1]).astype(int)
 
 
 def _allocate_counts(weights: Sequence[float], budget: int) -> list[int]:
     """Exact-budget largest-remainder (Hamilton) integer allocation matching hypothesis weights."""
-    n = len(weights)
-    if n == 0:
+    if not (n := len(weights)):
         return []
     total = max(n, int(budget))
     w_arr = np.asarray(weights, dtype=float)
-    w_norm = w_arr / float(w_arr.sum())
-    raw = w_norm * float(total)
+    raw = (w_arr / float(w_arr.sum())) * float(total)
     counts = np.maximum(1, np.floor(raw).astype(int))
     diff = int(total - int(counts.sum()))
     if diff > 0:
-        rem = raw - np.floor(raw)
-        for i in np.argsort(-rem)[:diff]:
+        for i in np.argsort(-(raw - np.floor(raw)))[:diff]:
             counts[int(i)] += 1
-    elif diff < 0:
+    else:
         for _ in range(-diff):
             cands = np.flatnonzero(counts > 1)
             if cands.size == 0:
                 break
-            worst = cands[int(np.argmin(raw[cands] - counts[cands]))]
-            counts[int(worst)] -= 1
+            counts[int(cands[int(np.argmin(raw[cands] - counts[cands]))])] -= 1
     return [int(c) for c in counts]
 
 

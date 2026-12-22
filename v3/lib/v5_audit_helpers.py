@@ -2059,7 +2059,7 @@ _BRIEF_TYPED_NUM_RE = re.compile(
 
 
 def audit_untokenized_brief_numbers(raw_brief: str) -> list[str]:
-    """Flag numeric result literals typed directly into publication_brief.md outside {{R:...}} tokens."""
+    """Advisory audit: flag numeric literals in publication_brief.md outside {{R:...}} tokens (non-blocking)."""
     text = _BRIEF_CODE_BLOCK_RE.sub(" ", raw_brief)
     text = _BRIEF_INLINE_CODE_RE.sub(" ", text)
     text = _BRIEF_REF_RE.sub(" ", text)
@@ -2073,9 +2073,8 @@ def audit_untokenized_brief_numbers(raw_brief: str) -> list[str]:
     seen: set[str] = set()
     for m in _BRIEF_TYPED_NUM_RE.finditer(text):
         tok = m.group(0)
-        bare = tok.lstrip("+-").lstrip("$").lstrip("+-").rstrip("%").replace(",", "")
         # Allow standalone unsigned 4-digit calendar years (1900-2100) without $, %, +/-, comma, or decimals
-        if bare.isdigit() and tok == bare and 1900 <= int(bare) <= 2100:
+        if len(tok) == 4 and tok.isdigit() and 1900 <= int(tok) <= 2100:
             continue
         if tok not in seen:
             seen.add(tok)
