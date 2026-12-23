@@ -49,7 +49,9 @@ DMB_CAL_FIT_HEADER: tuple[str, ...] = (
 _DOI_RE = re.compile(r"(10\.\d{4,9}/(?:[^\s\"'<>\]\[,;()]+|\([^\s\"'<>\]\[,;()]+\))+)", re.I)
 _PMID_RE = re.compile(r"(?:\bpmid[:\s#]*|pubmed\.ncbi\.nlm\.nih\.gov/)(\d{5,10})\b", re.I)
 _YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
-_URL_RE = re.compile(r"^https?://[a-z0-9.-]+\.[a-z]{2,}", re.I)
+_URL_RE = re.compile(r"^https?://[a-z0-9.-]+\.[a-z]{2,}(?::(\d{1,5}))?(?:[/?#]\S*)?$", re.I | re.A)
+_STRICT_DOI_RE = re.compile(rf"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?{_DOI_RE.pattern}$", re.I | re.A)
+_STRICT_PMID_RE = re.compile(r"^(?:pmid[:\s#]*|https?://pubmed\.ncbi\.nlm\.nih\.gov/)(\d{5,10})/?$", re.I | re.A)
 
 
 def fin_or_none(val: Any) -> float | None:
@@ -77,6 +79,14 @@ def _s(row: Mapping[str, Any], key: str) -> str:
     return str(row.get(key) or "").strip()
 
 
+def _map(obj):
+    return obj if isinstance(obj, Mapping) else {}
+
+
+def _seq(obj):
+    return obj if (isinstance(obj, Sequence) and not isinstance(obj, (str, bytes))) else ()
+
+
 def _first_fin(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
     for k in keys:
         if (fv := fin_or_none(row.get(k))) is not None:
@@ -98,22 +108,21 @@ def _json_safe_period(val: Any) -> Any:
 
 def parse_long_scenarios(rows: Sequence[Mapping[str, Any]], tgt_col: str) -> dict[str, dict[str, dict[str, Any]]]:
     """Parse long-format scenarios CSV rows into nested {scenario: {target: summary}}."""
-    out: dict[str, dict[str, dict[str, Any]]] = {}
+    out = {}
     for row in rows:
         scen, tgt = _s(row, "scenario"), _s(row, tgt_col)
         if not scen or not tgt:
             continue
-        rec: dict[str, Any] = {
-            "point": _first_fin(row, _POINT_COLS), "ci_low": _first_fin(row, _LO_COLS), "ci_high": _first_fin(row, _HI_COLS),
-            **({"units_or_kind": _s(row, "units_or_kind")} if row.get("units_or_kind") else {}),
-        }
+        rec = {"point": _first_fin(row, _POINT_COLS), "ci_low": _first_fin(row, _LO_COLS), "ci_high": _first_fin(row, _HI_COLS)}
+        if uok := _s(row, "units_or_kind"):
+            rec["units_or_kind"] = uok
         out.setdefault(scen, {})[tgt] = rec
     return out
 
 
 def parse_wide_scenarios(rows: Sequence[Mapping[str, Any]], fnames: Sequence[str]) -> dict[str, dict[str, dict[str, Any]]]:
     """Parse wide-format scenarios CSV rows into nested {scenario: {target: summary}}."""
-    out: dict[str, dict[str, dict[str, Any]]] = {}
+    out = {}
     t_cols = [c for c in fnames if c and c not in _WIDE_SKIP]
     for row in rows:
         if not (scen := _s(row, "scenario")):
@@ -147,27 +156,25 @@ def normalize_scenarios_csv_text(raw_text: str) -> tuple[str, dict[str, dict[str
     writer = csv.DictWriter(buf, fieldnames=list(DMB_SCENARIO_HEADER), lineterminator=lt)
     writer.writeheader()
     if tgt_col:
-        for r in rows:
-            tgt = str(r.get("metric") or r.get("target_id") or r.get("target") or "").strip()
-            writer.writerow({
-                "scenario": str(r.get("scenario") or "").strip(),
-                "metric": tgt,
-                "target_id": str(r.get("target_id") or tgt).strip(),
-                "point": r.get("point", r.get("value", "")),
-                "ci_low": r.get("ci_low", ""),
-                "ci_high": r.get("ci_high", ""),
-                "units_or_kind": r.get("units_or_kind", ""),
-            })
-        return buf.getvalue(), parsed, True
-    for scen, tmap in parsed.items():
-        for tgt, rec in tmap.items():
-            writer.writerow({
+        out_rows = (
+            {
+                "scenario": _s(r, "scenario"), "metric": _s(r, tgt_col),
+                "target_id": _s(r, "target_id") or _s(r, tgt_col),
+                "point": r.get("point", r.get("value", "")), "ci_low": r.get("ci_low", ""),
+                "ci_high": r.get("ci_high", ""), "units_or_kind": r.get("units_or_kind", ""),
+            }
+            for r in rows
+        )
+    else:
+        out_rows = (
+            {
                 "scenario": scen, "metric": tgt, "target_id": tgt,
-                "point": "" if rec["point"] is None else rec["point"],
-                "ci_low": "" if rec["ci_low"] is None else rec["ci_low"],
-                "ci_high": "" if rec["ci_high"] is None else rec["ci_high"],
+                **{k: "" if rec[k] is None else rec[k] for k in ("point", "ci_low", "ci_high")},
                 "units_or_kind": rec.get("units_or_kind", ""),
-            })
+            }
+            for scen, tmap in parsed.items() for tgt, rec in tmap.items()
+        )
+    writer.writerows(out_rows)
     return buf.getvalue(), parsed, True
 
 
@@ -189,8 +196,7 @@ def scenarios_sha_matches(raw_bytes: bytes, expected_sha: str) -> bool:
             buf = io.StringIO()
             writer = csv.DictWriter(buf, fieldnames=list(DMB_RAW_SCENARIO_HEADER), lineterminator=lt)
             writer.writeheader()
-            for r in rows:
-                writer.writerow({k: r.get(k, "") for k in DMB_RAW_SCENARIO_HEADER})
+            writer.writerows({k: r.get(k, "") for k in DMB_RAW_SCENARIO_HEADER} for r in rows)
             if f"sha256:{hashlib.sha256(buf.getvalue().encode('utf-8')).hexdigest()}" == expected_sha:
                 return True
     except Exception:
@@ -203,19 +209,18 @@ def _collect_split_reports(
     ho_rcpt: Mapping[str, Any] | None,
     published: bool,
 ) -> list[tuple[str, Mapping[str, Any]]]:
-    cands: list[tuple[str, Any]] = []
-    if isinstance(s2a_rcpt, Mapping):
-        cands.extend((("train", s2a_rcpt.get("train_report")), ("rolling", s2a_rcpt.get("rolling_report"))))
-    if published and isinstance(ho_rcpt, Mapping):
-        cands.append(("holdout", ho_rcpt.get("holdout_report")))
+    s2a, ho = _map(s2a_rcpt), _map(ho_rcpt)
+    cands: list[tuple[str, Any]] = [("train", s2a.get("train_report")), ("rolling", s2a.get("rolling_report"))]
+    if published:
+        cands.append(("holdout", ho.get("holdout_report")))
     return [(k, r) for k, r in cands if isinstance(r, Mapping) and r]
 
 
 def extract_holdout_metrics(holdout_rcpt: Mapping[str, Any] | None, host_nums: Mapping[str, Any]) -> dict[str, Any]:
     """Extract normalized holdout predictive metrics from holdout receipt and host_numbers."""
-    rep = holdout_rcpt.get("holdout_report") if isinstance(holdout_rcpt, Mapping) else None
-    rm = rep if isinstance(rep, Mapping) else {}
-    looks = int_or_none(holdout_rcpt.get("holdout_looks")) if isinstance(holdout_rcpt, Mapping) else None
+    ho = _map(holdout_rcpt)
+    rm = _map(ho.get("holdout_report"))
+    looks = int_or_none(ho.get("holdout_looks"))
     if looks is None:
         looks = int_or_none(host_nums.get("R:meta:holdout_looks"))
     def _pick(rk: str, hk: str = "") -> float | None:
@@ -227,7 +232,7 @@ def extract_holdout_metrics(holdout_rcpt: Mapping[str, Any] | None, host_nums: M
         "coverage_95": _pick("coverage_95", "R:holdout_coverage"),
         "mean_crps": _pick("mean_crps", "R:holdout_crps"),
         "persistence_wape": _pick("persistence_wape"),
-        "holdout_looks": int(looks) if looks is not None else 0,
+        "holdout_looks": looks if looks is not None else 0,
     }
 
 
@@ -242,22 +247,23 @@ def extract_export_spec_config(spec: Any) -> dict[str, Any]:
         return {}
     g = getattr
     s2a, ho = g(spec, "stage2a_config", None), g(spec, "holdout_config", None)
-    cfg: dict[str, Any] = {}
+    cfg = {}
     if s2a is not None:
         cfg.update({
-            "origin": _json_safe_period(g(s2a, "origin", None)), "horizon": int_or_none(g(s2a, "horizon", None)),
-            "max_ppc_draws": int_or_none(g(s2a, "max_ppc_draws", None)), "fold_key": g(s2a, "fold_key", None),
+            "origin": _json_safe_period(g(s2a, "origin", None)), "fold_key": g(s2a, "fold_key", None),
+            "horizon": int_or_none(g(s2a, "horizon", None)), "max_ppc_draws": int_or_none(g(s2a, "max_ppc_draws", None)),
         })
     if ho is not None:
-        allow, pic = g(ho, "allowed_realized_drivers", None), g(ho, "policy_information_cutoff", None)
+        allow = g(ho, "allowed_realized_drivers", None)
         cfg.update({
             "holdout_origin": _json_safe_period(g(ho, "origin", None)), "holdout_horizon": int_or_none(g(ho, "horizon", None)),
-            "scenarios": list(g(ho, "scenarios", ()) or ()), "baseline_scenario": g(ho, "baseline_scenario", None),
-            "discount_rate": fin_or_none(g(ho, "discount_rate", None)), "periods_per_year": fin_or_none(g(ho, "periods_per_year", None)),
-            "driver_mode": g(ho, "driver_mode", None), "scored_targets": list(g(ho, "scored_targets", ()) or ()),
-            "allowed_realized_drivers": sorted(str(x) for x in allow) if allow is not None else None,
+            "baseline_scenario": g(ho, "baseline_scenario", None), "driver_mode": g(ho, "driver_mode", None),
             "max_eval_draws": int_or_none(g(ho, "max_eval_draws", None)),
-            "policy_information_cutoff": _json_safe_period(pic) if pic is not None else None,
+            "policy_information_cutoff": _json_safe_period(g(ho, "policy_information_cutoff", None)),
+            "allowed_realized_drivers": sorted(str(x) for x in allow) if allow is not None else None,
+            "discount_rate": fin_or_none(g(ho, "discount_rate", None)),
+            "periods_per_year": fin_or_none(g(ho, "periods_per_year", None)),
+            "scenarios": list(g(ho, "scenarios", ()) or ()), "scored_targets": list(g(ho, "scored_targets", ()) or ()),
         })
     return {k: v for k, v in cfg.items() if v is not None}
 
@@ -267,36 +273,26 @@ def cal_fit_row(split: str, target: str, metrics: Mapping[str, Any]) -> dict[str
     wape = _first_fin(metrics, ("wape", "pooled_wape", "equal_group_wape"))
     pers = fin_or_none(metrics.get("persistence_wape"))
     host_bp = metrics.get("beats_persistence")
-    if isinstance(host_bp, bool):
-        beats = "true" if host_bp else "false"
-    else:
-        beats = "" if (wape is None or pers is None) else ("true" if wape <= pers else "false")
+    bp_b = host_bp if isinstance(host_bp, bool) else (None if (wape is None or pers is None) else wape <= pers)
+    beats = "" if bp_b is None else ("true" if bp_b else "false")
     cov, crps = fin_or_none(metrics.get("coverage_95")), fin_or_none(metrics.get("mean_crps"))
     n_rows = int_or_none(metrics.get("n_rows"))
+    vals = {"wape": wape, "coverage_95": cov, "mean_crps": crps, "persistence_wape": pers}
     return {
         "split": split, "target": target,
         "n_rows": "" if n_rows is None else str(n_rows),
-        "wape": "" if wape is None else f"{wape:.6g}",
-        "coverage_95": "" if cov is None else f"{cov:.6g}",
-        "mean_crps": "" if crps is None else f"{crps:.6g}",
-        "persistence_wape": "" if pers is None else f"{pers:.6g}",
+        **{k: "" if vals[k] is None else f"{vals[k]:.6g}" for k in vals},
         "beats_persistence": beats,
     }
 
 
 def rows_for_split(split: str, report: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """Expand one split score report into per-target plus overall aggregate summary records."""
-    if not isinstance(report, Mapping) or not report:
+    if not (rep_m := _map(report)):
         return []
-    rows: list[dict[str, Any]] = []
-    per_t = report.get("per_target")
-    if isinstance(per_t, Mapping):
-        for tid, sub in sorted(per_t.items()):
-            if isinstance(sub, Mapping):
-                rows.append(cal_fit_row(split, str(tid), sub))
-    has_ov = any(report.get(k) is not None for k in ("n_rows", "pooled_wape", "equal_group_wape", "coverage_95", "mean_crps"))
-    if has_ov or rows:
-        rows.append(cal_fit_row(split, "overall", report))
+    rows = [cal_fit_row(split, str(tid), sub) for tid, sub in sorted(_map(rep_m.get("per_target")).items()) if isinstance(sub, Mapping)]
+    if rows or any(rep_m.get(k) is not None for k in ("n_rows", "pooled_wape", "equal_group_wape", "coverage_95", "mean_crps")):
+        rows.append(cal_fit_row(split, "overall", rep_m))
     return rows
 
 
@@ -329,27 +325,16 @@ def _fmt_report_decimal(val: float) -> str:
 
 
 def _extract_obs_fit_rows(report: Mapping[str, Any] | None, out_split: str) -> list[dict[str, str]]:
-    if not isinstance(report, Mapping):
-        return []
-    raw_rows = report.get("fit_rows")
-    if not isinstance(raw_rows, Sequence) or isinstance(raw_rows, (str, bytes)):
-        return []
-    out: list[dict[str, str]] = []
-    for r in raw_rows:
-        if not isinstance(r, Mapping):
-            continue
+    out = []
+    for r in _seq_maps(_map(report).get("fit_rows")):
         obs, mod = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled"))
         if obs is None or mod is None:
             continue
         out.append({
-            "split": out_split,
-            "period": str(r.get("period", "")),
-            "stratum": str(r.get("stratum", "")),
+            "split": out_split, "period": str(r.get("period", "")), "stratum": str(r.get("stratum", "")),
             "metric": str(r.get("metric") or r.get("target") or ""),
-            "observed": _fmt_num(obs),
-            "modeled": _fmt_num(mod),
-            "ci_low": _fmt_num(r.get("ci_low")),
-            "ci_high": _fmt_num(r.get("ci_high")),
+            "observed": _fmt_num(obs), "modeled": _fmt_num(mod),
+            "ci_low": _fmt_num(r.get("ci_low")), "ci_high": _fmt_num(r.get("ci_high")),
         })
     return out
 
@@ -361,8 +346,7 @@ def build_calibration_fit_rows(
     published: bool,
 ) -> list[dict[str, str]]:
     """Build disjoint per-observation calibration_fit.csv rows for train, val (rolling), and unlocked holdout."""
-    rows: list[dict[str, str]] = []
-    seen_keys: set[tuple[str, str, str]] = set()
+    rows, seen_keys = [], set()
     for sname, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published):
         sp_lbl = "val" if sname == "rolling" else sname
         for r in _extract_obs_fit_rows(rep, sp_lbl):
@@ -379,8 +363,7 @@ def render_calibration_fit_csv(rows: Sequence[Mapping[str, Any]]) -> str:
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=list(DMB_CAL_FIT_HEADER), lineterminator="\n")
     writer.writeheader()
-    for r in rows:
-        writer.writerow({k: r.get(k, "") for k in DMB_CAL_FIT_HEADER})
+    writer.writerows({k: r.get(k, "") for k in DMB_CAL_FIT_HEADER} for r in rows)
     return buf.getvalue()
 
 
@@ -402,31 +385,33 @@ def build_calibration_json(
     published: bool,
 ) -> dict[str, Any]:
     """Build aggregate output/calibration.json containing split summaries and collision-free benchmarks."""
-    splits: dict[str, Any] = {
+    splits = {
         sname: {**{k: v for k, v in rep.items() if k != "fit_rows"}, "summary_rows": rows_for_split(sname, rep)}
         for sname, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published)
     }
-    if "holdout" not in splits and published and any(k in host_nums for k in ("R:holdout_wape", "R:holdout_coverage", "R:holdout_crps")):
+    if "holdout" not in splits and published and (
+        "R:holdout_wape" in host_nums or "R:holdout_coverage" in host_nums or "R:holdout_crps" in host_nums
+    ):
         splits["holdout"] = {
             "pooled_wape": fin_or_none(host_nums.get("R:holdout_wape")),
             "coverage_95": fin_or_none(host_nums.get("R:holdout_coverage")),
             "mean_crps": fin_or_none(host_nums.get("R:holdout_crps")),
         }
-    emp_bench: dict[str, dict[str, float]] = {}
-    bench_raw: dict[str, str] = {}
-    by_metric: dict[str, list[tuple[float, float]]] = {}
+    emp_bench, bench_raw, by_metric = {}, {}, {}
     for r in build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published):
         obs, mod = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled"))
         mt = str(r.get("metric") or "")
         if obs is not None and mod is not None and mt:
             per, st = str(r.get("period") or ""), str(r.get("stratum") or "")
-            by_metric.setdefault(mt, []).append((obs, mod))
+            pair = by_metric.setdefault(mt, ([], []))
+            pair[0].append(obs)
+            pair[1].append(mod)
             bkey = "|".join(p for p in (per, st, mt) if p)
             _put_unique_key(emp_bench, bench_raw, bkey, f"{per}\x00{st}\x00{mt}", {"observed": obs, "modeled": mod})
-    for mt, pairs in sorted(by_metric.items()):
+    for mt, (ob_l, md_l) in sorted(by_metric.items()):
         _put_unique_key(
             emp_bench, bench_raw, f"mean_{mt}", f"mean\x00{mt}",
-            {"observed": float(np.mean([o for o, _ in pairs])), "modeled": float(np.mean([m for _, m in pairs]))},
+            {"observed": float(np.mean(ob_l)), "modeled": float(np.mean(md_l))},
         )
     holdout_val = {
         sk: {k: splits[sk].get(src_k) for k, src_k in (
@@ -442,13 +427,12 @@ def _slug_key(raw: str) -> str:
 
 
 def _seq_maps(obj: Any) -> list[Mapping[str, Any]]:
-    return [x for x in obj if isinstance(x, Mapping)] if (isinstance(obj, Sequence) and not isinstance(obj, (str, bytes))) else []
+    return [x for x in _seq(obj) if isinstance(x, Mapping)]
 
 
 def _estimand_sets(cea_summary: Mapping[str, Any] | None) -> tuple[frozenset[str], frozenset[str]]:
-    rows = _seq_maps(cea_summary.get("estimands")) if isinstance(cea_summary, Mapping) else []
     all_ids, diag_ids = set(), set()
-    for r in rows:
+    for r in _seq_maps(_map(cea_summary).get("estimands")):
         if eid := _s(r, "estimand_id"):
             all_ids.add(eid)
             if str(r.get("source_kind") or "") in _SCALAR_SKIP_KINDS or str(r.get("target_id") or "") in _SCALAR_SKIP_TARGETS:
@@ -471,12 +455,12 @@ def _project_answer_estimands(
     published: bool,
     withheld: bool,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    rows = _seq_maps(cea_summary.get("estimands")) if (published and isinstance(cea_summary, Mapping)) else []
+    rows = _seq_maps(_map(cea_summary).get("estimands")) if published else []
     hide = (not published) or withheld
     all_eids, _ = _estimand_sets(cea_summary if published else None)
     proj_scen = {
-        sc: {t: v for t, v in tm.items() if not (hide and t in all_eids)}
-        for sc, tm in scenarios_map.items() if isinstance(tm, Mapping)
+        sc: {t: v for t, v in _map(tm).items() if not (hide and t in all_eids)}
+        for sc, tm in scenarios_map.items()
     }
     wh_patch = {"point": None, "ci_low": None, "ci_high": None, "status": "withheld", "reason": "study_verdict_withheld"}
     proj_est = [({**r, **wh_patch} if hide else dict(r)) for r in rows]
@@ -495,8 +479,7 @@ def build_dmb_scalar_outputs(
     withheld: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Deterministically build collision-free DMB answer.json `scalar_outputs` from policy outcomes & CEA."""
-    scalars: dict[str, dict[str, Any]] = {}
-    used_raw: dict[str, str] = {}
+    scalars, used_raw = {}, {}
     all_eids, diag_eids = _estimand_sets(cea_summary)
     skip_eids = all_eids if withheld else diag_eids
 
@@ -508,24 +491,25 @@ def build_dmb_scalar_outputs(
             )
 
     for scen, tmap in sorted(scenarios_map.items()):
-        if not isinstance(tmap, Mapping):
-            continue
-        for tgt, rec in sorted(tmap.items()):
-            if isinstance(rec, Mapping):
-                kind = str(rec.get("units_or_kind") or "count")
-                if kind not in _SCALAR_SKIP_KINDS and tgt not in _SCALAR_SKIP_TARGETS and tgt not in skip_eids:
-                    _emit(f"{scen}_{tgt}", f"scen:{scen}\x00{tgt}", rec.get("point"), rec.get("ci_low"), rec.get("ci_high"), kind)
-    if isinstance(cea_summary, Mapping):
-        if not withheld:
-            for row in _seq_maps(cea_summary.get("estimands")):
-                eid = _s(row, "estimand_id")
-                if row.get("status") == "produced" and eid and eid not in diag_eids:
-                    _emit(eid, f"est:{eid}", row.get("point"), row.get("ci_low"), row.get("ci_high"), str(row.get("unit") or "count"))
-        if cea_summary.get("available"):
-            for row in _seq_maps(cea_summary.get("frontier")):
-                if strat := _s(row, "strategy"):
-                    for fk, unit in (("icer", "cost_per_health_unit"), ("inc_cost", "cost"), ("inc_effect", "health_unit")):
-                        _emit(f"{strat}_{fk}", f"cea:{strat}\x00{fk}", row.get(fk), None, None, unit)
+        for tgt, rec in sorted(_map(tmap).items()):
+            if (
+                isinstance(rec, Mapping)
+                and (kind := str(rec.get("units_or_kind") or "count")) not in _SCALAR_SKIP_KINDS
+                and tgt not in _SCALAR_SKIP_TARGETS
+                and tgt not in skip_eids
+            ):
+                _emit(f"{scen}_{tgt}", f"scen:{scen}\x00{tgt}", rec.get("point"), rec.get("ci_low"), rec.get("ci_high"), kind)
+    cea_m = _map(cea_summary)
+    if not withheld:
+        for row in _seq_maps(cea_m.get("estimands")):
+            eid = _s(row, "estimand_id")
+            if row.get("status") == "produced" and eid and eid not in diag_eids:
+                _emit(eid, f"est:{eid}", row.get("point"), row.get("ci_low"), row.get("ci_high"), str(row.get("unit") or "count"))
+    if cea_m.get("available"):
+        for row in _seq_maps(cea_m.get("frontier")):
+            if strat := _s(row, "strategy"):
+                for fk, unit in (("icer", "cost_per_health_unit"), ("inc_cost", "cost"), ("inc_effect", "health_unit")):
+                    _emit(f"{strat}_{fk}", f"cea:{strat}\x00{fk}", row.get(fk), None, None, unit)
     return scalars
 
 
@@ -540,14 +524,13 @@ def build_dmb_decisions(
     """Build deterministic DMB `decisions` and `scope_declarations` from locked host outputs."""
     verdict = str(host_dec.get("verdict") or "WITHHELD") if published else "BLOCKED"
     tiers = dict(host_dec.get("claim_tiers") or {})
-    f_strats: list[str] = []
-    if isinstance(cea_summary, Mapping) and cea_summary.get("available"):
-        fs = cea_summary.get("frontier_strategies")
-        if isinstance(fs, Sequence) and not isinstance(fs, (str, bytes)):
-            f_strats = [str(s) for s in fs if str(s).strip()]
-        if not f_strats:
-            f_strats = [str(r["strategy"]) for r in _seq_maps(cea_summary.get("frontier")) if r.get("strategy")]
-    ranking = list(dict.fromkeys([*f_strats, *sorted(scenarios_map.keys())]))
+    cea_m = _map(cea_summary)
+    f_strats = []
+    if cea_m.get("available"):
+        f_strats = [str(s) for s in _seq(cea_m.get("frontier_strategies")) if str(s).strip()] or [
+            str(r["strategy"]) for r in _seq_maps(cea_m.get("frontier")) if r.get("strategy")
+        ]
+    ranking = list(dict.fromkeys([*f_strats, *sorted(scenarios_map)]))
     if not published:
         primary = f"Decision withheld ({verdict}): study blocked prior to sealed holdout evaluation."
     elif verdict == "WITHHELD":
@@ -560,9 +543,8 @@ def build_dmb_decisions(
         primary = f"Study completed with host verdict {verdict}."
 
     flips = [
-        f"{f.get('finding_id') or ''}: {str(f.get('explanation') or f.get('check') or '').strip()}".strip(": ")
-        for f in _seq_maps(host_dec.get("open_pivotal_findings"))
-        if f.get("finding_id") or str(f.get("explanation") or f.get("check") or "").strip()
+        txt for f in _seq_maps(host_dec.get("open_pivotal_findings"))
+        if (txt := f"{f.get('finding_id') or ''}: {_s(f, 'explanation') or _s(f, 'check')}".strip(": "))
     ] + [
         f"{v.get('code', 'VIOLATION')}: {v.get('detail', '')}".strip(": ")
         for v in _seq_maps(host_dec.get("blocking_violations"))
@@ -572,10 +554,10 @@ def build_dmb_decisions(
     scope_decls = [f"Host study verdict: {verdict}."]
     if tiers:
         scope_decls.append("Claim evidence tiers: " + ", ".join(f"{k}={v}" for k, v in sorted(tiers.items())) + ".")
-    if isinstance(spec_doc, Mapping):
-        for k, lbl in (("policy_information_cutoff", "Policy information cutoff"), ("driver_mode", "Exogenous driver mode")):
-            if spec_doc.get(k) not in (None, ""):
-                scope_decls.append(f"{lbl}: {spec_doc[k]}.")
+    spec_m = _map(spec_doc)
+    for k, lbl in (("policy_information_cutoff", "Policy information cutoff"), ("driver_mode", "Exogenous driver mode")):
+        if spec_m.get(k) not in (None, ""):
+            scope_decls.append(f"{lbl}: {spec_m[k]}.")
     scope_decls.extend(f"Limitation / decision-flip condition: {t}" for t in flips[:5] if t not in scope_decls)
     return {
         "primary_recommendation": primary, "strategy_ranking": ranking,
@@ -590,38 +572,43 @@ def _clean_doi(raw: str) -> str:
     return ""
 
 
-def _classify_ref_str(raw: str) -> dict[str, str]:
-    s = str(raw or "").strip()
-    if not s:
+def _valid_url(s: str) -> bool:
+    m = _URL_RE.match(s)
+    return bool(m) and (m.group(1) is None or 1 <= int(m.group(1)) <= 65535)
+
+
+def _classify_ref_str(raw: str, *, strict: bool = False) -> dict[str, str]:
+    if not (s := str(raw or "").strip()):
         return {}
-    out: dict[str, str] = {}
-    if _URL_RE.match(s):
+    out = {}
+    if _valid_url(s):
         out["url"] = s
+    if strict:
+        if m := _STRICT_DOI_RE.fullmatch(s):
+            out["doi"] = m.group(1).rstrip(".,;:")
+        if m := _STRICT_PMID_RE.fullmatch(s):
+            out["pmid"] = m.group(1)
+        return out
     if doi := _clean_doi(s):
         out["doi"] = doi
     if m := _PMID_RE.search(s):
         out["pmid"] = m.group(1)
-    if not out:
-        out["citation"] = s
-    return out
+    return out or {"citation": s}
 
 
 def _parse_paper_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     url, cit, title, pmid_raw = _s(raw, "url"), _s(raw, "citation"), _s(raw, "title"), _s(raw, "pmid")
-    doi = _clean_doi(_s(raw, "doi"))
-    pmid = re.sub(r"^pmid[:\s#]*", "", pmid_raw, flags=re.I) if pmid_raw else ""
-    if pmid and not re.fullmatch(r"\d{5,10}", pmid):
-        pmid = ""
+    pm_m = re.fullmatch(r"(?:pmid[:\s#]*)?(\d{5,10})", pmid_raw, re.I)
     blob = f"{url} {cit} {title}"
-    doi = doi or _clean_doi(blob)
-    if not pmid and (m := _PMID_RE.search(blob)):
-        pmid = m.group(1)
+    doi = _clean_doi(_s(raw, "doi")) or _clean_doi(blob)
+    pmid = pm_m.group(1) if pm_m else (m.group(1) if (m := _PMID_RE.search(blob)) else "")
     if not url:
         url = f"https://doi.org/{doi}" if doi else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "")
-    if not (doi or pmid or _URL_RE.match(url)):
+    has_u = _valid_url(url)
+    if not (doi or pmid or has_u):
         return None
-    entry: dict[str, Any] = {k: v for k, v in (("title", title), ("citation", cit), ("doi", doi), ("pmid", pmid)) if v}
-    if _URL_RE.match(url):
+    entry = {k: v for k, v in (("title", title), ("citation", cit), ("doi", doi), ("pmid", pmid)) if v}
+    if has_u:
         entry["url"] = url
     if m_yr := _YEAR_RE.search(cit or title):
         entry["year"] = int(m_yr.group(1))
@@ -632,11 +619,9 @@ def summarize_draws_quantiles(draws_df: pd.DataFrame | None) -> dict[str, dict[s
     """Compute finite median, 95% credible intervals, and overflow-safe SD per numeric column."""
     if not isinstance(draws_df, pd.DataFrame) or draws_df.empty:
         return {}
-    out: dict[str, dict[str, float | None]] = {}
+    out = {}
     for col in sorted(draws_df.columns):
-        if col == "hypothesis_id" or pd.api.types.is_bool_dtype(draws_df[col]):
-            continue
-        if not pd.api.types.is_numeric_dtype(draws_df[col]):
+        if col == "hypothesis_id" or pd.api.types.is_bool_dtype(draws_df[col]) or not pd.api.types.is_numeric_dtype(draws_df[col]):
             continue
         arr = draws_df[col].to_numpy(dtype=float)
         arr = arr[np.isfinite(arr)]
@@ -652,6 +637,59 @@ def summarize_draws_quantiles(draws_df: pd.DataFrame | None) -> dict[str, dict[s
     return out
 
 
+def _add_paper(rec, papers, seen):
+    if not rec:
+        return
+    key = next((f"{p}:{rec[p].lower().rstrip('/')}" for p in ("doi", "pmid", "url") if rec.get(p)), "")
+    if key and key not in seen:
+        seen.add(key)
+        papers.append(rec)
+
+
+def _attach_verified_ref(rec, raw_ref, add_fn, *, allow_citation=False, strict=False):
+    info = _classify_ref_str(raw_ref, strict=strict)
+    if ver := {f"source_{k}": info[k] for k in ("doi", "pmid", "url") if info.get(k)}:
+        rec.update(ver)
+        add_fn(_parse_paper_entry(info))
+        return True
+    if allow_citation and info.get("citation"):
+        rec["source"] = info["citation"]
+    return False
+
+
+def _ref_keys(raw_ref, *, strict=False):
+    if not (s := raw_ref.strip()):
+        return []
+    info = _classify_ref_str(s, strict=strict)
+    norm = [f"{k}:{info[k].lower().rstrip('/')}" for k in ("doi", "pmid", "url") if info.get(k)]
+    return norm or [s.lower()]
+
+
+def _manifest_param_bib_rec(mp, draws_summary, ev_src, ev_unit, seen_m_names, add_fn):
+    pname = _s(mp, "name")
+    if not pname or (pl := pname.lower()) in seen_m_names:
+        return None
+    dstat = draws_summary.get(pname) or {}
+    lo_b, hi_b = fin_or_none(mp.get("lower", mp.get("lower_bound"))), fin_or_none(mp.get("upper", mp.get("upper_bound")))
+    val = fin_or_none(dstat.get("median"))
+    if val is None:
+        if lo_b is None or hi_b is None:
+            return None
+        val = 0.5 * (lo_b + hi_b)
+    seen_m_names.add(pl)
+    ev_ref = _s(mp, "evidence_ref")
+    is_a = (not ev_ref) or (ev_ref.lower() == "assumption")
+    m_k = "" if is_a else next((k for k in _ref_keys(ev_ref, strict=True) if k in ev_src or k in ev_unit), "")
+    p_rec = {"name": pname, "value": val, "role": str(mp.get("role") or ""), "lower": lo_b, "upper": hi_b}
+    if unit_s := (_s(mp, "unit") or ev_unit.get(m_k, "")):
+        p_rec["unit"] = unit_s
+    if dstat:
+        p_rec.update(ci_low=dstat.get("ci_low"), ci_high=dstat.get("ci_high"))
+    if is_a or not _attach_verified_ref(p_rec, ev_src.get(m_k, "") if m_k else ev_ref, add_fn, strict=True):
+        p_rec["assumption"] = True
+    return p_rec
+
+
 def build_dmb_bibliography(
     sources_doc: Mapping[str, Any] | Sequence[Any] | None,
     evidence_rows: Sequence[Mapping[str, Any]],
@@ -659,70 +697,41 @@ def build_dmb_bibliography(
     draws_summary: Mapping[str, Mapping[str, float | None]],
 ) -> dict[str, Any]:
     """Deterministically build output/bibliography.json (`papers` + `parameters`) without fabricating provenance."""
-    raw_sources = _seq_maps(sources_doc.get("sources")) if isinstance(sources_doc, Mapping) else _seq_maps(sources_doc)
-    papers: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    papers, seen = [], set()
+    add_fn = lambda r: _add_paper(r, papers, seen)
+    for item in _seq_maps(sources_doc.get("sources") if isinstance(sources_doc, Mapping) else sources_doc):
+        add_fn(_parse_paper_entry(item))
 
-    def _add_paper(rec: dict[str, Any] | None) -> None:
-        if not rec:
-            return
-        key = (
-            f"doi:{rec['doi'].lower()}" if rec.get("doi")
-            else (f"pmid:{rec['pmid']}" if rec.get("pmid") else f"url:{rec.get('url', '').lower().rstrip('/')}")
-        )
-        if not key or key.endswith(":") or key in seen:
-            return
-        seen.add(key)
-        papers.append(rec)
-
-    for item in raw_sources:
-        _add_paper(_parse_paper_entry(item))
-
-    params: list[dict[str, Any]] = []
-    seen_ev_sig: set[tuple[str, str, str, float]] = set()
-    seen_param_names: set[str] = set()
+    params, seen_ev_sig, ev_src, ev_unit = [], set(), {}, {}
     for row in evidence_rows:
         pname, val, src = _s(row, "parameter"), fin_or_none(row.get("value")), _s(row, "source_url_or_doi")
-        ref_info = _classify_ref_str(src) if src else {}
-        if ref_info:
-            _add_paper(_parse_paper_entry(ref_info))
         if not pname or val is None:
+            _attach_verified_ref({}, src, add_fn)
             continue
-        pop, endp = _s(row, "population"), _s(row, "endpoint")
-        sig = (pname.lower(), pop.lower(), endp.lower(), round(val, 12))
+        pop, endp, unit_s, fuw = _s(row, "population"), _s(row, "endpoint"), _s(row, "unit"), _s(row, "follow_up_window")
+        for rk in (pname.lower(), *_ref_keys(src)):
+            if src:
+                ev_src.setdefault(rk, src)
+            if unit_s:
+                ev_unit[rk] = unit_s if (rk not in ev_unit or ev_unit[rk] == unit_s) else ""
+        sig = (pname.lower(), pop.lower(), endp.lower(), unit_s.lower(), fuw.lower(), src.lower())
         if sig in seen_ev_sig:
             continue
         seen_ev_sig.add(sig)
-        p_rec: dict[str, Any] = {
-            "name": pname, "value": val, "unit": str(row.get("unit") or ""), "population": pop, "endpoint": endp,
-            **{k: v for k, v in (
-                ("low", fin_or_none(row.get("low"))), ("high", fin_or_none(row.get("high"))),
-                ("source_doi", ref_info.get("doi")), ("source_pmid", ref_info.get("pmid")),
-                ("source_url", ref_info.get("url")),
-                ("source", None if ref_info.get("url") else ref_info.get("citation")),
-            ) if v is not None},
-        }
+        p_rec = {"name": pname, "value": val, "unit": unit_s, "population": pop, "endpoint": endp}
+        if fuw:
+            p_rec["follow_up_window"] = fuw
+        for k in ("low", "high"):
+            if (fv := fin_or_none(row.get(k))) is not None:
+                p_rec[k] = fv
+        _attach_verified_ref(p_rec, src, add_fn, allow_citation=True)
         params.append(p_rec)
-        seen_param_names.add(pname.lower())
 
-    for mp in (_seq_maps(manifest_dict.get("parameters")) if isinstance(manifest_dict, Mapping) else ()):
-        pname = _s(mp, "name")
-        if not pname or pname.lower() in seen_param_names:
-            continue
-        dstat = draws_summary.get(pname) or {}
-        lo_b, hi_b = fin_or_none(mp.get("lower", mp.get("lower_bound"))), fin_or_none(mp.get("upper", mp.get("upper_bound")))
-        val = fin_or_none(dstat.get("median"))
-        if val is None and lo_b is not None and hi_b is not None:
-            val = 0.5 * (lo_b + hi_b)
-        if val is None:
-            continue
-        p_rec = {
-            "name": pname, "value": val, "role": str(mp.get("role") or ""), "lower": lo_b, "upper": hi_b,
-            **({"ci_low": dstat.get("ci_low"), "ci_high": dstat.get("ci_high")} if dstat else {}),
-        }
-        params.append(p_rec)
-        seen_param_names.add(pname.lower())
-
+    m_params, seen_m_names = [], set()
+    for mp in _seq_maps(_map(manifest_dict).get("parameters")):
+        if p_rec := _manifest_param_bib_rec(mp, draws_summary, ev_src, ev_unit, seen_m_names, add_fn):
+            m_params.append(p_rec)
+    params = [p for p in params if p["name"].lower() not in seen_m_names] + m_params
     return {"schema_version": 2, "papers": papers, "parameters": params}
 
 
@@ -736,43 +745,41 @@ def build_dmb_model_spec(
     strata: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Deterministically translate manifest.yaml + proposal/spec into DMB output/model_spec.yaml."""
-    m = manifest_dict if isinstance(manifest_dict, Mapping) else {}
-    p = proposal_doc if isinstance(proposal_doc, Mapping) else {}
-    s = spec_doc if isinstance(spec_doc, Mapping) else {}
-    eng = m.get("engine") if isinstance(m.get("engine"), Mapping) else {}
+    m, p, s = _map(manifest_dict), _map(proposal_doc), _map(spec_doc)
+    eng = _map(m.get("engine"))
     paradigm = str(eng.get("paradigm") or "mechanistic_model")
     integrator = str(eng.get("integrator") or "fixed_dt")
 
-    comps = list(s.get("scenarios") or p.get("scenarios") or sorted(scenarios_map.keys()) or ["baseline"])
+    comps = list(s.get("scenarios") or p.get("scenarios") or sorted(scenarios_map) or ["baseline"])
     outcomes = [str(t["target_id"]) for t in _seq_maps(m.get("targets")) if t.get("target_id")] or list(
         s.get("scored_targets") or p.get("targets") or ["primary_outcome"]
     )
     pops = sorted({v for r in evidence_rows if (v := _s(r, "population"))})
     geo = str(p.get("geography") or s.get("geography") or (", ".join(sorted(strata)) if strata else "study_defined"))
     target_pop = str(p.get("target_population") or s.get("target_population") or (", ".join(pops[:6]) if pops else "study_population"))
-    def _sp(k: str, default: Any = None) -> Any:
-        return s.get(k, p.get(k, default))
-    dr, ppy = fin_or_none(_sp("discount_rate")), fin_or_none(_sp("periods_per_year"))
+    cfg = {**p, **s}
+    dr, ppy = fin_or_none(cfg.get("discount_rate")), fin_or_none(cfg.get("periods_per_year"))
     time_horizon = {
-        "train_origin": _sp("origin"), "rolling_horizon": _sp("horizon"),
-        "holdout_origin": _sp("holdout_origin"),
+        "train_origin": cfg.get("origin"), "rolling_horizon": cfg.get("horizon"),
+        "holdout_origin": cfg.get("holdout_origin"),
         "policy_horizon": s.get("holdout_horizon", p.get("policy_horizon", p.get("holdout_periods"))),
         "periods_per_year": 1.0 if ppy is None else ppy, "discount_rate": 0.03 if dr is None else dr,
     }
     assumptions = [
         f"Model engine paradigm={paradigm}, integrator={integrator}.",
-        f"Baseline scenario={_sp('baseline_scenario', comps[0])}; driver_mode={_sp('driver_mode', 'frozen_at_origin')}.",
+        f"Baseline scenario={cfg.get('baseline_scenario', comps[0])}; driver_mode={cfg.get('driver_mode', 'frozen_at_origin')}.",
     ]
     if hyps := _seq_maps(m.get("active_hypotheses")):
         assumptions.append("Active hypothesis ensemble: " + ", ".join(f"{h.get('id')} (w={h.get('weight')})" for h in hyps) + ".")
     if m.get("contract_levers"):
         assumptions.append(f"Billable contract levers: {list(m['contract_levers'])}.")
-    open_f = _seq_maps(host_dec.get("open_pivotal_findings"))
-    blk_v = _seq_maps(host_dec.get("blocking_violations"))
     limitations = [
         f"Host-assigned study verdict: {host_dec.get('verdict', 'WITHHELD')}.",
-        *(f"Open finding {f.get('finding_id', '')}: {f.get('explanation', '')}".strip() for f in open_f),
-        *(f"Blocking violation {v.get('code', '')}: {v.get('detail', '')}".strip() for v in blk_v),
+        *(
+            f"Open finding {f.get('finding_id', '')}: {f.get('explanation', '')}".strip()
+            for f in _seq_maps(host_dec.get("open_pivotal_findings"))
+        ),
+        *(f"Blocking violation {v.get('code', '')}: {v.get('detail', '')}".strip() for v in _seq_maps(host_dec.get("blocking_violations"))),
     ]
     if s.get("policy_information_cutoff") is not None:
         limitations.append(f"Information cutoff frozen at period {s['policy_information_cutoff']}.")
@@ -794,7 +801,7 @@ def build_dmb_sensitivity_json(
     published: bool,
 ) -> dict[str, Any]:
     """Build structured output/sensitivity.json from real host posterior, probe, scenario, and CEA outputs."""
-    analyses: list[dict[str, Any]] = []
+    analyses = []
     if draws_summary:
         analyses.append({
             "name": "posterior_parameter_uncertainty", "type": "probabilistic_posterior_quantiles",
@@ -815,17 +822,18 @@ def build_dmb_sensitivity_json(
             "name": "scenario_probabilistic_uncertainty", "type": "ensemble_credible_intervals",
             "n_metrics": len(scen_uq), "metrics": scen_uq,
         })
-    probes = s2a_rcpt.get("probe_summary") if isinstance(s2a_rcpt, Mapping) else None
-    if isinstance(probes, Mapping) and probes.get("levers"):
+    probes = _map(_map(s2a_rcpt).get("probe_summary"))
+    if probes.get("levers"):
         analyses.append({
             "name": "host_perturbation_probes", "type": "structural_lever_sensitivity",
             "ran": bool(probes.get("ran")), "levers": dict(probes["levers"]),
         })
-    if published and isinstance(cea_summary, Mapping) and cea_summary.get("available"):
+    cea_m = _map(cea_summary)
+    if published and cea_m.get("available"):
         analyses.append({
             "name": "cea_efficiency_frontier", "type": "economic_dominance_and_icer",
-            "baseline_scenario": cea_summary.get("baseline_scenario"),
-            "discount_rate": cea_summary.get("discount_rate"), "frontier": list(cea_summary.get("frontier") or []),
+            "baseline_scenario": cea_m.get("baseline_scenario"),
+            "discount_rate": cea_m.get("discount_rate"), "frontier": list(cea_m.get("frontier") or []),
         })
     split_val = {
         sk: {"wape": fin_or_none(rep.get("pooled_wape")), "coverage_95": fin_or_none(rep.get("coverage_95"))}
@@ -838,45 +846,49 @@ def build_dmb_sensitivity_json(
     return {"schema_version": 2, "analyses": analyses}
 
 
+def _parse_vintage_year(raw: Any) -> int | None:
+    s = raw.strip() if isinstance(raw, str) else (str(raw) if isinstance(raw, int) and not isinstance(raw, bool) else "")
+    return int(s) if re.fullmatch(r"(?:19[0-9]{2}|20[0-9]{2}|2100)", s) else None
+
+
 def build_stage1_data_manifest(
     file_records: Sequence[tuple[str, str, str]],
-    visible_sources: Mapping[str, Any],
+    visible_sources: Mapping[str, Any] | Sequence[Any],
     *,
     ev_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Build scrubbed DMB data_collected/manifest.json using only explicit dataset provenance (never positional)."""
-    src_entries = _seq_maps(visible_sources.get("sources")) if isinstance(visible_sources, Mapping) else []
-    explicit_by_file: dict[str, str] = {}
-    non_doi_urls: list[str] = []
-    all_urls: list[str] = []
+    """Build scrubbed DMB data_collected/manifest.json using canonical 'file' (or legacy 'filename') provenance."""
+    src_entries = _seq_maps(visible_sources.get("sources")) if isinstance(visible_sources, Mapping) else _seq_maps(visible_sources)
+    has_file = any("file" in item for item in src_entries)
+    by_file_url, by_file_yr, non_doi_urls, all_urls = {}, {}, [], []
     for item in src_entries:
-        if not _URL_RE.match(u := _s(item, "url")):
-            continue
-        all_urls.append(u)
-        if not _clean_doi(u):
-            non_doi_urls.append(u)
-        for fk in ("filename", "file", "dataset", "path"):
-            if fname := _s(item, fk):
-                explicit_by_file[fname] = explicit_by_file[Path(fname).name] = u
+        u = _s(item, "url")
+        if fk := _s(item, "file" if has_file else "filename"):
+            if u and by_file_url.setdefault(fk, u) != u:
+                raise SchemaError(f"Conflicting URLs for dataset {fk!r}: {by_file_url[fk]!r} vs {u!r}")
+            if (vyr := _parse_vintage_year(item.get("vintage_year"))) is not None:
+                by_file_yr.setdefault(fk, vyr)
+        if not has_file and _valid_url(u):
+            (non_doi_urls if not _clean_doi(u) else all_urls).append(u)
     ev_url = ""
     if isinstance(ev_df, pd.DataFrame) and not ev_df.empty and "source_url_or_doi" in ev_df.columns:
-        for raw_s in ev_df["source_url_or_doi"].dropna().tolist():
+        for raw_s in ev_df["source_url_or_doi"].dropna():
             ref = _classify_ref_str(str(raw_s))
             if ev_url := (ref.get("url") or (f"https://doi.org/{ref['doi']}" if ref.get("doi") else "")):
                 break
-    default_url = non_doi_urls[0] if non_doi_urls else (all_urls[0] if len(all_urls) == 1 else "")
-    datasets: list[dict[str, Any]] = []
+    default_url = "" if has_file else (non_doi_urls[0] if non_doi_urls else (all_urls[0] if len(all_urls) == 1 else ""))
+    fallback_u = {"literature_evidence.csv": ev_url, "observations.csv": default_url}
+    datasets = []
     for rel_name, hex_sha, desc in file_records:
-        rec: dict[str, Any] = {
-            "filename": rel_name, "sha256": (hex_sha[7:] if hex_sha.startswith("sha256:") else hex_sha).lower(), "description": desc,
-        }
-        matched_u = (
-            explicit_by_file.get(rel_name) or explicit_by_file.get(Path(rel_name).name)
-            or (ev_url if rel_name == "literature_evidence.csv" else (default_url if rel_name == "observations.csv" else ""))
-        )
-        if matched_u:
-            rec["source_url"] = matched_u
-        datasets.append(rec)
+        raw_u = by_file_url.get(rel_name, "")
+        matched_u = (raw_u if _valid_url(raw_u) else "") or fallback_u.get(rel_name, "")
+        datasets.append({
+            "filename": rel_name,
+            "sha256": hex_sha.removeprefix("sha256:").lower(),
+            "description": desc,
+            **({"source_url": matched_u} if matched_u else {}),
+            **({"vintage_year": by_file_yr[rel_name]} if rel_name in by_file_yr else {}),
+        })
     return {"schema_version": 2, "datasets": datasets, **({"source_url": default_url} if default_url else {})}
 
 
@@ -903,7 +915,7 @@ def _render_estimands_section(answer: Mapping[str, Any]) -> str:
         else:
             ci = _fmt_ci(r.get("ci_low"), r.get("ci_high"))
             rows.append(f"| `{eid}` | `{sc}` vs `{comp}` | {_fmt_report_decimal(pt)}{(' ' + ci) if ci else ''} | produced |")
-    return "\n".join(rows) if len(rows) > 4 else ""
+    return "\n".join(rows)
 
 
 def augment_report_with_traceability(
@@ -912,12 +924,11 @@ def augment_report_with_traceability(
     bibliography: Mapping[str, Any] | None,
 ) -> str:
     """Preserve Stage-5 rendered brief verbatim and append host-locked estimand, scalar & reference tables."""
-    base = str(brief_text or "").rstrip()
-    additions: list[str] = []
-    if isinstance(answer, Mapping) and (est_md := _render_estimands_section(answer)):
+    base, additions = str(brief_text or "").rstrip(), []
+    ans_m = _map(answer)
+    if est_md := _render_estimands_section(ans_m):
         additions.append(est_md)
-    scalars = answer.get("scalar_outputs") if isinstance(answer, Mapping) else None
-    if isinstance(scalars, Mapping) and scalars:
+    if scalars := _map(ans_m.get("scalar_outputs")):
         rows = ["## Host-Locked Quantitative Summary", "", "| Metric | Point | 95% CI | Unit |", "| --- | ---: | --- | --- |"]
         for k, rec in sorted(scalars.items()):
             if isinstance(rec, Mapping) and (pt := fin_or_none(rec.get("point"))) is not None:
@@ -925,16 +936,19 @@ def augment_report_with_traceability(
                 rows.append(f"| `{k}` | {_fmt_report_decimal(pt)} | {ci_s} | {rec.get('unit', '')} |")
         if len(rows) > 4:
             additions.append("\n".join(rows))
-    if papers := (_seq_maps(bibliography.get("papers")) if isinstance(bibliography, Mapping) else []):
-        ref_lines = ["## Verified References", ""]
-        for idx, p in enumerate(papers, 1):
-            if parts := [v for k in ("citation", "title", "doi", "pmid", "url") if (v := _s(p, k))]:
-                ref_lines.append(f"{idx}. " + " — ".join(dict.fromkeys(parts)))
+    if papers := _seq_maps(_map(bibliography).get("papers")):
+        ref_lines = [
+            "## Verified References", "",
+            *(
+                f"{i}. " + " — ".join(dict.fromkeys(ps))
+                for i, p in enumerate(papers, 1)
+                if (ps := [v for k in ("citation", "title", "doi", "pmid", "url") if (v := _s(p, k))])
+            ),
+        ]
         if len(ref_lines) > 2:
             additions.append("\n".join(ref_lines))
-    if not additions:
-        return base + "\n"
-    return (base + "\n\n" + "\n\n".join(additions) + "\n") if base else ("\n\n".join(additions) + "\n")
+    parts = [base, *additions] if base else additions
+    return "\n\n".join(parts) + "\n"
 
 
 def generate_fallback_report(answer: Mapping[str, Any]) -> str:
@@ -955,16 +969,11 @@ def generate_fallback_report(answer: Mapping[str, Any]) -> str:
     lines.extend(
         [
             f"- `{rec.get('code', 'UNKNOWN')}` ({rec.get('subject', '')}): {rec.get('detail', '')}"
-            for v in bvs
-            for rec in (v if isinstance(v, Mapping) else {"code": str(v)},)
-        ]
-        if bvs
-        else ["- None."]
+            for v in bvs for rec in (v if isinstance(v, Mapping) else {"code": str(v)},)
+        ] if bvs else ["- None."]
     )
-    nums = answer.get("host_numbers") or {}
-    if isinstance(nums, Mapping) and nums:
-        lines.extend(["", "## Key Host Numbers", ""])
-        lines.extend(f"- `{k}`: `{v}`" for k, v in sorted(nums.items()))
+    if nums := _map(answer.get("host_numbers")):
+        lines.extend(["", "## Key Host Numbers", "", *(f"- `{k}`: `{v}`" for k, v in sorted(nums.items()))])
     return "\n".join(lines) + "\n"
 
 
@@ -975,7 +984,7 @@ def _load_interface_runner(model_dir: Path) -> Any:
     app_root_s = str(model_dir.parent.resolve())
     if sys.path[:1] != [app_root_s]:
         sys.path.insert(0, app_root_s)
-    for k in [m for m in list(sys.modules) if m == "model" or m.startswith("model.")]:
+    for k in [m for m in sys.modules if m == "model" or m.startswith("model.")]:
         del sys.modules[k]
     mod = importlib.import_module("model.interface")
     fb = getattr(mod, "forecast_batch", None)
@@ -990,17 +999,24 @@ def _load_interface_runner(model_dir: Path) -> Any:
 def _load_repro_host_data(data_dir: Path, cfg: Mapping[str, Any]) -> tuple[HostData, pd.DataFrame | None]:
     obs_p = data_dir / "observations.csv"
     obs_df = pd.read_csv(obs_p, dtype={"stratum": str}) if obs_p.is_file() else pd.DataFrame({"period": []})
-    drv_dfs: dict[str, pd.DataFrame] = {}
+    drv_dfs = {}
     drv_dir = data_dir / "drivers"
     if drv_dir.is_dir():
         for csv_p in sorted(drv_dir.glob("*.csv")):
             if csv_p.is_file() and not csv_p.is_symlink():
                 drv_dfs[csv_p.stem] = pd.read_csv(csv_p, dtype={"stratum": str})
-    d_mode = str(cfg.get("driver_mode") or "frozen_at_origin")
     raw_allow = cfg.get("allowed_realized_drivers")
     allow = frozenset(str(x) for x in raw_allow) if isinstance(raw_allow, list) else None
-    hd = HostData(obs_df.copy(), drv_dfs or None, d_mode, allow)
+    hd = HostData(obs_df.copy(), drv_dfs or None, _s(cfg, "driver_mode") or "frozen_at_origin", allow)
     return hd, (obs_df if not obs_df.empty else None)
+
+
+def _wr(path, text):
+    path.write_text(text, encoding="utf-8")
+
+
+def _rd_draws(path):
+    return pd.read_csv(path, dtype={"hypothesis_id": str})
 
 
 def _write_repro_cal_fit(
@@ -1015,16 +1031,16 @@ def _write_repro_cal_fit(
     from v3.host_scoring import resolve_obs_target_cols, resolve_train_ppc_window, score_predictions
 
     tr_draws, rl_draws = split_draws
-    rows: list[dict[str, str]] = []
+    rows = []
     if obs_df is not None and not obs_df.empty and cfg.get("train_origin") is not None:
         t_orig, t_hor = cfg["train_origin"], int(cfg.get("train_horizon") or 1)
-        base_sc = str(cfg.get("baseline_scenario") or "baseline")
+        base_sc = _s(cfg, "baseline_scenario") or "baseline"
         t_cols = resolve_obs_target_cols(manifest, obs_df, tuple(str(x) for x in (cfg.get("scored_targets") or ())))
         pol, train_hd = PolicyThresholds(), hd.slice_for_origin(t_orig)
         train_obs = train_hd.observations
 
         def _score_one(dr_df, data_hd, orig, hor, obs_sub, sp_in, sp_out):
-            if obs_sub.empty or not t_cols:
+            if obs_sub.empty:
                 return
             pred = runner(dr_df, data_hd, origin=orig, horizon=int(hor), scenarios=(base_sc,), seeds=(0,), overrides=None)
             if "scenario" in pred.columns:
@@ -1036,7 +1052,18 @@ def _write_repro_cal_fit(
             ppc_o, ppc_h = resolve_train_ppc_window(train_obs, t_orig, t_hor)
             _score_one(tr_draws, hd.slice_for_origin(ppc_o), ppc_o, ppc_h, train_obs, "train", "train")
             _score_one(rl_draws, train_hd, t_orig, t_hor, obs_df.loc[~obs_df.index.isin(train_obs.index)].copy(), "rolling", "val")
-    (out_dir / "calibration_fit.csv").write_text(render_calibration_fit_csv(rows), encoding="utf-8")
+    _wr(out_dir / "calibration_fit.csv", render_calibration_fit_csv(rows))
+
+
+def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, published, is_wh):
+    proj_scen, proj_est, proj_nums = _project_answer_estimands(scen_map, cea, host_nums, published=published, withheld=is_wh)
+    decisions, scope_decls = build_dmb_decisions(host_dec, proj_scen, cea, published=published, spec_doc=spec_doc)
+    return {
+        "scenarios": proj_scen,
+        "scalar_outputs": build_dmb_scalar_outputs(proj_scen, cea, withheld=is_wh) if published else {},
+        "decisions": decisions, "scope_declarations": scope_decls, "host_numbers": proj_nums,
+        **({"estimands": proj_est} if proj_est else {}),
+    }
 
 
 def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[str, Any]:
@@ -1052,17 +1079,17 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
     meta = dict(cfg.get("answer_meta") or {})
     base_ans = {k: v for k, v in meta.items() if k != "host_decision_meta"}
     if not cfg.get("published", False):
-        (out_p / "scenarios.csv").write_text(",".join(DMB_SCENARIO_HEADER) + "\n", encoding="utf-8")
-        (out_p / "calibration_fit.csv").write_text(render_calibration_fit_csv([]), encoding="utf-8")
+        _wr(out_p / "scenarios.csv", ",".join(DMB_SCENARIO_HEADER) + "\n")
+        _wr(out_p / "calibration_fit.csv", render_calibration_fit_csv([]))
         ans = {**base_ans, "scenarios": {}, "scalar_outputs": {}}
-        (out_p / "answer.json").write_text(dump_json_strict(ans), encoding="utf-8")
+        _wr(out_p / "answer.json", dump_json_strict(ans))
         return ans
 
     manifest = ManifestV2.from_yaml_file(repro_dir / "manifest.yaml")
-    draws = pd.read_csv(repro_dir / "draws.csv", dtype={"hypothesis_id": str})
+    draws = _rd_draws(repro_dir / "draws.csv")
     tr_p, rl_p = repro_dir / "train_draws.csv", repro_dir / "rolling_draws.csv"
-    tr_draws = pd.read_csv(tr_p, dtype={"hypothesis_id": str}) if tr_p.is_file() else draws
-    rl_draws = pd.read_csv(rl_p, dtype={"hypothesis_id": str}) if rl_p.is_file() else tr_draws
+    tr_draws = _rd_draws(tr_p) if tr_p.is_file() else draws
+    rl_draws = _rd_draws(rl_p) if rl_p.is_file() else tr_draws
     hd, obs_df = _load_repro_host_data(Path(data_dir), cfg)
     h_origin, h_horizon = cfg.get("holdout_origin"), int(cfg.get("holdout_horizon") or 1)
     base_sc = str(cfg.get("baseline_scenario") or "baseline")
@@ -1083,33 +1110,27 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
         scen_txt, scen_map, has_rows = normalize_scenarios_csv_text(s_df.to_csv(index=False))
         if not has_rows or not scen_map:
             raise SchemaError("Offline reproduction produced no valid scenario rows")
-        (out_p / "scenarios.csv").write_text(scen_txt, encoding="utf-8")
+        _wr(out_p / "scenarios.csv", scen_txt)
         _write_repro_cal_fit(runner, manifest, (tr_draws, rl_draws), hd, obs_df, cfg, out_p)
     finally:
         sys.path[:] = saved_sp
-    is_wh = str(base_ans.get("verdict") or "") == "WITHHELD"
-    proj_scen, proj_est, proj_nums = _project_answer_estimands(
-        scen_map, cea, base_ans.get("host_numbers") or {}, published=True, withheld=is_wh,
-    )
-    scalars = build_dmb_scalar_outputs(proj_scen, cea, withheld=is_wh)
-    decisions, scope_decls = build_dmb_decisions(
-        meta.get("host_decision_meta") or meta, proj_scen, cea, published=True, spec_doc=cfg,
-    )
     ans = {
-        **base_ans, "scenarios": proj_scen, "scalar_outputs": scalars,
-        "decisions": decisions, "scope_declarations": scope_decls, "host_numbers": proj_nums,
-        **({"estimands": proj_est} if proj_est else {}),
+        **base_ans,
+        **_answer_projection_fields(
+            scen_map, cea, meta.get("host_decision_meta") or meta,
+            base_ans.get("host_numbers") or {}, cfg, published=True, is_wh=(str(base_ans.get("verdict") or "") == "WITHHELD"),
+        ),
     }
-    (out_p / "answer.json").write_text(dump_json_strict(ans), encoding="utf-8")
+    _wr(out_p / "answer.json", dump_json_strict(ans))
     return ans
 
 
 def _pick_baseline_scenario(src_cfg: Mapping[str, Any], cea_summary: Any, scens_list: Sequence[str]) -> str:
-    if raw := _s(src_cfg, "baseline_scenario"):
-        return raw
-    if isinstance(cea_summary, Mapping) and (cb := _s(cea_summary, "baseline_scenario")):
-        return cb
-    return "baseline" if "baseline" in scens_list else scens_list[0]
+    return (
+        _s(src_cfg, "baseline_scenario")
+        or _s(_map(cea_summary), "baseline_scenario")
+        or ("baseline" if "baseline" in scens_list else scens_list[0])
+    )
 
 
 def _build_repro_cfg(
@@ -1119,6 +1140,7 @@ def _build_repro_cfg(
     dr, ppy = fin_or_none(src_cfg.get("discount_rate")), fin_or_none(src_cfg.get("periods_per_year"))
     h_orig, h_hor = src_cfg.get("holdout_origin"), int_or_none(src_cfg.get("holdout_horizon"))
     allow = src_cfg.get("allowed_realized_drivers")
+    cea_m = _map(cea_summary)
     meta_keys = (
         "schema_version", "pipeline", "final_state", "verdict", "study_verdict", "committed_digest",
         "post_export_bundle_digest", "claim_tiers", "holdout_metrics", "decisions", "scope_declarations",
@@ -1132,18 +1154,17 @@ def _build_repro_cfg(
         "holdout_horizon": (int_or_none(src_cfg.get("horizon")) if h_hor is None else h_hor) or 1,
         "scenarios": scens_list, "baseline_scenario": _pick_baseline_scenario(src_cfg, cea_summary, scens_list),
         "discount_rate": 0.03 if dr is None else dr, "periods_per_year": 1.0 if (ppy is None or ppy <= 0.0) else ppy,
-        "driver_mode": str(src_cfg.get("driver_mode") or "frozen_at_origin"),
+        "driver_mode": _s(src_cfg, "driver_mode") or "frozen_at_origin",
         "allowed_realized_drivers": list(allow) if isinstance(allow, list) else None,
         "scored_targets": list(src_cfg.get("scored_targets") or src_cfg.get("targets") or ()),
         "policy_information_cutoff": _json_safe_period(src_cfg.get("policy_information_cutoff")),
         "cea_spec": (
             {
-                "cost_targets": [c for c in str(cea_summary.get("cost_target") or "").split("+") if c],
-                "health_target": str(cea_summary.get("health_target") or ""),
-                "higher_is_better": cea_summary.get("health_direction") == "higher_is_better",
+                "cost_targets": [c for c in _s(cea_m, "cost_target").split("+") if c],
+                "health_target": _s(cea_m, "health_target"),
+                "higher_is_better": cea_m.get("health_direction") == "higher_is_better",
             }
-            if (isinstance(cea_summary, Mapping) and cea_summary.get("available"))
-            else None
+            if cea_m.get("available") else None
         ),
         "answer_meta": {**{k: answer[k] for k in meta_keys}, "host_decision_meta": dict(host_dec)},
     }
@@ -1155,32 +1176,23 @@ def assemble_dmb_export_bundle(ctx: Mapping[str, Any]) -> dict[str, Any]:
     published = final_state == "PUBLISHED"
     ho_rcpt, s2a_rcpt, host_nums = ctx.get("ho_rcpt"), ctx.get("s2a_rcpt"), ctx.get("host_nums") or {}
     scenarios_map, scen_existed = ctx["scen_info"]
-    cea_summary = ho_rcpt.get("cea_summary") if (published and isinstance(ho_rcpt, Mapping)) else None
+    ho_m = _map(ho_rcpt) if published else {}
+    cea_summary = ho_m.get("cea_summary")
     spec_doc, prop_doc = ctx.get("spec_doc") or {}, ctx.get("prop_doc") or {}
     study_verdict = str(host_dec.get("verdict") or "WITHHELD")
     verdict = study_verdict if published else "BLOCKED"
-    ho_dig = ho_rcpt.get("committed_digest") if (published and isinstance(ho_rcpt, Mapping)) else ""
-    digest = str(host_dec.get("committed_digest") or ho_dig or host_nums.get("R:meta:committed_digest") or "")
-    open_piv = host_dec.get("open_pivotal_findings") or []
-    piv_n = len(open_piv) if isinstance(open_piv, Sequence) and not isinstance(open_piv, (str, bytes)) else 0
-    is_wh = verdict == "WITHHELD"
-    proj_scen, proj_est, proj_nums = _project_answer_estimands(
-        scenarios_map, cea_summary, host_nums, published=published, withheld=is_wh,
-    )
-    decisions, scope_decls = build_dmb_decisions(
-        host_dec, proj_scen, cea_summary, published=published, spec_doc=spec_doc or prop_doc,
-    )
-    answer: dict[str, Any] = {
+    digest = str(host_dec.get("committed_digest") or ho_m.get("committed_digest") or host_nums.get("R:meta:committed_digest") or "")
+    answer = {
         "schema_version": 2, "pipeline": "v5", "final_state": final_state, "verdict": verdict,
         "study_verdict": study_verdict, "committed_digest": digest,
         "post_export_bundle_digest": ctx.get("post_digest"), "claim_tiers": dict(host_dec.get("claim_tiers") or {}),
         "holdout_metrics": extract_holdout_metrics(ho_rcpt if published else None, host_nums if published else {}),
-        "scenarios": proj_scen,
-        "scalar_outputs": build_dmb_scalar_outputs(proj_scen, cea_summary, withheld=is_wh) if published else {},
-        "decisions": decisions, "scope_declarations": scope_decls,
         "blocking_violations": list(host_dec.get("blocking_violations") or []),
-        "open_pivotal_count": piv_n, "host_numbers": proj_nums,
-        **({"estimands": proj_est} if proj_est else {}),
+        "open_pivotal_count": len(_seq(host_dec.get("open_pivotal_findings"))),
+        **_answer_projection_fields(
+            scenarios_map, cea_summary, host_dec, host_nums, spec_doc or prop_doc,
+            published=published, is_wh=(verdict == "WITHHELD"),
+        ),
     }
     if not scen_existed:
         answer["scenarios_note"] = "No scenario projections generated (study blocked prior to holdout/scenario evaluation)."
@@ -1199,8 +1211,8 @@ def assemble_dmb_export_bundle(ctx: Mapping[str, Any]) -> dict[str, Any]:
         if published
         else generate_fallback_report(answer)
     )
-    src_cfg = {**prop_doc, **spec_doc} if (prop_doc or spec_doc) else {}
-    scens_list = list(src_cfg.get("scenarios") or sorted(scenarios_map.keys()) or ["baseline"])
+    src_cfg = {**prop_doc, **spec_doc}
+    scens_list = list(src_cfg.get("scenarios") or sorted(scenarios_map) or ["baseline"])
     repro_cfg = _build_repro_cfg(
         src_cfg, answer, cea_summary, host_dec, scens_list, published=published, is_deep=bool(ctx.get("is_deep", True)),
     )
@@ -1211,44 +1223,101 @@ def assemble_dmb_export_bundle(ctx: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _check_reg(path, label):
+    _no_link(path, label)
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise SchemaError(f"Expected regular file for {label}: {path}")
+    return True
+
+
+def _opt_load(path, label, loader, want_types, read_text_fn, *, published):
+    if not _check_reg(path, label):
+        return None
+    try:
+        raw = loader(read_text_fn(path))
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        if not published:
+            return None
+        raise SchemaError(f"Invalid {label}: {exc}") from exc
+    if not isinstance(raw, want_types):
+        if not published or want_types == (Mapping,):
+            return None
+        raise SchemaError(f"{label} has unexpected structure")
+    return dict(raw) if want_types == (Mapping,) else raw
+
+
+def backfill_stage1_data_manifest(
+    app: Path, read_text_fn: Any, write_text_fn: Any, *, published: bool = True,
+) -> Path | None:
+    """Backfill data_collected/manifest.json when absent on visible Stage-1 artifacts (symlink-safe, no vault)."""
+    data_dir = Path(app) / "data_collected"
+    _no_link(data_dir, "data_collected")
+    if not data_dir.exists():
+        return None
+    if not data_dir.is_dir():
+        raise SchemaError(f"Expected directory for data_collected: {data_dir}")
+    man_p = data_dir / "manifest.json"
+    if _check_reg(man_p, "data_collected/manifest.json"):
+        return None
+
+    cands = [(data_dir / "observations.csv", "observations.csv", "Visible empirical observations series")]
+    drv_dir = data_dir / "drivers"
+    _no_link(drv_dir, "data_collected/drivers")
+    if drv_dir.exists():
+        if not drv_dir.is_dir():
+            raise SchemaError(f"Expected directory for data_collected/drivers: {drv_dir}")
+        cands.extend((dp, f"drivers/{dp.name}", f"Exogenous driver series ({dp.stem})") for dp in sorted(drv_dir.glob("*.csv")))
+    ev_p, src_p = data_dir / "literature_evidence.csv", data_dir / "sources.json"
+    cands.append((ev_p, "literature_evidence.csv", "Structured literature evidence"))
+    file_records = [
+        (rel, hashlib.sha256(p.read_bytes()).hexdigest(), desc)
+        for p, rel, desc in cands if _check_reg(p, f"data_collected/{rel}")
+    ]
+    has_src, has_ev = _check_reg(src_p, "data_collected/sources.json"), ev_p.is_file()
+    if not file_records or not (has_src or has_ev):
+        return None
+
+    sources_doc = _opt_load(src_p, "data_collected/sources.json", json.loads, (dict, list), read_text_fn, published=published) or {}
+    ev_df = _opt_load(
+        ev_p, "data_collected/literature_evidence.csv",
+        lambda t: pd.read_csv(io.StringIO(t), dtype=str, keep_default_na=False), (pd.DataFrame,), read_text_fn, published=published,
+    )
+    try:
+        payload = build_stage1_data_manifest(file_records, sources_doc, ev_df=ev_df)
+    except SchemaError:
+        if published:
+            raise
+        return None
+    write_text_fn(man_p, dump_json_strict(payload))
+    return man_p
+
+
 def read_visible_dmb_inputs(app: Path, manifest_p: Path, read_text_fn: Any, *, published: bool = True) -> dict[str, Any]:
     """Read visible non-symlink data_collected files and manifest dict for DMB export."""
-    def _opt_load(p, lbl, loader, want_types):
-        _no_link(p, lbl)
-        if not p.exists():
-            return None
-        if not p.is_file():
-            raise SchemaError(f"Expected regular file for {lbl}: {p}")
-        try:
-            raw = loader(read_text_fn(p))
-        except Exception as exc:
-            if not published:
-                return None
-            raise SchemaError(f"Invalid {lbl}: {exc}") from exc
-        if not isinstance(raw, want_types):
-            if not published or want_types == (Mapping,):
-                return None
-            raise SchemaError(f"{lbl} has unexpected structure")
-        return dict(raw) if isinstance(raw, Mapping) and want_types == (Mapping,) else raw
-
-    def _opt_csv(p, lbl):
-        _no_link(p, lbl)
-        if not p.exists() or not p.is_file():
-            return []
-        try:
-            return list(csv.DictReader(io.StringIO(read_text_fn(p))))
-        except Exception:
-            return []
-
     data_dir = app / "data_collected"
     _no_link(data_dir, "data_collected")
-    obs_rows = _opt_csv(data_dir / "observations.csv", "data_collected/observations.csv")
+    csv_load = lambda t: list(csv.DictReader(io.StringIO(t)))
+    obs_rows = _opt_load(
+        data_dir / "observations.csv", "data_collected/observations.csv", csv_load, (list,), read_text_fn, published=False,
+    ) or []
     return {
-        "sources_doc": _opt_load(data_dir / "sources.json", "data_collected/sources.json", json.loads, (dict, list)),
-        "prop_doc": _opt_load(data_dir / "study_proposal.yaml", "data_collected/study_proposal.yaml", yaml.safe_load, (Mapping,)),
-        "evidence_rows": _opt_csv(data_dir / "literature_evidence.csv", "data_collected/literature_evidence.csv"),
-        "strata": sorted({str(r["stratum"]).strip() for r in obs_rows if str(r.get("stratum") or "").strip()}),
-        "manifest_dict": _opt_load(manifest_p, "output/manifest.yaml", yaml.safe_load, (Mapping,)),
+        "sources_doc": _opt_load(
+            data_dir / "sources.json", "data_collected/sources.json", json.loads, (dict, list), read_text_fn, published=published,
+        ),
+        "prop_doc": _opt_load(
+            data_dir / "study_proposal.yaml", "data_collected/study_proposal.yaml",
+            yaml.safe_load, (Mapping,), read_text_fn, published=published,
+        ),
+        "evidence_rows": _opt_load(
+            data_dir / "literature_evidence.csv", "data_collected/literature_evidence.csv",
+            csv_load, (list,), read_text_fn, published=False,
+        ) or [],
+        "strata": sorted({st for r in obs_rows if (st := _s(r, "stratum"))}),
+        "manifest_dict": _opt_load(manifest_p, "output/manifest.yaml", yaml.safe_load, (Mapping,), read_text_fn, published=published),
     }
 
 
@@ -1291,9 +1360,7 @@ def persist_export_spec_config(state_dir: Path, spec: Any, write_text_fn: Any) -
 
 
 def _fit_rows_of(obj: Any) -> list[Any]:
-    hr = obj.get("holdout_report") if isinstance(obj, Mapping) else None
-    fr = hr.get("fit_rows") if isinstance(hr, Mapping) else None
-    return list(fr) if (isinstance(fr, Sequence) and not isinstance(fr, (str, bytes)) and fr) else []
+    return list(_seq(_map(_map(obj).get("holdout_report")).get("fit_rows")))
 
 
 def enrich_holdout_receipt_private(
@@ -1308,18 +1375,16 @@ def enrich_holdout_receipt_private(
         return ho_rcpt
     if _fit_rows_of(ho_rcpt):
         return dict(ho_rcpt)
-    dig = expected_digest or str(ho_rcpt.get("committed_digest") or "").strip()
-    wf_ho = wf.get("holdout_receipt") if isinstance(wf, Mapping) else None
-    wf_match = isinstance(wf_ho, Mapping) and (not dig or str(wf_ho.get("committed_digest") or "").strip() == dig)
+    dig = expected_digest or _s(ho_rcpt, "committed_digest")
+    wf_ho = _map(_map(wf).get("holdout_receipt"))
+    wf_match = bool(wf_ho) and (not dig or _s(wf_ho, "committed_digest") == dig)
     fit_rows = _fit_rows_of(wf_ho) if wf_match else []
     if not fit_rows and state_dir is not None and dig:
         ledger = read_json_fn(Path(state_dir) / "holdout_ledger.json", "state_dir/holdout_ledger.json")
-        facts = ledger.get("facts") if isinstance(ledger, Mapping) else None
-        fit_rows = _fit_rows_of(facts.get(dig) if isinstance(facts, Mapping) else None)
+        fit_rows = _fit_rows_of(_map(_map(ledger).get("facts")).get(dig))
     if not fit_rows:
         return dict(ho_rcpt)
-    hr = ho_rcpt.get("holdout_report")
-    return {**dict(ho_rcpt), "holdout_report": {**(dict(hr) if isinstance(hr, Mapping) else {}), "fit_rows": fit_rows}}
+    return {**dict(ho_rcpt), "holdout_report": {**dict(_map(ho_rcpt.get("holdout_report"))), "fit_rows": fit_rows}}
 
 
 def _even_pick_df(df: pd.DataFrame, max_n: int) -> pd.DataFrame:
@@ -1341,14 +1406,14 @@ def load_split_repro_draws(
     if not manifest_p.is_file():
         raise SchemaError(f"Missing required output/manifest.yaml for published DMB export: {manifest_p}")
     manifest = ManifestV2.from_yaml_file(manifest_p)
-    spec_m = spec_doc if isinstance(spec_doc, Mapping) else {}
+    spec_m = _map(spec_doc)
     max_eval = max(1, int_or_none(spec_m.get("max_eval_draws")) or 64)
     max_ppc = max(1, int_or_none(spec_m.get("max_ppc_draws")) or 32)
     root = app_root.resolve()
     def _load_checked(n_draws: int, *, fold_key: str | None = None) -> pd.DataFrame:
         lbl = f"fold {fold_key!r} " if fold_key else ""
         try:
-            df = load_draws_fn(root, manifest, n_draws, fold_key=fold_key) if fold_key else load_draws_fn(root, manifest, n_draws)
+            df = load_draws_fn(root, manifest, n_draws, **({"fold_key": fold_key} if fold_key else {}))
         except SchemaError:
             raise
         except Exception as exc:
@@ -1358,14 +1423,10 @@ def load_split_repro_draws(
         return df
 
     eval_draws = _load_checked(max_eval)
-    s2a_draws = _load_checked(max(max_ppc, 8))
-    train_draws = _even_pick_df(s2a_draws, max_ppc)
-    eff_fold = str(spec_m.get("fold_key") or "").strip()
-    if not eff_fold and isinstance(s2a_rcpt, Mapping) and isinstance(s2a_rcpt.get("rolling_report"), Mapping):
-        eff_fold = str(s2a_rcpt["rolling_report"].get("fold_key") or "").strip()
+    train_draws = _even_pick_df(_load_checked(max(max_ppc, 8)), max_ppc)
+    roll_rep = _map(_map(s2a_rcpt).get("rolling_report"))
+    eff_fold = _s(spec_m, "fold_key") or _s(roll_rep, "fold_key") or "rolling"
     hyps = manifest.active_hypotheses
-    if not eff_fold and hyps and all("rolling" in h.fold_posteriors for h in hyps):
-        eff_fold = "rolling"
     if eff_fold and hyps and all(eff_fold in h.fold_posteriors for h in hyps):
         roll_draws = _even_pick_df(_load_checked(max(max_ppc, 8), fold_key=eff_fold), max_ppc)
     else:

@@ -26,6 +26,7 @@ from v3.host_cleanroom import (
 from v3.lib.dmb_format import (
     DMB_SCENARIO_HEADER,
     assemble_dmb_export_bundle,
+    backfill_stage1_data_manifest,
     dump_json_strict,
     enrich_holdout_receipt_private,
     load_split_repro_draws,
@@ -46,29 +47,26 @@ def _refuse_symlink(path: Path, label: str) -> None:
         raise SchemaError(f"Refusing symlink {label}: {path}")
 
 
-def _read_parsed_optional(path: Path, label: str, loader: Any, kind_name: str, allowed: tuple[type, ...]) -> Any:
+def _write_nofollow(path: Path, label: str, text: str) -> None:
+    _refuse_symlink(path, label)
+    write_text_atomic(path, text)
+
+
+def _read_opt(path: Path, label: str, *, is_yaml: bool = False) -> dict[str, Any] | None:
     _refuse_symlink(path, label)
     if not path.exists():
         return None
     if not path.is_file():
         raise SchemaError(f"Expected regular file for {label}: {path}")
     try:
-        raw = loader(read_text_nofollow(path))
+        raw = (yaml.safe_load if is_yaml else json.loads)(read_text_nofollow(path))
     except Exception as exc:
-        raise SchemaError(f"Invalid {kind_name} in {label} ({path}): {exc}") from exc
-    if not isinstance(raw, allowed):
-        if allowed == (Mapping,):
+        raise SchemaError(f"Invalid {'YAML' if is_yaml else 'JSON'} in {label} ({path}): {exc}") from exc
+    if not isinstance(raw, Mapping):
+        if is_yaml:
             return None
-        raise SchemaError(f"{label} has unexpected {kind_name} type: {type(raw).__name__}")
-    return dict(raw) if allowed == (Mapping,) else raw
-
-
-def _read_json_optional(path: Path, label: str, *, allow_list: bool = False) -> Any:
-    return _read_parsed_optional(path, label, json.loads, "JSON", (dict, list) if allow_list else (dict,))
-
-
-def _read_yaml_optional(path: Path, label: str) -> dict[str, Any] | None:
-    return _read_parsed_optional(path, label, yaml.safe_load, "YAML", (Mapping,))
+        raise SchemaError(f"{label} has unexpected JSON type: {type(raw).__name__}")
+    return dict(raw)
 
 
 def _ensure_scenarios_csv(
@@ -130,18 +128,20 @@ def _load_supporting_receipts(
         st = Path(state_dir)
         _refuse_symlink(st, "state_dir")
         if wf is None:
-            wf = _read_json_optional(st / "v5_workflow_receipt.json", "state_dir/v5_workflow_receipt.json")
-        s2a = _read_json_optional(st / "stage2a_receipt.json", "state_dir/stage2a_receipt.json")
-        if s1_spec := _read_yaml_optional(st / "host_spec" / "v5_spec.yaml", "state_dir/host_spec/v5_spec.yaml"):
+            wf = _read_opt(st / "v5_workflow_receipt.json", "state_dir/v5_workflow_receipt.json")
+        s2a = _read_opt(st / "stage2a_receipt.json", "state_dir/stage2a_receipt.json")
+        if s1_spec := _read_opt(st / "host_spec" / "v5_spec.yaml", "state_dir/host_spec/v5_spec.yaml", is_yaml=True):
             spec_doc.update(s1_spec)
-        if exp_cfg := _read_json_optional(st / "export_spec_config.json", "state_dir/export_spec_config.json"):
+        if exp_cfg := _read_opt(st / "export_spec_config.json", "state_dir/export_spec_config.json"):
             spec_doc.update(exp_cfg)
     if isinstance(spec_config, Mapping) and spec_config:
         spec_doc.update(dict(spec_config))
         if state_dir is not None:
-            cfg_p = Path(state_dir) / "export_spec_config.json"
-            _refuse_symlink(cfg_p, "state_dir/export_spec_config.json")
-            write_text_atomic(cfg_p, dump_json_strict(dict(spec_config)))
+            _write_nofollow(
+                Path(state_dir) / "export_spec_config.json",
+                "state_dir/export_spec_config.json",
+                dump_json_strict(dict(spec_config)),
+            )
     if s2a is None and isinstance(wf, Mapping) and isinstance(wf.get("stage2a_receipt"), Mapping):
         s2a = wf["stage2a_receipt"]
     return wf, s2a, spec_doc
@@ -151,7 +151,7 @@ def _resolve_decision_and_state(
     out_dir: Path,
     wf: Mapping[str, Any] | None,
 ) -> tuple[Mapping[str, Any], str]:
-    disk_dec = _read_json_optional(out_dir / "host_decision.json", "output/host_decision.json")
+    disk_dec = _read_opt(out_dir / "host_decision.json", "output/host_decision.json")
     wf_dec = wf.get("decision") if (isinstance(wf, Mapping) and isinstance(wf.get("decision"), Mapping)) else None
     if disk_dec is None and wf_dec is None:
         raise SchemaError("Missing host-authored output/host_decision.json for DMB export")
@@ -171,8 +171,8 @@ def _load_published_artifacts(
     state_dir: Path | None,
     expected_digest: str,
 ) -> tuple[Mapping[str, Any] | None, dict[str, Any]]:
-    host_nums = _read_json_optional(out_dir / "host_numbers.json", "output/host_numbers.json") or {}
-    ho_rcpt = _read_json_optional(out_dir / "host_holdout_receipt.json", "output/host_holdout_receipt.json")
+    host_nums = _read_opt(out_dir / "host_numbers.json", "output/host_numbers.json") or {}
+    ho_rcpt = _read_opt(out_dir / "host_holdout_receipt.json", "output/host_holdout_receipt.json")
     if ho_rcpt is None and isinstance(wf, Mapping) and isinstance(wf.get("holdout_receipt"), Mapping):
         ho_rcpt = dict(wf["holdout_receipt"])
     if expected_digest:
@@ -184,7 +184,7 @@ def _load_published_artifacts(
             hn_dig = str(host_nums.get("R:meta:committed_digest") or "").strip()
             if hn_dig != expected_digest:
                 raise SchemaError(f"host_numbers.json R:meta:committed_digest {hn_dig!r} != {expected_digest!r}")
-    ho_rcpt = enrich_holdout_receipt_private(ho_rcpt, wf, state_dir, expected_digest, _read_json_optional)
+    ho_rcpt = enrich_holdout_receipt_private(ho_rcpt, wf, state_dir, expected_digest, _read_opt)
     return ho_rcpt, host_nums
 
 
@@ -214,8 +214,7 @@ def _write_deliverables(out_dir: Path, docs: Mapping[str, Any]) -> dict[str, str
         ("report_md", "report.md", docs["report_md"], False),
     ):
         dest = out_dir / fname
-        _refuse_symlink(dest, f"output/{fname}")
-        write_text_atomic(dest, dump_json_strict(payload) if is_json else payload)
+        _write_nofollow(dest, f"output/{fname}", dump_json_strict(payload) if is_json else payload)
         written[key] = str(dest)
     return written
 
@@ -224,12 +223,9 @@ def _record_export_receipts(state_dir: Path | None, summary: Mapping[str, Any]) 
     if state_dir is None:
         return
     st = Path(state_dir)
-    rcpt_out = st / "dmb_export_receipt.json"
-    _refuse_symlink(rcpt_out, "state_dir/dmb_export_receipt.json")
-    write_text_atomic(rcpt_out, dump_json_strict(dict(summary)))
+    _write_nofollow(st / "dmb_export_receipt.json", "state_dir/dmb_export_receipt.json", dump_json_strict(dict(summary)))
     wf_p = st / "v5_workflow_receipt.json"
-    existing = _read_json_optional(wf_p, "state_dir/v5_workflow_receipt.json")
-    if existing is not None:
+    if (existing := _read_opt(wf_p, "state_dir/v5_workflow_receipt.json")) is not None:
         write_text_atomic(wf_p, dump_json_strict({**existing, "dmb_export": dict(summary)}))
 
 
@@ -284,8 +280,9 @@ def export_v5_to_dmb(
 
     exp_scen_sha = str(ho_rcpt.get("scenarios_sha256") or "").strip() if isinstance(ho_rcpt, Mapping) else ""
     scen_path, scenarios_map, scen_existed = _ensure_scenarios_csv(out_dir, published=published, expected_sha=exp_scen_sha)
-    is_deep = bool(wf["is_deep"]) if (isinstance(wf, Mapping) and wf.get("is_deep") is not None) else True
+    is_deep = not (isinstance(wf, Mapping) and wf.get("is_deep") is False)
     manifest_p = out_dir / "manifest.yaml"
+    backfill_stage1_data_manifest(app, read_text_nofollow, write_text_atomic, published=published)
     vis_ctx = _load_visible_context(app, manifest_p, spec_doc, s2a_rcpt, published=published)
     repro_path = _write_reproduce_py(app, is_deep=is_deep)
     docs = assemble_dmb_export_bundle({

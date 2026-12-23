@@ -383,7 +383,7 @@ def test_600_slow_exit_builder_salvage_and_stage1_staging_preservation(tmp_path:
     from v3 import v5_stage1 as s1_mod
 
     def fake_s1_cli_slow(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts: Any) -> dict[str, Any]:
-        _write_stage1_staging(cwd, obs_df=obs_df)
+        _write_stage1_staging(cwd, obs_df=obs_df, live_defaults=True)
         log_path.write_text('{"type":"result","subtype":"success","is_error":false}\n', encoding="utf-8")
         return {"rc": -15, "timed_out": False}
 
@@ -409,7 +409,7 @@ def test_600_slow_exit_builder_salvage_and_stage1_staging_preservation(tmp_path:
     def acq_resume_ok(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
         nonlocal saw_preserved
         saw_preserved = (staging_dir / "data_collected" / "partial_download.csv").is_file()
-        _write_stage1_staging(staging_dir, obs_df=obs_df)
+        _write_stage1_staging(staging_dir, obs_df=obs_df, live_defaults=True)
         return {"rc": 0, "timed_out": False}
 
     spec2 = run_stage1_and_seal("Brief", app2, st2, v2, acquire_fn=acq_resume_ok)
@@ -417,7 +417,7 @@ def test_600_slow_exit_builder_salvage_and_stage1_staging_preservation(tmp_path:
 
     # 4. Timeout or failed process quiescence MUST NOT seal in Stage-1!
     def fake_s1_cli_tmo(provider: str, prompt: str, *, model: str, cwd: Path, cfg_dir: Path, log_path: Path, opts: Any) -> dict[str, Any]:
-        _write_stage1_staging(cwd, obs_df=obs_df)
+        _write_stage1_staging(cwd, obs_df=obs_df, live_defaults=True)
         return {"rc": 124, "timed_out": True}
 
     monkeypatch.setattr(s1_mod, "_run_stage1_provider_cli", fake_s1_cli_tmo)

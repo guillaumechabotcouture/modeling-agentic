@@ -84,6 +84,7 @@ def _run_certified_v5_e2e(tmp_path: Path) -> tuple[Path, Path, Path]:
         "sources": [
             {
                 "url": "https://data.registry.org/series/v1",
+                "file": "observations.csv",
                 "citation": "Smith et al. 2024 Surveillance Series (DOI: 10.1000/test.surv.01)",
                 "retrieval_note": "Downloaded surveillance table",
             },
@@ -91,6 +92,11 @@ def _run_certified_v5_e2e(tmp_path: Path) -> tuple[Path, Path, Path]:
                 "url": "https://doi.org/10.1000/test.eff.01",
                 "citation": "Jones et al. 2023 Randomized Trial",
                 "retrieval_note": "Extracted efficacy",
+            },
+            {
+                "file": "drivers/exposure.csv",
+                "citation": "Synthetic exposure series",
+                "retrieval_note": "Derived",
             },
         ]
     }
@@ -349,7 +355,7 @@ def test_codex_p0_1_holdout_fit_rows_never_in_workspace_before_publish_and_12_in
     })
     spec_p = run_stage1_and_seal(
         "Blocked publisher test.", app_b, state_b, vault_b,
-        acquire_fn=lambda p, d: (_write_stage1_staging(d, obs_df=obs_df), {"rc": 0})[1],
+        acquire_fn=lambda p, d: (_write_stage1_staging(d, obs_df=obs_df, live_defaults=True), {"rc": 0})[1],
     )
     bundle = load_v5_study_bundle(spec_p, app_dir=app_b, state_dir=state_b, is_deep=True, timeout_s=60)
     wf_cfg = V5WorkflowConfig(
