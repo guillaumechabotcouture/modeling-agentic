@@ -25,8 +25,8 @@ from urllib.parse import urlsplit
 import numpy as np
 import pandas as pd
 
-from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
-from v3.host_data import cmp_le_cross_calendar, iter_cross_calendar_matches, parse_period_key
+from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation, fail_v, fin_float
+from v3.host_data import cmp_le_cross_calendar, iter_cross_calendar_matches, period_cmp_key
 from v3.schema import SchemaError, TargetSpec
 
 __all__ = [
@@ -285,8 +285,7 @@ def check_driver_no_target_cols(driver_name: str, columns: Sequence[str], target
         )
 
 
-def _cmp_key_local(kind: str, key: Any) -> Any:
-    return key[1] if kind.startswith("iso:") else key
+_PERIOD_INT_RE = re.compile(r"^\d+$|^\d{4}")
 
 
 def _is_distinctive_holdout_val(val: float, period_ints: set[int]) -> bool:
@@ -300,6 +299,13 @@ def _is_distinctive_holdout_val(val: float, period_ints: set[int]) -> bool:
     return len(frac) >= 2 or av >= 10.0
 
 
+def _fin_col_floats(df: pd.DataFrame, col: str) -> list[float]:
+    if col not in df.columns:
+        return []
+    arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+    return arr[np.isfinite(arr)].tolist()
+
+
 def _collect_distinctive_holdout_values(
     holdout_df: pd.DataFrame,
     visible_df: pd.DataFrame,
@@ -309,24 +315,14 @@ def _collect_distinctive_holdout_values(
     for df in (visible_df, holdout_df):
         if "period" in df.columns:
             for raw_p in df["period"].tolist():
-                s = str(raw_p).strip()
-                if s.isdigit() or (len(s) >= 4 and s[:4].isdigit()):
-                    period_ints.add(int(s if s.isdigit() else s[:4]))
+                if (m := _PERIOD_INT_RE.match(str(raw_p).strip())):
+                    period_ints.add(int(m.group(0)))
 
-    vis_vals = [
-        float(x)
-        for col in targets if col in visible_df.columns
-        for x in pd.to_numeric(visible_df[col], errors="coerce").to_numpy(dtype=float)
-        if math.isfinite(float(x))
-    ]
-
+    vis_vals = [x for col in targets for x in _fin_col_floats(visible_df, col)]
     distinctive: list[tuple[str, float]] = []
     seen_pairs: set[tuple[str, float]] = set()
     for col in targets:
-        if col not in holdout_df.columns:
-            continue
-        for raw_v in pd.to_numeric(holdout_df[col], errors="coerce").to_numpy(dtype=float):
-            v = float(raw_v)
+        for v in _fin_col_floats(holdout_df, col):
             if not _is_distinctive_holdout_val(v, period_ints):
                 continue
             if any(abs(v - vv) <= max(1e-9, 1e-6 * abs(v)) for vv in vis_vals):
@@ -358,6 +354,13 @@ def strip_proposal_config_for_leak_scan(proposal_doc: Mapping[str, Any]) -> str:
     return json.dumps(filtered, sort_keys=True, default=str)
 
 
+def _match_holdout_val(val: float, hold_vals: Sequence[tuple[str, float]]) -> tuple[str, float] | None:
+    for col, hv in hold_vals:
+        if abs(val - hv) <= max(1e-9, 1e-6 * abs(hv)):
+            return col, hv
+    return None
+
+
 def _scan_text_for_holdout_vals(
     fname: str,
     text: str,
@@ -377,29 +380,63 @@ def _scan_text_for_holdout_vals(
             continue
         if not has_comma and not has_dot and 1900.0 <= t_val <= 2100.0:
             continue
-        for col, hv in hold_vals:
-            tol = max(1e-9, 1e-6 * abs(hv))
-            if abs(t_val - hv) <= tol:
-                raise SchemaError(
-                    f"Stage-1 holdout leak detected in builder-visible {fname}: "
-                    f"token {raw_tok!r} matches sealed holdout {col}={hv}"
-                )
+        if (hit := _match_holdout_val(t_val, hold_vals)) is not None:
+            col, hv = hit
+            raise SchemaError(
+                f"Stage-1 holdout leak detected in builder-visible {fname}: "
+                f"token {raw_tok!r} matches sealed holdout {col}={hv}"
+            )
 
 
 def _try_parse_cell_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, (int, float, np.integer, np.floating)):
-        fv = float(val)
-        return fv if math.isfinite(fv) else None
-    s = str(val).strip().replace(",", "")
-    if not s:
-        return None
-    try:
-        fv = float(s)
-        return fv if math.isfinite(fv) else None
-    except ValueError:
-        return None
+    return fin_float(val.strip().replace(",", "") if isinstance(val, str) else val)
+
+
+def _scan_driver_holdout_leak(
+    drv_name: str,
+    ddf: pd.DataFrame,
+    leak_ctx: tuple[Sequence[str], Sequence[tuple[str, float]], set[int], Any],
+    h_by_ps: Mapping[tuple[Any, str], dict[str, float]],
+    h_by_p: Mapping[Any, Sequence[tuple[str, dict[str, float]]]],
+    has_h_s: bool,
+) -> None:
+    targets, hold_vals, period_ints, holdout_origin_cmp = leak_ctx
+    non_key_cols = [c for c in ddf.columns if c not in _KEY_COLS]
+    if hold_vals:
+        for dcol in non_key_cols:
+            if not pd.api.types.is_numeric_dtype(ddf[dcol]):
+                txt_vals = [str(v) for v in ddf[dcol].dropna().tolist() if _try_parse_cell_float(v) is None]
+                if txt_vals:
+                    _scan_text_for_holdout_vals(f"drivers/{drv_name}.csv:{dcol}", "\n".join(txt_vals), hold_vals)
+    has_d_s = "stratum" in ddf.columns
+    aligned_by_series: dict[str, list[tuple[Mapping[str, Any], dict[str, float]]]] = {}
+    for raw_p, row in zip(ddf["period"].tolist(), ddf.to_dict("records")):
+        _, ck = period_cmp_key(raw_p)
+        if cmp_le_cross_calendar(ck, holdout_origin_cmp):
+            continue
+        st_key = str(row["stratum"]).strip() if (has_h_s and has_d_s) else None
+        for st_lbl, tvals in iter_cross_calendar_matches(ck, st_key, h_by_ps, h_by_p):
+            aligned_by_series.setdefault(st_lbl, []).append((row, tvals))
+    if not aligned_by_series:
+        return
+    for dcol in non_key_cols:
+        for tcol in targets:
+            for _, pairs in aligned_by_series.items():
+                matched_n = distinctive_n = numeric_n = 0
+                for row, tvals in pairs:
+                    dv, hv = _try_parse_cell_float(row[dcol]), tvals.get(tcol)
+                    if dv is None or hv is None or not math.isfinite(hv):
+                        continue
+                    numeric_n += 1
+                    if abs(dv - hv) <= max(1e-9, 1e-6 * abs(hv)):
+                        matched_n += 1
+                        if _is_distinctive_holdout_val(hv, period_ints):
+                            distinctive_n += 1
+                if distinctive_n >= 2 or (distinctive_n >= 1 and numeric_n > 0 and matched_n == numeric_n):
+                    raise SchemaError(
+                        f"Stage-1 holdout leak detected in realized driver {drv_name!r}: "
+                        f"post-cutoff column {dcol!r} matches sealed holdout target {tcol!r}"
+                    )
 
 
 def scan_visible_for_holdout_leak(
@@ -430,14 +467,12 @@ def scan_visible_for_holdout_leak(
                     continue
                 for raw_v in evidence_df[col].tolist():
                     ev_val = _try_parse_cell_float(raw_v)
-                    if ev_val is None:
-                        continue
-                    for tcol, hv in hold_vals:
-                        if abs(ev_val - hv) <= max(1e-9, 1e-6 * abs(hv)):
-                            raise SchemaError(
-                                f"Stage-1 holdout leak detected in builder-visible literature_evidence.csv:{col}: "
-                                f"value {raw_v!r} matches sealed holdout {tcol}={hv}"
-                            )
+                    if ev_val is not None and (hit := _match_holdout_val(ev_val, hold_vals)) is not None:
+                        tcol, hv = hit
+                        raise SchemaError(
+                            f"Stage-1 holdout leak detected in builder-visible literature_evidence.csv:{col}: "
+                            f"value {raw_v!r} matches sealed holdout {tcol}={hv}"
+                        )
 
     # 2. Scan driver string/text cells + aligned post-cutoff numeric cells (stratified or unstratified, mixed-dtype safe)
     if not drivers or holdout_df.empty:
@@ -446,57 +481,17 @@ def scan_visible_for_holdout_leak(
     h_by_p: dict[Any, list[tuple[str, dict[str, float]]]] = {}
     has_h_s = "stratum" in holdout_df.columns
     for raw_p, row in zip(holdout_df["period"].tolist(), holdout_df.to_dict("records")):
-        ck = _cmp_key_local(*parse_period_key(raw_p))
+        _, ck = period_cmp_key(raw_p)
         tvals = {col: float(row[col]) for col in targets if col in holdout_df.columns}
         st_lbl = str(row["stratum"]).strip() if has_h_s else ""
         if has_h_s:
             h_by_ps[(ck, st_lbl)] = tvals
         h_by_p.setdefault(ck, []).append((st_lbl, tvals))
 
+    leak_ctx = (targets, hold_vals, period_ints, holdout_origin_cmp)
     for drv_name, ddf in sorted(drivers.items()):
-        if ddf.empty or "period" not in ddf.columns:
-            continue
-        non_key_cols = [c for c in ddf.columns if c not in _KEY_COLS]
-        # 2a. Scan any non-numeric text cells in visible driver CSVs (pre- or post-cutoff)
-        if hold_vals:
-            for dcol in non_key_cols:
-                if not pd.api.types.is_numeric_dtype(ddf[dcol]):
-                    txt_vals = [str(v) for v in ddf[dcol].dropna().tolist() if _try_parse_cell_float(v) is None]
-                    if txt_vals:
-                        _scan_text_for_holdout_vals(f"drivers/{drv_name}.csv:{dcol}", "\n".join(txt_vals), hold_vals)
-        # 2b. Aligned post-cutoff numeric comparison (handles stratified vs unstratified, mixed dtypes, and partial copies)
-        has_d_s = "stratum" in ddf.columns
-        aligned_by_series: dict[str, list[tuple[Mapping[str, Any], dict[str, float]]]] = {}
-        for raw_p, row in zip(ddf["period"].tolist(), ddf.to_dict("records")):
-            ck = _cmp_key_local(*parse_period_key(raw_p))
-            if cmp_le_cross_calendar(ck, holdout_origin_cmp):
-                continue
-            st_key = str(row["stratum"]).strip() if (has_h_s and has_d_s) else None
-            for st_lbl, tvals in iter_cross_calendar_matches(ck, st_key, h_by_ps, h_by_p):
-                aligned_by_series.setdefault(st_lbl, []).append((row, tvals))
-        if not aligned_by_series:
-            continue
-        for dcol in non_key_cols:
-            for tcol in targets:
-                for _, pairs in aligned_by_series.items():
-                    matched_n = 0
-                    distinctive_n = 0
-                    numeric_n = 0
-                    for row, tvals in pairs:
-                        dv = _try_parse_cell_float(row[dcol])
-                        hv = tvals.get(tcol)
-                        if dv is None or hv is None or not math.isfinite(hv):
-                            continue
-                        numeric_n += 1
-                        if abs(dv - hv) <= max(1e-9, 1e-6 * abs(hv)):
-                            matched_n += 1
-                            if _is_distinctive_holdout_val(hv, period_ints):
-                                distinctive_n += 1
-                    if distinctive_n >= 2 or (distinctive_n >= 1 and numeric_n > 0 and matched_n == numeric_n):
-                        raise SchemaError(
-                            f"Stage-1 holdout leak detected in realized driver {drv_name!r}: "
-                            f"post-cutoff column {dcol!r} matches sealed holdout target {tcol!r}"
-                        )
+        if not ddf.empty and "period" in ddf.columns:
+            _scan_driver_holdout_leak(drv_name, ddf, leak_ctx, h_by_ps, h_by_p, has_h_s)
 
 
 # ---------------------------------------------------------------------------
@@ -531,17 +526,13 @@ _TOTAL_ID_MOD_TOKS: frozenset[str] = frozenset({
 _DISC_STEM_TOKS: frozenset[str] = frozenset({"discounted", "undiscounted", "disc", "undisc"})
 
 
-def _fail_v(code: FailureCode, subject: str, detail: str, observed: float | None = None, limit: float | None = None) -> Violation:
-    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
-
-
 def resolve_health_direction(target: TargetSpec) -> bool | None:
     """Return True if higher is better (benefit), False if lower is better (burden), None if ambiguous."""
     explicit = getattr(target, "health_direction", None)
     if explicit in ("benefit", "burden"):
         return explicit == "benefit"
     low = re.sub(r"[^a-z0-9]+", "_", target.target_id.strip().lower()).strip("_")
-    toks = set(low.split("_")) if low else set()
+    toks = set(filter(None, low.split("_")))
     has_inv = bool(toks & _BENEFIT_INV_TOKS)
     if any(p in low for p in _BURDEN_PHRASES) or bool(toks & {"daly", "dalys", "yll", "yld"}):
         return has_inv
@@ -579,7 +570,7 @@ def _is_discounted_cost(target: TargetSpec) -> bool:
 
 def _cea_fail(msg: str, lkey: str = "") -> list[Violation]:
     subj = f"cea:cost_selection:{lkey}" if lkey else "cea:cost_selection"
-    return [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, msg)]
+    return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, msg)]
 
 
 def _select_lever_cost_cols(lkey: str, cands: Sequence[TargetSpec]) -> tuple[list[str], list[Violation]]:
@@ -619,7 +610,7 @@ def select_cea_cost_cols(
     cost_ts = [t for t in targets if t.kind == "cost_flow" and t.target_id in avail]
     if not cost_ts:
         return [], "", []
-    perspectives = sorted({t.perspective for t in cost_ts}, key=lambda x: "" if x is None else str(x))
+    perspectives = sorted({t.perspective for t in cost_ts}, key=lambda x: str(x or ""))
     persp = "payer" if "payer" in perspectives else perspectives[0]
     scoped = [t for t in cost_ts if t.perspective == persp]
     unattached = [t for t in scoped if t.lever_id is None and t.lever_priced_id is None]
@@ -648,7 +639,7 @@ def select_cea_cost_cols(
         if len(inferred_totals) > 1:
             undisc = [t for t in inferred_totals if not _is_discounted_cost(t)]
             net_only = [t for t in (undisc or inferred_totals) if "net" in _cost_tokens(f"{t.cost_basis or ''} {t.target_id}")]
-            picked = net_only if len(net_only) == 1 else (undisc if len(undisc) == 1 else [])
+            picked = net_only if len(net_only) == 1 else undisc
             if len(picked) == 1:
                 return [picked[0].target_id], picked[0].target_id, []
             return [], "", _cea_fail(f"ambiguous total cost targets {[t.target_id for t in inferred_totals]}; declare cost_role='total'")
@@ -684,29 +675,28 @@ def filter_scenarios_after_origin(
     if origin is None or scen_df.empty or "period" not in scen_df.columns:
         return scen_df, []
     try:
-        o_kind, o_val = parse_period_key(origin)
+        o_kind, o_cmp = period_cmp_key(origin)
     except Exception as exc:
-        return None, [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"invalid origin {origin!r}: {exc}")]
-    o_cmp = _cmp_key_local(o_kind, o_val)
+        return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"invalid origin {origin!r}: {exc}")]
     keep: list[bool] = []
     for raw_p in scen_df["period"].tolist():
         try:
-            p_kind, p_val = parse_period_key(raw_p)
+            p_kind, p_cmp = period_cmp_key(raw_p)
         except Exception as exc:
-            return None, [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"invalid scenario period {raw_p!r}: {exc}")]
+            return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"invalid scenario period {raw_p!r}: {exc}")]
         cross_iso = o_kind.startswith("iso:") and p_kind.startswith("iso:")
         if not cross_iso and p_kind != o_kind:
             return None, [
-                _fail_v(
+                fail_v(
                     FailureCode.SCHEMA_VALIDATION_ERROR,
                     "scenarios:origin",
                     f"scenario period kind {p_kind!r} incompatible with origin kind {o_kind!r}",
                 )
             ]
-        keep.append(_cmp_key_local(p_kind, p_val) > o_cmp)
+        keep.append(p_cmp > o_cmp)
     filtered = scen_df.loc[keep].copy()
     if filtered.empty:
-        return None, [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"no scenario rows strictly after origin {origin!r}")]
+        return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:origin", f"no scenario rows strictly after origin {origin!r}")]
     return filtered, []
 
 
@@ -1999,13 +1989,6 @@ def apply_rolling_provenance_impl(
 # ---------------------------------------------------------------------------
 
 
-def _fin_opt(val: Any) -> float | None:
-    if val is None or isinstance(val, bool):
-        return None
-    fv = float(val)
-    return fv if math.isfinite(fv) else None
-
-
 def compute_scaled_crps(mean_crps: float | None, obs_abs: float, n_r: int) -> float | None:
     """Compute scale-free CRPS = mean_crps / mean(|y|) for a single target."""
     if mean_crps is None or n_r <= 0:
@@ -2028,7 +2011,7 @@ def worst_skill_failure(
     tol = float(policy.persistence_skill_tol if tol_override is None else tol_override)
     worst = None
     for label, mod_w, pers_w in pairs:
-        mv, pv = _fin_opt(mod_w), _fin_opt(pers_w)
+        mv, pv = fin_float(mod_w), fin_float(pers_w)
         if mv is None or pv is None or pv < policy.persistence_skill_min_wape:
             continue
         lim = pv * (1.0 + tol)
@@ -2069,7 +2052,7 @@ def persistence_skill_viol(
     tag = f" {label}" if label else ""
     sfx = "; capping verdict at SCOPED" if split == "holdout" else ""
     msg = f"{pfx}{tag} WAPE {mv:.4f} > persistence {kind_lbl} {lim:.4f} (persistence WAPE {pv:.4f}){sfx}"
-    return [_fail_v(code, subj, msg, _fin_opt(mv), _fin_opt(lim))]
+    return [fail_v(code, subj, msg, mv, lim)]
 
 
 def holdout_coverage_viol(
@@ -2081,11 +2064,11 @@ def holdout_coverage_viol(
     """Emit RESTRICT_CLAIMS violation capping verdict at SCOPED when holdout 95% coverage collapses."""
     if split != "holdout" or n_rows < int(policy.holdout_min_rows):
         return []
-    cov, lim = _fin_opt(coverage_95), float(policy.holdout_coverage_min)
+    cov, lim = fin_float(coverage_95), float(policy.holdout_coverage_min)
     if cov is None or cov >= lim:
         return []
     msg = f"holdout 95% coverage {cov:.4f} < {lim:.2f} across n_rows={n_rows}; capping verdict at SCOPED"
-    return [_fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:coverage", msg, cov, lim)]
+    return [fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:coverage", msg, cov, lim)]
 
 
 def legacy_holdout_cap_viols(facts: Mapping[str, Any], policy: PolicyThresholds) -> list[Violation]:
@@ -2207,7 +2190,7 @@ def read_posterior_fit_max_period(artifact_path: Path) -> Any:
                     ds = getattr(ss, "dataset", None) or getattr(ss, "ds", None)
                     if ds is not None and "fit_max_period" in ds.data_vars:
                         return _prov_scalar(ds["fit_max_period"].values)
-                for node in (tree, *(tree[k] for k in ("sample_stats", "posterior") if k in tree.children)):
+                for node in (tree, tree.children.get("sample_stats"), tree.children.get("posterior")):
                     attrs = getattr(node, "attrs", None) or {}
                     if attrs.get("fit_max_period") is not None:
                         return _prov_scalar(attrs["fit_max_period"])
@@ -2234,10 +2217,9 @@ def period_exceeds_origin(fit_period: Any, origin: Any) -> bool:
     if fit_period is None or origin is None:
         return False
     try:
-        ok, ov = parse_period_key(origin)
+        ok, o_cmp = period_cmp_key(origin)
     except Exception:
         return True
-    o_cmp = _cmp_key_local(ok, ov)
     vals = fit_period if isinstance(fit_period, tuple) else (fit_period,)
     if not vals:
         return True
@@ -2246,10 +2228,10 @@ def period_exceeds_origin(fit_period: Any, origin: Any) -> bool:
             return True
         norm_v = _normalize_period_for_origin(raw_v, ok)
         try:
-            fk, fv = parse_period_key(norm_v)
+            fk, f_cmp = period_cmp_key(norm_v)
         except Exception:
             return True
-        if (not (fk.startswith("iso:") and ok.startswith("iso:")) and fk != ok) or _cmp_key_local(fk, fv) > o_cmp:
+        if (not (fk.startswith("iso:") and ok.startswith("iso:")) and fk != ok) or f_cmp > o_cmp:
             return True
     return False
 
@@ -2359,6 +2341,9 @@ def _scan_codex_session_usage(
     return 0, 0, 0
 
 
+_CODEX_REJECT_MARKERS = ("approval request failed", "bwrap: No permissions", "No permissions to create a new namespace")
+
+
 def parse_codex_stream_usage(
     lines: Sequence[str],
     *,
@@ -2370,13 +2355,11 @@ def parse_codex_stream_usage(
     min_mtime: float | None = None,
 ) -> dict[str, Any]:
     """Parse Codex CLI JSONL output with invocation-bound fallback usage recovery."""
-    in_tok = cache_tok = out_tok = tool_rejections = commands_executed = commands_failed = out_chars = 0
+    in_tok = cache_tok = out_tok = commands_executed = commands_failed = out_chars = 0
+    tool_rejections = sum(any(m in ln for m in _CODEX_REJECT_MARKERS) for ln in lines)
     fb = (0, 0, 0)
     final_text = ""
     session_id: str | None = None
-    for line in lines:
-        if "approval request failed" in line or "bwrap: No permissions" in line or "No permissions to create a new namespace" in line:
-            tool_rejections += 1
     for ev in _iter_json_dicts(lines):
         etype = ev.get("type")
         if session_id is None and isinstance((sid := ev.get("thread_id") or ev.get("session_id")), str) and sid.strip():

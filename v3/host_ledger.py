@@ -16,7 +16,6 @@ import shutil
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
@@ -44,7 +43,7 @@ from v3.lib.v5_audit_helpers import (
     release_unscored_look as _release_unscored_look,
     sanitize_public_holdout_receipt,
 )
-from v3.schema import ClosureEvent, ReviewFinding, ReviewLedger, SchemaError
+from v3.schema import ClosureEvent, ReviewFinding, ReviewLedger, SchemaError, no_dup_json_pairs
 
 try:
     import fcntl as _fcntl
@@ -238,15 +237,6 @@ _REQUIRED_LEDGER_KEYS = frozenset({"schema_version", "status", "holdout_looks", 
 _VALID_STATUSES = frozenset({"unopened", "in_progress", "committed"})
 
 
-def _no_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise LedgerCorruptError(f"Duplicate JSON key in holdout ledger: {k!r}")
-        out[k] = v
-    return out
-
-
 def load_ledger_strict(ledger_path: Path) -> dict[str, Any]:
     """Load persistent holdout ledger or raise LedgerCorruptError on malformed/symlinked/incomplete files."""
     if ledger_path.is_symlink():
@@ -254,7 +244,7 @@ def load_ledger_strict(ledger_path: Path) -> dict[str, Any]:
     if not ledger_path.exists():
         return _default_ledger()
     try:
-        raw = json.loads(read_text_nofollow(ledger_path), object_pairs_hook=_no_dup_json_pairs)
+        raw = json.loads(read_text_nofollow(ledger_path), object_pairs_hook=lambda p: no_dup_json_pairs(p, "holdout ledger"))
     except LedgerCorruptError:
         raise
     except Exception as exc:
@@ -492,32 +482,42 @@ def compute_holdout_cfg_fingerprint(cfg: Any, pol: PolicyThresholds, *, legacy_d
 # ---------------------------------------------------------------------------
 
 
-def _parse_finding_items(
-    raw_findings: Sequence[Any] | None,
+def _parse_review_items(
+    raw_items: Any,
+    cls: type[Any],
+    digest_key: str,
     *,
     committed_digest: str,
     critic_family: str,
-    ctx_prefix: str = "critic_findings",
-) -> tuple[ReviewFinding, ...]:
-    if raw_findings is None:
+    ctx_prefix: str,
+    is_closure: bool = False,
+) -> tuple[Any, ...]:
+    if raw_items is None and not is_closure:
         raise SchemaError(f"{ctx_prefix} returned None instead of a list of findings")
-    if isinstance(raw_findings, (str, bytes, Mapping)) or not isinstance(raw_findings, Sequence):
-        raise SchemaError(f"{ctx_prefix} must be a sequence of finding mappings, got {type(raw_findings).__name__}")
-    parsed: list[ReviewFinding] = []
-    for idx, item in enumerate(raw_findings):
-        if isinstance(item, ReviewFinding):
+    if isinstance(raw_items, (str, bytes, Mapping)) or not isinstance(raw_items, Sequence):
+        kind = "a sequence" if is_closure else "a sequence of finding mappings"
+        raise SchemaError(f"{ctx_prefix} must be {kind}, got {type(raw_items).__name__}")
+    out: list[Any] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, cls):
             payload = item.to_dict()
         elif isinstance(item, Mapping):
             payload = dict(item)
         else:
             raise SchemaError(f"{ctx_prefix}[{idx}]: expected mapping, got {type(item).__name__}")
-        if "artifact_digest" in payload and payload["artifact_digest"] != committed_digest:
-            raise SchemaError(f"{ctx_prefix}[{idx}]: artifact_digest {payload['artifact_digest']!r} != {committed_digest!r}")
+        if is_closure:
+            for key in ("reviewer", "reviewer_family"):
+                if str(payload.get(key, "")).strip().lower() == "builder":
+                    raise SchemaError(f"{ctx_prefix}[{idx}]: builder cannot self-close review findings")
+            if "reviewer_family" in payload and str(payload["reviewer_family"]).strip().lower() != critic_family.strip().lower():
+                raise SchemaError(f"{ctx_prefix}[{idx}]: reviewer_family {payload['reviewer_family']!r} != {critic_family!r}")
+        if digest_key in payload and payload[digest_key] != committed_digest:
+            raise SchemaError(f"{ctx_prefix}[{idx}]: {digest_key} {payload[digest_key]!r} != {committed_digest!r}")
         payload.setdefault("reviewer", f"{critic_family}_critic")
         payload["reviewer_family"] = critic_family
-        payload["artifact_digest"] = committed_digest
-        parsed.append(ReviewFinding.from_dict(payload, ctx=f"{ctx_prefix}[{idx}]"))
-    return tuple(parsed)
+        payload[digest_key] = committed_digest
+        out.append(cls.from_dict(payload, ctx=f"{ctx_prefix}[{idx}]"))
+    return tuple(out)
 
 
 def parse_critic_findings(
@@ -527,39 +527,12 @@ def parse_critic_findings(
     critic_family: str,
 ) -> ReviewLedger:
     """Strictly parse cross-family ReviewFinding payloads bound to committed_digest."""
-    return ReviewLedger(findings=_parse_finding_items(raw_findings, committed_digest=committed_digest, critic_family=critic_family))
-
-
-def _parse_closure_events(
-    raw_closures: Any,
-    *,
-    committed_digest: str,
-    critic_family: str,
-) -> tuple[ClosureEvent, ...]:
-    if isinstance(raw_closures, (str, bytes, Mapping)) or not isinstance(raw_closures, Sequence):
-        raise SchemaError(f"closures must be a sequence, got {type(raw_closures).__name__}")
-    events: list[ClosureEvent] = []
-    for idx, item in enumerate(raw_closures):
-        if isinstance(item, ClosureEvent):
-            payload = item.to_dict()
-        elif isinstance(item, Mapping):
-            payload = dict(item)
-        else:
-            raise SchemaError(f"closures[{idx}]: expected mapping, got {type(item).__name__}")
-        for key in ("reviewer", "reviewer_family"):
-            if str(payload.get(key, "")).strip().lower() == "builder":
-                raise SchemaError(f"closures[{idx}]: builder cannot self-close review findings")
-        if "reviewed_artifact_digest" in payload and payload["reviewed_artifact_digest"] != committed_digest:
-            raise SchemaError(
-                f"closures[{idx}]: reviewed_artifact_digest {payload['reviewed_artifact_digest']!r} != {committed_digest!r}"
-            )
-        if "reviewer_family" in payload and str(payload["reviewer_family"]).strip().lower() != critic_family.strip().lower():
-            raise SchemaError(f"closures[{idx}]: reviewer_family {payload['reviewer_family']!r} != {critic_family!r}")
-        payload.setdefault("reviewer", f"{critic_family}_critic")
-        payload["reviewer_family"] = critic_family
-        payload["reviewed_artifact_digest"] = committed_digest
-        events.append(ClosureEvent.from_dict(payload, ctx=f"closures[{idx}]"))
-    return tuple(events)
+    return ReviewLedger(
+        findings=_parse_review_items(
+            raw_findings, ReviewFinding, "artifact_digest",
+            committed_digest=committed_digest, critic_family=critic_family, ctx_prefix="critic_findings",
+        )
+    )
 
 
 def merge_critic_closure(
@@ -577,9 +550,13 @@ def merge_critic_closure(
         raise SchemaError(f"critic_closure_fn returned unknown keys: {unknown}")
     if "closures" not in raw_payload or "new_findings" not in raw_payload:
         raise SchemaError("critic_closure_fn payload must contain both 'closures' and 'new_findings'")
-    new_closures = _parse_closure_events(raw_payload["closures"], committed_digest=committed_digest, critic_family=critic_family)
-    new_findings = _parse_finding_items(
-        raw_payload["new_findings"], committed_digest=committed_digest, critic_family=critic_family, ctx_prefix="new_findings"
+    new_closures = _parse_review_items(
+        raw_payload["closures"], ClosureEvent, "reviewed_artifact_digest",
+        committed_digest=committed_digest, critic_family=critic_family, ctx_prefix="closures", is_closure=True,
+    )
+    new_findings = _parse_review_items(
+        raw_payload["new_findings"], ReviewFinding, "artifact_digest",
+        committed_digest=committed_digest, critic_family=critic_family, ctx_prefix="new_findings",
     )
     return ReviewLedger(findings=ledger_a.findings + new_findings, closures=ledger_a.closures + new_closures)
 
@@ -691,6 +668,28 @@ def clone_for_branch(app_dir: Path, branch_dir: Path, state_dir: Path, *, exclud
     shutil.copytree(app_dir, branch_dir, symlinks=False, ignore=_ignore)
 
 
+def _swap_staged_dir(src: Path, dst: Path, *, tag: str, symlinks: bool) -> None:
+    stage, backup = dst.parent / f".{tag}_{dst.name}_new", dst.parent / f".{tag}_{dst.name}_bak"
+    for tmp in (stage, backup):
+        _rm_path(tmp)
+    shutil.copytree(src, stage, symlinks=symlinks)
+    if dst.is_symlink() or dst.exists():
+        dst.rename(backup)
+    keep_bak = False
+    try:
+        stage.rename(dst)
+    except Exception:
+        if (backup.is_symlink() or backup.exists()) and not (dst.is_symlink() or dst.exists()):
+            keep_bak = True
+            backup.rename(dst)
+            keep_bak = False
+        raise
+    finally:
+        _rm_path(stage, ignore_errors=True)
+        if not keep_bak:
+            _rm_path(backup, ignore_errors=True)
+
+
 def promote_branch(branch_dir: Path, app_dir: Path) -> None:
     """Stage-validate and promote model/ and output/ from winning branch with rollback safety."""
     branch_res = branch_dir.resolve()
@@ -702,24 +701,8 @@ def promote_branch(branch_dir: Path, app_dir: Path) -> None:
             if item.is_symlink() and not item.resolve().is_relative_to(branch_res):
                 raise SchemaError(f"Branch artifact symlink escapes {branch_res}: {item}")
     for sub in ("model", "output"):
-        src, dst = branch_dir / sub, app_dir / sub
-        if not src.exists():
-            continue
-        stage, backup = app_dir / f".promote_{sub}_new", app_dir / f".promote_{sub}_bak"
-        for tmp in (stage, backup):
-            _rm_path(tmp)
-        shutil.copytree(src, stage, symlinks=False)
-        if dst.exists():
-            dst.rename(backup)
-        try:
-            stage.rename(dst)
-        except Exception:
-            if backup.exists() and not dst.exists():
-                backup.rename(dst)
-            raise
-        finally:
-            for tmp in (backup, stage):
-                _rm_path(tmp, ignore_errors=True)
+        if (src := branch_dir / sub).exists():
+            _swap_staged_dir(src, app_dir / sub, tag="promote", symlinks=False)
 
 
 def snapshot_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
@@ -744,31 +727,14 @@ def _rm_path(p: Path, *, ignore_errors: bool = False) -> None:
         shutil.rmtree(p, ignore_errors=ignore_errors)
 
 
-def _restore_dir_staged(app_dir: Path, sub: str, bak: Path) -> None:
-    dst = app_dir / sub
-    if not bak.exists():
-        _rm_path(dst)
-        return
-    stage, old = app_dir / f".restore_{sub}_new", app_dir / f".restore_{sub}_old"
-    for tmp in (stage, old):
-        _rm_path(tmp)
-    shutil.copytree(bak, stage, symlinks=True)
-    if dst.is_symlink() or dst.exists():
-        dst.rename(old)
-    try:
-        stage.rename(dst)
-    except Exception:
-        if (old.is_symlink() or old.exists()) and not (dst.is_symlink() or dst.exists()):
-            old.rename(dst)
-        _rm_path(stage, ignore_errors=True)
-        raise
-    _rm_path(old, ignore_errors=True)
-
-
 def restore_repair_tx(app_dir: Path, state_dir: Path, tx_bak: Path) -> None:
     """Restore app_dir/{model,output} and state_dir/{stage2a_receipt,review_ledger}.json via staged swap."""
     for sub in ("model", "output"):
-        _restore_dir_staged(app_dir, sub, tx_bak / sub)
+        dst, bak = app_dir / sub, tx_bak / sub
+        if bak.exists():
+            _swap_staged_dir(bak, dst, tag="restore", symlinks=True)
+        else:
+            _rm_path(dst)
     for fname in ("stage2a_receipt.json", "review_ledger.json"):
         dst, bak = state_dir / fname, tx_bak / fname
         if bak.exists():

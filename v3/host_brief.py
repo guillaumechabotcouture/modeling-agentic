@@ -19,9 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import numpy as np
-
-from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
+from v3.error_codes import FailureCode, PolicyThresholds, fail_v, fin_float
 from v3.host_cleanroom import (
     CleanroomError,
     CleanroomForecastProxy,
@@ -89,16 +87,6 @@ _CLOSED_BRACES_RE = re.compile(r"\{\{[^}]*\}\}")
 _UNCLOSED_REF_RE = re.compile(r"\{\{\s*R:[^\n]*")
 
 
-def _to_finite(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
-
-
 def get_field(obj: Any, name: str, default: Any = None) -> Any:
     """Safely read a key or attribute from a mapping or dataclass."""
     return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
@@ -119,13 +107,13 @@ def extract_wape(report: Any, *, conservative: bool = False) -> float | None:
     """Extract finite WAPE scalar from a split report mapping or dataclass."""
     if report is None:
         return None
-    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := _to_finite(_get_field(report, k))) is not None]):
+    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := fin_float(_get_field(report, k))) is not None]):
         return max(vals)
-    return next((v for k in _WAPE_KEYS if (v := _to_finite(_get_field(report, k))) is not None), None)
+    return next((v for k in _WAPE_KEYS if (v := fin_float(_get_field(report, k))) is not None), None)
 
 
 def _first_float(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
-    return next((v for k in keys if (v := _to_finite(row.get(k))) is not None), None)
+    return next((v for k in keys if (v := fin_float(row.get(k))) is not None), None)
 
 
 def _emit_group_token(tokens: dict[str, Any], scen: str, tgt: str, rows: Sequence[Mapping[str, Any]]) -> None:
@@ -153,22 +141,26 @@ def _populate_long_scenarios(
         _emit_group_token(tokens, scen, tgt, grp)
 
 
+def _load_scenario_rows(receipt: Any, app_dir: Path) -> list[Mapping[str, Any]]:
+    if rows := list(_get_field(receipt, "scenarios_rows") or ()):
+        return rows
+    csv_path_raw = _get_field(receipt, "scenarios_csv_path")
+    if not csv_path_raw:
+        return []
+    csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
+    if not csv_path.is_file() or csv_path.is_symlink():
+        return []
+    expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
+    if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
+        raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
 def _populate_scenario_tokens(
     receipt: Any, tokens: dict[str, Any], app_dir: Path, skip_targets: frozenset[str] = frozenset(),
 ) -> None:
-    rows: list[Mapping[str, Any]] = list(_get_field(receipt, "scenarios_rows") or ())
-    if not rows:
-        csv_path_raw = _get_field(receipt, "scenarios_csv_path")
-        if not csv_path_raw:
-            return
-        csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
-        if not csv_path.is_file() or csv_path.is_symlink():
-            return
-        expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
-        if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
-            raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
-        with csv_path.open("r", encoding="utf-8", newline="") as fh:
-            rows = list(csv.DictReader(fh))
+    rows = _load_scenario_rows(receipt, app_dir)
     if not rows or "scenario" not in rows[0]:
         return
     fnames = list(rows[0].keys())
@@ -182,7 +174,7 @@ def _populate_scenario_tokens(
             by_scen.setdefault(scen, []).append(row)
     for scen, grp in sorted(by_scen.items()):
         if len(grp) == 1:
-            tokens.update({f"R:scen:{scen}:{c}:point": v for c in t_cols if (v := _to_finite(grp[0].get(c))) is not None})
+            tokens.update({f"R:scen:{scen}:{c}:point": v for c in t_cols if (v := fin_float(grp[0].get(c))) is not None})
 
 
 def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
@@ -192,7 +184,7 @@ def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
         ("coverage_95", "R:holdout_coverage"), ("coverage_90", "R:holdout_coverage"),
         ("coverage", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"), ("crps", "R:holdout_crps"),
     ):
-        if tok not in tokens and (val := _to_finite(_get_field(report, attr))) is not None:
+        if tok not in tokens and (val := fin_float(_get_field(report, attr))) is not None:
             tokens[tok] = val
     for field_name, tmpl in (("per_target", "R:holdout:{}:wape"), ("per_stratum", "R:holdout:stratum:{}:wape")):
         sub_map = _get_field(report, field_name)
@@ -203,7 +195,7 @@ def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
 
 
 def _set_scalar_token(tokens: dict[str, Any], key: str, val: Any) -> None:
-    if (num := _to_finite(val)) is not None:
+    if (num := fin_float(val)) is not None:
         tokens[key] = num
     elif isinstance(val, str):
         tokens[key] = val
@@ -306,11 +298,12 @@ def render_publication_brief(
     src_brief, src_nums = Path(brief_path), Path(host_numbers_path)
     dest = Path(out_path) if out_path is not None else src_brief.with_name("publication_brief_rendered.md")
     template_path = src_brief.with_name("publication_brief.template.md")
-    for label, p in (("brief", src_brief), ("host_numbers", src_nums), ("output brief", dest)):
+    for label, p in (
+        ("brief", src_brief), ("host_numbers", src_nums), ("output brief", dest),
+        *((("template brief", template_path),) if replace_primary else ()),
+    ):
         if p.is_symlink():
             raise SchemaError(f"Refusing symlink {label} path: {p}")
-    if replace_primary and template_path.is_symlink():
-        raise SchemaError(f"Refusing symlink template brief path: {template_path}")
     raw_brief, reuse_archived = _resolve_brief_source(src_brief, template_path, dest, replace_primary)
     numbers = json.loads(read_text_nofollow(src_nums))
     if not isinstance(numbers, Mapping):
@@ -352,22 +345,24 @@ def render_publication_brief(
     }
 
 
+def _brief_err(msg: str) -> tuple[dict[str, Any], str]:
+    return {
+        "rendered_path": None, "primary_replaced": False, "template_path": None, "n_replaced": 0,
+        "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False, "error": msg,
+    }, f"brief_render: {msg}"
+
+
 def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     """Render output/publication_brief.md in place with template archival; return (summary, error_or_None)."""
     brief_path = out_dir / "publication_brief.md"
     if not brief_path.is_symlink() and not brief_path.is_file():
         return None, None
-    err_rec = {
-        "rendered_path": None, "primary_replaced": False, "template_path": None,
-        "n_replaced": 0, "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False,
-    }
     if brief_path.is_symlink():
-        return {**err_rec, "error": "refused symlink"}, "brief_render: refused symlink"
+        return _brief_err("refused symlink")
     try:
         br = render_publication_brief(brief_path, numbers_path, replace_primary=True)
     except Exception as exc:
-        msg = f"{type(exc).__name__}: {' '.join(str(exc).split())[:200]}"
-        return {**err_rec, "error": msg}, f"brief_render: {msg}"
+        return _brief_err(short_err(exc))
     if br.get("error"):
         return br, f"brief_render: {br['error']}"
     unm, malf = br.get("unmatched_tokens") or [], br.get("malformed_tokens") or []
@@ -438,11 +433,14 @@ def compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Pat
     return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
 
 
+def _filter_cal_cols(cols: dict[str, Any], cal: set[str]) -> dict[str, Any]:
+    return {k: v for k, v in cols.items() if k in cal or k.split("[", 1)[0] in cal} if cal else cols
+
+
 def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
     """Return True if any active hypothesis's calibrated fold posterior duplicates or closely mirrors full posterior."""
     for hyp in manifest.active_hypotheses:
-        fold_rel = hyp.fold_posteriors.get(fold_key)
-        if not fold_rel:
+        if not (fold_rel := hyp.fold_posteriors.get(fold_key)):
             continue
         full_cols, n_full, _ = load_hyp_posterior_cols(app_root, hyp, manifest)
         fold_cols, n_fold, _ = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=fold_rel)
@@ -450,14 +448,12 @@ def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
             p.name for p in manifest.parameters
             if p.role == "calibrated" and (not p.hypothesis_ids or hyp.id in p.hypothesis_ids)
         }
-        if cal:
-            full_cols = {k: v for k, v in full_cols.items() if k in cal or k.split("[", 1)[0] in cal}
-            fold_cols = {k: v for k, v in fold_cols.items() if k in cal or k.split("[", 1)[0] in cal}
-        if n_full > 0 and n_fold > 0:
-            if (n_full == n_fold and canonical_cols_equal(full_cols, fold_cols)) or posteriors_distributionally_duplicate(
-                full_cols, fold_cols
-            ):
-                return True
+        full_cols, fold_cols = _filter_cal_cols(full_cols, cal), _filter_cal_cols(fold_cols, cal)
+        if n_full > 0 and n_fold > 0 and (
+            (n_full == n_fold and canonical_cols_equal(full_cols, fold_cols))
+            or posteriors_distributionally_duplicate(full_cols, fold_cols)
+        ):
+            return True
     return False
 
 
@@ -689,20 +685,16 @@ def run_builder_with_deadline(
         pool.shutdown(wait=done_ok, cancel_futures=True)
 
 
-def _pf_fail(code: FailureCode, subject: str, detail: str) -> Violation:
-    return Violation(code, CheckState.FAIL, subject, detail=detail)
-
-
 def _run_preflight_probes(app_root: Path, manifest: ManifestV2, pol: PolicyThresholds, opts: Mapping[str, Any], probes_fn: Any):
     orig, hor, act = opts.get("origin"), opts.get("horizon"), opts.get("active")
     if orig is None or hor is None or int(hor) < 1 or not act or not manifest.contract_levers:
         msg = "--probes requires --origin, --horizon (>=1), --active, and declared contract_levers"
-        return {"ran": False, "levers": {}}, [_pf_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight:probes", msg)]
+        return {"ran": False, "levers": {}}, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight:probes", msg)]
     try:
         return probes_fn(app_root, manifest, load_ensemble_draws(app_root, manifest, 8), pol, opts)
     except (CleanroomError, SchemaError) as exc:
         fc = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
-        return {"ran": False, "levers": {}}, [_pf_fail(fc, "preflight:probes", str(exc))]
+        return {"ran": False, "levers": {}}, [fail_v(fc, "preflight:probes", str(exc))]
 
 
 def run_preflight(
@@ -724,7 +716,7 @@ def run_preflight(
         manifest = ManifestV2.from_yaml_file(app_root / "output" / "manifest.yaml")
         payload["manifest_ok"], payload["committed_digest"] = True, compute_bundle_digest(app_root)
     except SchemaError as exc:
-        payload["violations"] = [viol_to_dict(_pf_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight", str(exc)))]
+        payload["violations"] = [viol_to_dict(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight", str(exc)))]
         return payload, 1
     p_viols, post_sum = audit_all_posteriors(app_root, manifest, pol, is_deep)
     payload["posterior_summary"], payload["posterior_ok"] = post_sum, len(p_viols) == 0
@@ -733,7 +725,7 @@ def run_preflight(
         try:
             payload["smoke_ok"] = bool(CleanroomForecastProxy(app_root, timeout_s=timeout_s).smoke_check().get("ok"))
         except (CleanroomError, SchemaError) as exc:
-            all_v.append(_pf_fail(getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH), "preflight:smoke", str(exc)))
+            all_v.append(fail_v(getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH), "preflight:smoke", str(exc)))
             payload["smoke_ok"] = False
     if probe_opts and probe_opts.get("enabled") and probes_fn is not None:
         p_sum, pv = _run_preflight_probes(app_root, manifest, pol, {**probe_opts, "timeout_s": timeout_s}, probes_fn)

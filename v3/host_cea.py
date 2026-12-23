@@ -12,8 +12,8 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from v3.error_codes import CheckState, FailureCode, Violation
-from v3.host_data import parse_period_key
+from v3.error_codes import FailureCode, Violation, fail_v
+from v3.host_data import check_finite_numeric_cols, parse_period_key, period_cmp_key
 from v3.lib.cea import efficiency_frontier
 from v3.lib.v5_audit_helpers import (
     filter_scenarios_after_origin,
@@ -28,26 +28,6 @@ _MORT_TOK = ("death", "mortal")
 _DALY_TOK = ("daly",)
 _NS_PER_YEAR = 365.25 * 86400.0 * 1e9
 _DENOM_TOL = 1e-12
-
-
-def _fail(code, subject, detail, observed=None, limit=None):
-    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
-
-
-def _pkey(val):
-    kind, key = parse_period_key(val)
-    return (kind, key[1] if kind.startswith("iso:") else key)
-
-
-def _check_finite_cols(df, cols, split):
-    viols = []
-    for col in cols:
-        if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "non-numeric column"))
-            continue
-        if not np.isfinite(df[col].to_numpy(dtype=float)).all():
-            viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "NaN/Inf in scenario outputs"))
-    return viols
 
 
 def _period_offset_years(kind0, k0, p0, k, p, ppy):
@@ -84,7 +64,7 @@ def _elapsed_years(periods, periods_per_year=1.0):
 
 
 def _est_pkey(val):
-    kind, key = _pkey(val)
+    kind, key = period_cmp_key(val)
     return ("num", float(key)) if kind in ("int", "float") else (kind, key)
 
 
@@ -123,7 +103,7 @@ def _reduce_series(vals: np.ndarray, reducer: str) -> float:
 
 
 def _order_by_period(df: pd.DataFrame) -> pd.DataFrame:
-    return df.iloc[sorted(range(len(df)), key=lambda i: _pkey(df["period"].iloc[i]))]
+    return df.iloc[sorted(range(len(df)), key=lambda i: period_cmp_key(df["period"].iloc[i]))]
 
 
 def _collapse_draw(base, grp, present, has_stratum, discount_rate, periods_per_year):
@@ -152,19 +132,19 @@ def _validate_scenario_grid(scen_df, expected_scenarios):
     if expected_scenarios:
         missing_sc = sorted(set(str(s) for s in expected_scenarios) - set(present_sc))
         if missing_sc:
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:missing", f"missing scenarios {missing_sc}"))
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:missing", f"missing scenarios {missing_sc}"))
     gcols = [c for c in ("draw_id", "seed", "period", "stratum") if c in scen_df.columns]
     ref_grid = None
     for sc in present_sc:
         sub = scen_df.loc[scen_df["scenario"] == sc]
         grid = sorted(tuple(r) for r in sub[gcols].itertuples(index=False, name=None))
         if len(set(grid)) != len(grid):
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "duplicate grid rows"))
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "duplicate grid rows"))
             break
         if ref_grid is None:
             ref_grid = grid
         elif grid != ref_grid:
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "scenario grid mismatch vs baseline"))
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "scenario grid mismatch vs baseline"))
             break
     return viols
 
@@ -178,7 +158,7 @@ def _collapse_horizon(scen_df, targets, discount_rate, periods_per_year):
         kt = dkey if isinstance(dkey, tuple) else (dkey,)
         u_r, d_r, err = _collapse_draw(dict(zip(keys, kt)), grp, present, has_s, discount_rate, periods_per_year)
         if err is not None:
-            return None, None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:periods", err)]
+            return None, None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:periods", err)]
         u_rows.append(u_r)
         d_rows.append(d_r)
     return pd.DataFrame(u_rows), pd.DataFrame(d_rows), []
@@ -225,7 +205,7 @@ def _check_daly_mort(disc_df, scens, baseline, mort_t, daly_t):
         dd, se_d = _mean_se(d_sgn * (al[f"{daly_id}_s"].to_numpy(float) - al[f"{daly_id}_b"].to_numpy(float)))
         if abs(dm) > max(1e-9, 2.0 * se_m) and abs(dd) > max(1e-9, 2.0 * se_d) and (dm * dd < 0.0):
             msg = f"mortality delta ({dm:.4g}) and DALY delta ({dd:.4g}) inverted vs {baseline}"
-            viols.append(_fail(FailureCode.DALY_MORTALITY_SIGN_INVERSION, f"scenario:{sc}", msg, dd, 0.0))
+            viols.append(fail_v(FailureCode.DALY_MORTALITY_SIGN_INVERSION, f"scenario:{sc}", msg, dd, 0.0))
     return viols
 
 
@@ -256,12 +236,12 @@ def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
     if (higher := resolve_health_direction(health_t)) is None:
         msg = f"ambiguous health_flow direction for {health_t.target_id!r}; declare health_direction='benefit'|'burden'"
         return _unavail("ambiguous_health_direction"), [
-            _fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:health_direction:{health_t.target_id}", msg)
+            fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:health_direction:{health_t.target_id}", msg)
         ]
     scens = sorted(str(s) for s in disc_df["scenario"].unique())
     if baseline not in scens:
         return _unavail(f"baseline scenario {baseline!r} missing"), [
-            _fail(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")
+            fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")
         ]
     means = disc_df.groupby("scenario", sort=True)[list(dict.fromkeys([*cost_cols, health_t.target_id]))].mean()
     base_h = float(means.loc[baseline, health_t.target_id])
@@ -439,19 +419,21 @@ def _target_quantiles(undisc_df, present, cols_out, baseline_scenario):
 
 def _preflight_scenarios(scen_df, manifest, expected_scenarios):
     if not isinstance(scen_df, pd.DataFrame) or scen_df.empty:
-        return [], "empty", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", "empty scenario DataFrame")]
+        return [], "empty", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", "empty scenario DataFrame")]
     missing = sorted({"scenario", "draw_id", "period"} - set(scen_df.columns))
     if missing:
-        return [], "missing cols", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", f"missing columns {missing}")]
+        return [], "missing cols", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", f"missing columns {missing}")]
     grid_v = _validate_scenario_grid(scen_df, expected_scenarios)
     if grid_v:
         return [], "grid_invalid", grid_v
     req_t = [t.target_id for t in manifest.targets if t.kind in ("cost_flow", "health_flow")]
     miss_t = [tid for tid in req_t if tid not in scen_df.columns]
     if miss_t:
-        return [], "missing targets", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:targets", f"missing {miss_t}")]
+        return [], "missing targets", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:targets", f"missing {miss_t}")]
     present = [t for t in manifest.targets if t.target_id in scen_df.columns]
-    viols = _check_finite_cols(scen_df, [t.target_id for t in present], "scenarios")
+    viols = check_finite_numeric_cols(
+        scen_df, [t.target_id for t in present], "scenarios", nan_msg="NaN/Inf in scenario outputs"
+    )
     return present, ("non-finite" if viols else ""), viols
 
 

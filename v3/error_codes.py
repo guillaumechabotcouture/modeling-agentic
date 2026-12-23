@@ -117,6 +117,48 @@ class Violation:
     detail: str = ""
 
 
+def fail_v(
+    code: FailureCode,
+    subject: str,
+    detail: str,
+    observed: float | None = None,
+    limit: float | None = None,
+) -> Violation:
+    """Build a FAIL-state Violation record."""
+    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
+
+
+def fin_float(val: Any, *, allow_str: bool = True) -> float | None:
+    """Return finite float or None (rejecting bools, None, non-numeric, and NaN/Inf)."""
+    if val is None or isinstance(val, bool) or (type(val).__module__ == "numpy" and type(val).__name__ in ("bool", "bool_")):
+        return None
+    if not allow_str and isinstance(val, str):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def viol_to_dict(v: Violation) -> dict[str, Any]:
+    """Serialize a Violation to a JSON-safe dict."""
+    return {
+        "code": v.code.value, "state": v.state.value, "subject": v.subject,
+        "observed": fin_float(v.observed), "limit": fin_float(v.limit),
+        "affected_claims": list(v.affected_claims), "detail": v.detail,
+    }
+
+
+def viol_from_dict(raw: Mapping[str, Any]) -> Violation:
+    """Deserialize a Violation from a JSON dict."""
+    return Violation(
+        FailureCode(str(raw["code"])), CheckState(str(raw["state"])), str(raw["subject"]),
+        raw.get("observed"), raw.get("limit"), tuple(str(x) for x in raw.get("affected_claims", ())),
+        str(raw.get("detail", "")),
+    )
+
+
 _NONNEG_FLOAT_POLICY_FIELDS: tuple[str, ...] = (
     "ess_min_deep",
     "ess_min_standard",

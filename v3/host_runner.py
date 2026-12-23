@@ -7,16 +7,16 @@ recomputation on cache hits. Imports only Layer-0/1/2 modules. Zero domain liter
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import numpy as np
 import pandas as pd
 
 from v3.decide import DEFAULT_REQUIRED_INVARIANTS, ExperimentEvidence, StudyDecision, decide
-from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, Violation
+from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, Violation, fail_v, viol_to_dict
 from v3.eval_protocol import ProbeConfig, run_perturbation_probes
 from v3.host_brief import run_preflight
 from v3.host_cleanroom import (
@@ -27,9 +27,8 @@ from v3.host_cleanroom import (
     compute_bundle_digest,
     decision_to_dict,
     load_ensemble_draws,
-    viol_to_dict,
 )
-from v3.host_data import HostData
+from v3.host_data import HostData, pick_evenly_spaced_draws
 from v3.host_ledger import (
     LedgerCorruptError,
     apply_rolling_provenance,
@@ -86,9 +85,6 @@ __all__ = [
     "evaluate_stage2a_bundle",
     "main",
 ]
-
-def _fail(code, subject, detail, observed=None, limit=None):
-    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
 
 
 @dataclass(frozen=True)
@@ -243,18 +239,17 @@ def _slice_host_data(hd, origin):
     return hd if (hd.observations.empty and not hd.exogenous_drivers) else hd.slice_for_origin(origin)
 
 
+def _prep_host_and_slice(cfg):
+    hd = _host_data(cfg.obs_train_df, cfg.driver_dfs, cfg.driver_mode, cfg.allowed_realized_drivers)
+    return hd, _slice_host_data(hd, cfg.origin)
+
+
 def _req_codes(manifest):
     valid = {c.value: c for c in FailureCode}
     known = [valid[i] for i in manifest.invariants if i in valid]
     has_custom = any(i not in valid for i in manifest.invariants)
     extra = (FailureCode.UNVERIFIED_REQUIRED_INVARIANT,) if has_custom else ()
     return tuple(dict.fromkeys((*DEFAULT_REQUIRED_INVARIANTS, *known, *extra))), has_custom
-
-
-def _pick_draws(draws, max_n):
-    if len(draws) <= max_n:
-        return draws.reset_index(drop=True)
-    return draws.iloc[np.linspace(0, len(draws) - 1, max(1, int(max_n)), dtype=int)].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +275,7 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, 
             scenarios=(cfg.baseline_scenario,), seeds=(0,), overrides=None,
         )
     except CleanroomError as exc:
-        return None, {}, [_fail(exc.failure_code, "rolling:cleanroom", str(exc))], False
+        return None, {}, [fail_v(exc.failure_code, "rolling:cleanroom", str(exc))], False
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
     t_cols = resolve_obs_target_cols(manifest, cfg.obs_rolling_df, cfg.scored_targets)
@@ -305,7 +300,7 @@ def _run_train_ppc(proxy, manifest, draws, hd, cfg, pol):
     try:
         ppc_data = _slice_host_data(hd, ppc_origin)
     except SchemaError as exc:
-        return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:origin", str(exc))], False
+        return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:origin", str(exc))], False
     ppc_cfg = PPCReplayConfig(
         ppc_origin, ppc_horizon, cfg.baseline_scenario, cfg.obs_train_df, cfg.max_ppc_draws, 0, tuple(t_cols)
     )
@@ -317,7 +312,7 @@ def _run_train_ppc(proxy, manifest, draws, hd, cfg, pol):
 def _run_probes(proxy, manifest, draws, sliced, cfg, pol):
     if not cfg.active_scenario or not cfg.probe_levers:
         return {"ran": False, "levers": {}}, [], False
-    p_draws, viols, lever_res, ran_any = _pick_draws(draws, 4), [], {}, False
+    p_draws, viols, lever_res, ran_any = pick_evenly_spaced_draws(draws, 4), [], {}, False
     all_lids = tuple(dict.fromkeys(lid for lid, _ in cfg.probe_levers))
     for lid, ucost in cfg.probe_levers:
         pcfg = ProbeConfig(
@@ -327,7 +322,7 @@ def _run_probes(proxy, manifest, draws, sliced, cfg, pol):
             lv = run_perturbation_probes(proxy, manifest, p_draws, sliced, pcfg, pol)
             ran_any = True
         except CleanroomError as exc:
-            lv = [_fail(exc.failure_code, f"probe:{lid}", str(exc))]
+            lv = [fail_v(exc.failure_code, f"probe:{lid}", str(exc))]
         lever_res[lid] = {"passed": len(lv) == 0, "n_violations": len(lv)}
         viols.extend(lv)
     return {"ran": True, "levers": lever_res}, viols, ran_any
@@ -340,11 +335,11 @@ def _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg):
         return None, []
     try:
         prev_df = proxy.forecast_batch(
-            _pick_draws(draws, min(16, cfg.max_ppc_draws)), sliced,
+            pick_evenly_spaced_draws(draws, min(16, cfg.max_ppc_draws)), sliced,
             origin=cfg.origin, horizon=int(cfg.horizon), scenarios=scens, seeds=(0,), overrides=None,
         )
     except CleanroomPermissionError as exc:
-        return {"available": False, "error": str(exc)}, [_fail(exc.failure_code, "stage2a:cea_preview", str(exc))]
+        return {"available": False, "error": str(exc)}, [fail_v(exc.failure_code, "stage2a:cea_preview", str(exc))]
     except Exception as exc:
         return {"available": False, "error": str(exc)}, []
     _, cea, c_viols = summarize_scenarios(
@@ -378,9 +373,9 @@ def _run_stage2a_smoke(proxy, draws, sliced, cfg):
             horizon=int(cfg.horizon), scenarios=(cfg.baseline_scenario,), seeds=(0,), overrides=None,
         )
     except CleanroomError as exc:
-        return [_fail(exc.failure_code, "stage2a:smoke", str(exc))], False
+        return [fail_v(exc.failure_code, "stage2a:smoke", str(exc))], False
     if smoke_df.empty:
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:smoke", "empty smoke forecast")], False
+        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:smoke", "empty smoke forecast")], False
     return [], True
 
 
@@ -388,14 +383,15 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
     proxy = CleanroomForecastProxy(app_root, forbidden_roots=cfg.forbidden_roots, timeout_s=cfg.timeout_s)
     roll_forb = tuple(dict.fromkeys((*cfg.forbidden_roots, *cfg.rolling_forbidden_roots, str((app_root / "data_collected").resolve()))))
     roll_proxy = CleanroomForecastProxy(app_root, forbidden_roots=roll_forb, timeout_s=cfg.timeout_s)
-    hd = _host_data(cfg.obs_train_df, cfg.driver_dfs, cfg.driver_mode, cfg.allowed_realized_drivers)
     empty_p = {"ran": False, "levers": {}}
     try:
-        sliced = _slice_host_data(hd, cfg.origin)
+        hd, sliced = _prep_host_and_slice(cfg)
         roll_draws, fold_meta = _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum)
     except Exception as exc:
-        return None, {}, empty_p, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:prep", str(exc))], (False, False, False)
-    _, r_dict, vr, ran_r = _run_rolling(roll_proxy, manifest, _pick_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_meta)
+        return None, {}, empty_p, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:prep", str(exc))], (False, False, False)
+    _, r_dict, vr, ran_r = _run_rolling(
+        roll_proxy, manifest, pick_evenly_spaced_draws(roll_draws, cfg.max_ppc_draws), sliced, cfg, pol, fold_meta
+    )
     t_rep, vt, ran_t = _run_train_ppc(proxy, manifest, draws, hd, cfg, pol)
     p_sum, vp, ran_p = _run_probes(proxy, manifest, draws, sliced, cfg, pol)
     viols, ran_cr = vr + vt + vp, ran_r or ran_t or ran_p
@@ -411,7 +407,7 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
 
 
 def _invalid_stage2a(code, detail, cfg, pol, manifest_ok):
-    viol = _fail(code, "stage2a", detail)
+    viol = fail_v(code, "stage2a", detail)
     ist = compute_invariant_states([viol], _CheckFlags(manifest_ok=manifest_ok, holdout_seal_ok=True))
     ev = ExperimentEvidence(
         cfg.claim_ids, cfg.policy_claim_ids, "invalid:unsealed", cfg.is_deep, cfg.self_abstain, invariant_states=ist
@@ -446,7 +442,7 @@ def evaluate_stage2a_bundle(
         draws = load_ensemble_draws(app_root, manifest, max(config.max_ppc_draws, 8))
     except Exception as exc:
         draws = pd.DataFrame()
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "posterior:draws", f"draw load failed: {exc}"))
+        viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "posterior:draws", f"draw load failed: {exc}"))
     if not draws.empty:
         t_rep, r_dict, p_sum, cr_v, (ran_cr, ran_r, ran_p) = _run_stage2a_cr(app_root, manifest, draws, config, pol, post_sum)
         viols.extend(cr_v)
@@ -469,17 +465,42 @@ def evaluate_stage2a_bundle(
 # ---------------------------------------------------------------------------
 
 
-def _invalid_holdout(code, detail, cfg, pol, digest="invalid:holdout", looks=0):
-    viol = _fail(code, "holdout", detail)
+def _decide_holdout(
+    cfg: HoldoutEvalConfig,
+    pol: PolicyThresholds,
+    digest: str,
+    viols: Sequence[Violation],
+    ist: Mapping[FailureCode, CheckState],
+    req_inv: Sequence[FailureCode] = DEFAULT_REQUIRED_INVARIANTS,
+) -> StudyDecision:
     ev = ExperimentEvidence(
         cfg.claim_ids, cfg.policy_claim_ids, digest, cfg.is_deep,
-        invariant_states=compute_invariant_states([viol], _CheckFlags()),
+        required_invariants=tuple(req_inv), invariant_states=dict(ist),
         has_cross_family_review=cfg.has_cross_family_review, claim_tier_caps=cfg.claim_tier_caps,
     )
+    return decide(pol, ev, viols, review_ledger=cfg.review_ledger)
+
+
+def _empty_holdout_receipt(
+    cfg: HoldoutEvalConfig,
+    pol: PolicyThresholds,
+    digest: str,
+    viols: Sequence[Violation],
+    ist: Mapping[FailureCode, CheckState],
+    *,
+    looks: int = 0,
+    dec: StudyDecision | None = None,
+) -> HostEvalReceipt:
     return HostEvalReceipt(
-        digest, False, looks, {}, "", {}, decide(pol, ev, [viol], cfg.review_ledger), (viol,),
-        policy_information_cutoff=cfg.policy_information_cutoff,
+        digest, False, looks, {}, "", {},
+        dec if dec is not None else _decide_holdout(cfg, pol, digest, viols, ist),
+        tuple(viols), policy_information_cutoff=cfg.policy_information_cutoff,
     )
+
+
+def _invalid_holdout(code, detail, cfg, pol, digest="invalid:holdout", looks=0):
+    viol = fail_v(code, "holdout", detail)
+    return _empty_holdout_receipt(cfg, pol, digest, (viol,), compute_invariant_states([viol], _CheckFlags()), looks=looks)
 
 
 def _make_holdout_proxy(ctx: _HoldoutCtx):
@@ -508,22 +529,20 @@ def _run_holdout_cr(ctx: _HoldoutCtx):
         ctx.vault_root, obs_holdout_df=ctx.cfg.obs_holdout_df, holdout_csv_path=ctx.cfg.holdout_csv_path
     )
     if obs_h is None:
-        viols.append(_fail(FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL, "sealed_holdout", "missing sealed holdout data"))
+        viols.append(fail_v(FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL, "sealed_holdout", "missing sealed holdout data"))
     try:
         draws = load_ensemble_draws(ctx.app_root, ctx.manifest, ctx.cfg.max_eval_draws)
-        hd = _host_data(ctx.cfg.obs_train_df, ctx.cfg.driver_dfs, ctx.cfg.driver_mode, ctx.cfg.allowed_realized_drivers)
-        sliced = _slice_host_data(hd, ctx.cfg.origin)
+        _, sliced = _prep_host_and_slice(ctx.cfg)
     except Exception as exc:
-        return None, None, {}, viols + [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "holdout:prep", str(exc))], False, v_dig
+        return None, None, {}, viols + [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "holdout:prep", str(exc))], False, v_dig
     scens = tuple(dict.fromkeys((ctx.cfg.baseline_scenario, *ctx.cfg.scenarios)))
     try:
         scen_df = _make_holdout_proxy(ctx).forecast_batch(
             draws, sliced, origin=ctx.cfg.origin, horizon=int(ctx.cfg.horizon), scenarios=scens, seeds=(0,)
         )
-    except CleanroomError as exc:
-        return None, None, {}, viols + [_fail(exc.failure_code, "holdout:cleanroom", str(exc))], False, v_dig
     except Exception as exc:
-        return None, None, {}, viols + [_fail(FailureCode.CLEANROOM_REPLAY_MISMATCH, "holdout:cleanroom", str(exc))], False, v_dig
+        code = exc.failure_code if isinstance(exc, CleanroomError) else FailureCode.CLEANROOM_REPLAY_MISMATCH
+        return None, None, {}, viols + [fail_v(code, "holdout:cleanroom", str(exc))], False, v_dig
     h_rep, hv = _score_holdout_obs(ctx, scen_df, obs_h, sliced)
     s_df, cea, sv = summarize_scenarios(
         scen_df, ctx.manifest, baseline_scenario=ctx.cfg.baseline_scenario,
@@ -537,11 +556,7 @@ def _write_receipt_final(
     app_root: Path, draft: HostEvalReceipt, scen_df: pd.DataFrame | None, *, preserve_receipt: bool = False
 ) -> HostEvalReceipt:
     scen_path, final_sha = write_holdout_outputs(app_root, draft, scen_df, preserve_receipt=preserve_receipt)
-    return HostEvalReceipt(
-        draft.committed_digest, draft.cached_receipt, draft.holdout_looks, draft.holdout_report,
-        scen_path, draft.cea_summary, draft.decision, draft.violations, draft.scenarios_rows,
-        final_sha, draft.policy_information_cutoff,
-    )
+    return dataclasses.replace(draft, scenarios_csv_path=scen_path, scenarios_sha256=final_sha)
 
 
 def _recompute_cached(
@@ -555,15 +570,10 @@ def _recompute_cached(
     breached = bool(ledger.get("breach"))
     if breached:
         reasons = "; ".join(str(r) for r in ledger.get("breach_reasons", ("prior breach",)))
-        stored_v.append(_fail(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:sticky_breach", reasons))
+        stored_v.append(fail_v(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:sticky_breach", reasons))
         ist[FailureCode.HOLDOUT_EXPOSURE_BREACH] = CheckState.FAIL
     req_inv, _ = _req_codes(ctx.manifest)
-    ev = ExperimentEvidence(
-        ctx.cfg.claim_ids, ctx.cfg.policy_claim_ids, ctx.digest, ctx.cfg.is_deep,
-        required_invariants=req_inv, invariant_states=ist,
-        has_cross_family_review=ctx.cfg.has_cross_family_review, claim_tier_caps=ctx.cfg.claim_tier_caps,
-    )
-    dec = decide(ctx.pol, ev, stored_v, review_ledger=ctx.cfg.review_ledger)
+    dec = _decide_holdout(ctx.cfg, ctx.pol, ctx.digest, stored_v, ist, req_inv)
     rows = tuple(dict(r) for r in facts.get("scenarios_rows", ()))
     scen_df = pd.DataFrame(rows, columns=list(facts.get("scenarios_cols", ())) or None) if (rows and not breached) else None
     cutoff = facts.get("policy_information_cutoff", ctx.cfg.policy_information_cutoff)
@@ -577,18 +587,12 @@ def _recompute_cached(
 
 def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> HostEvalReceipt:
     looks, _ = record_tamper_breach(ctx.ledger_file, ledger, digest=ctx.digest, reason=reason)
-    viols = [
-        _fail(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:digest_change", reason, float(looks), 1.0),
-        _fail(FailureCode.FROZEN_INTEGRITY_VIOLATION, "sealed_holdout:tamper", reason),
-    ]
-    ev = ExperimentEvidence(
-        ctx.cfg.claim_ids, ctx.cfg.policy_claim_ids, ctx.digest, ctx.cfg.is_deep,
-        invariant_states=compute_invariant_states(viols, _CheckFlags(manifest_ok=True)),
-        has_cross_family_review=ctx.cfg.has_cross_family_review, claim_tier_caps=ctx.cfg.claim_tier_caps,
+    viols = (
+        fail_v(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:digest_change", reason, float(looks), 1.0),
+        fail_v(FailureCode.FROZEN_INTEGRITY_VIOLATION, "sealed_holdout:tamper", reason),
     )
-    receipt = HostEvalReceipt(
-        ctx.digest, False, looks, {}, "", {}, decide(ctx.pol, ev, viols, ctx.cfg.review_ledger), tuple(viols),
-        policy_information_cutoff=ctx.cfg.policy_information_cutoff,
+    receipt = _empty_holdout_receipt(
+        ctx.cfg, ctx.pol, ctx.digest, viols, compute_invariant_states(viols, _CheckFlags(manifest_ok=True)), looks=looks,
     )
     write_holdout_outputs(ctx.app_root, receipt, None, preserve_receipt=True)
     return receipt
@@ -623,19 +627,11 @@ def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalRec
     req_inv, has_custom = _req_codes(ctx.manifest)
     flags = _CheckFlags(True, True, True, ran_cr, holdout_seal_ok=h_rep is not None, unsupported_invariants=has_custom)
     merged_v, ist = merge_stage2a_into(viols, compute_invariant_states(viols, flags, req_inv), ctx.cfg.stage2a_receipt)
-    ev = ExperimentEvidence(
-        ctx.cfg.claim_ids, ctx.cfg.policy_claim_ids, ctx.digest, ctx.cfg.is_deep,
-        required_invariants=req_inv, invariant_states=ist,
-        has_cross_family_review=ctx.cfg.has_cross_family_review, claim_tier_caps=ctx.cfg.claim_tier_caps,
-    )
-    dec = decide(ctx.pol, ev, merged_v, review_ledger=ctx.cfg.review_ledger)
+    dec = _decide_holdout(ctx.cfg, ctx.pol, ctx.digest, merged_v, ist, req_inv)
     if not ran_cr and h_rep is None and not any(v.code == FailureCode.HOLDOUT_EXPOSURE_BREACH for v in viols):
         reason = "; ".join(v.detail for v in viols[:3]) or "cleanroom failed before holdout scoring"
         release_unscored_holdout_look(ctx.ledger_file, ledger, digest=ctx.digest, reason=reason)
-        return HostEvalReceipt(
-            ctx.digest, False, int(ledger.get("holdout_looks", 0)), {}, "", {},
-            dec, tuple(merged_v), (), "", ctx.cfg.policy_information_cutoff,
-        )
+        return _empty_holdout_receipt(ctx.cfg, ctx.pol, ctx.digest, merged_v, ist, looks=int(ledger.get("holdout_looks", 0)), dec=dec)
     return _commit_scored_look(ctx, ledger, (h_rep, scen_df, cea, v_dig), dec, merged_v, ist)
 
 

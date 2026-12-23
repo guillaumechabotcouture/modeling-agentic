@@ -14,10 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-import yaml
-
 from v3.error_codes import ClaimTier, PolicyThresholds
-from v3.schema import SchemaError
+from v3.schema import SchemaError, _req_str as _schema_req_str, no_dup_json_pairs, read_unique_yaml
 
 if TYPE_CHECKING:
     from v3.host_runner import HoldoutEvalConfig, Stage2aEvalConfig
@@ -60,43 +58,12 @@ class V5StudySpec:
     critic_repair_deadline_s: float | None = None
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting duplicate mapping keys."""
-
-
 def _no_dup_pairs(pairs, kind="JSON"):
-    out = {}
-    for k, v in pairs:
-        if k in out:
-            raise SchemaError(f"Duplicate {kind} key: {k!r}")
-        out[k] = v
-    return out
-
-
-def _construct_unique_map(loader, node, deep=False):
-    return _no_dup_pairs(
-        ((loader.construct_object(k, deep=deep), loader.construct_object(v, deep=deep)) for k, v in node.value),
-        "YAML mapping",
-    )
-
-
-_UniqueKeyLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_map)
-
-
-def read_unique_yaml(raw_text: str) -> Any:
-    """Parse YAML text rejecting duplicate mapping keys."""
-    try:
-        return yaml.load(raw_text, Loader=_UniqueKeyLoader)
-    except SchemaError:
-        raise
-    except yaml.YAMLError as exc:
-        raise SchemaError(f"YAML parse error: {exc}") from exc
+    return no_dup_json_pairs(pairs, ctx=kind)
 
 
 def _req_str(raw, label):
-    if not isinstance(raw, str) or not raw.strip():
-        raise SchemaError(f"{label} must be a non-empty string, got {raw!r}")
-    return raw.strip()
+    return _schema_req_str(raw, label, strip=True)
 
 
 def _req_pos_int(raw, label, lo=1, hi=None):
@@ -136,8 +103,7 @@ def _req_str_list(raw, label, *, default=(), allow_empty=True):
 
 
 def _opt_timeout(doc, key, *, allow_zero=False):
-    raw = doc.get(key)
-    return None if raw is None else _req_float(raw, key, 0.0, lo_strict=not allow_zero)
+    return None if (raw := doc.get(key)) is None else _req_float(raw, key, 0.0, lo_strict=not allow_zero)
 
 
 def _doc_pos_int(doc, key, default):
@@ -371,19 +337,15 @@ def _parse_shared_cfg(doc, is_deep, drivers):
     return shared, _req_str_list(doc.get("scenarios"), "scenarios", default=(baseline,))
 
 
-def _build_eval_bundle(doc, frames, is_deep, timeout_s, *, rolling_csv_path=None, base_dir=None, app_dir=None):
-    from v3.host_runner import HoldoutEvalConfig, Stage2aEvalConfig
-    from v3.lib.v5_audit_helpers import build_stage2a_forbidden_roots
+def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
+    from v3.host_runner import Stage2aEvalConfig
 
-    obs_tr, obs_ro, holdout_path, drivers, pre_ho, h_orig = frames
-    ref_obs = obs_tr if obs_tr is not None else obs_ro
-    shared, scens = _parse_shared_cfg(doc, is_deep, drivers)
-    horizon = _req_pos_int(doc["horizon"], "horizon")
-    raw_cut, raw_fk, raw_cr = doc.get("policy_information_cutoff"), doc.get("fold_key"), doc.get("max_critic_repair_rounds")
-    s2a_forb, roll_forb = build_stage2a_forbidden_roots((), (), base_dir=base_dir, rolling_csv=rolling_csv_path, app_dir=app_dir)
-    h_forb, _ = build_stage2a_forbidden_roots((), (), base_dir=base_dir)
-    s2a_cfg = Stage2aEvalConfig(
-        origin=_normalize_origin(doc["origin"], ref_obs), horizon=horizon,
+    obs_tr, obs_ro, *_ = frames
+    s2a_forb, roll_forb = roots
+    raw_fk = doc.get("fold_key")
+    return Stage2aEvalConfig(
+        origin=_normalize_origin(doc["origin"], obs_tr if obs_tr is not None else obs_ro),
+        horizon=_req_pos_int(doc["horizon"], "horizon"),
         active_scenario=str(doc["active_scenario"]) if doc.get("active_scenario") else None,
         obs_train_df=obs_tr, obs_rolling_df=obs_ro, probe_levers=parse_probe_levers(doc.get("probe_levers")),
         fold_key=None if raw_fk is None else _req_str(raw_fk, "fold_key"),
@@ -393,16 +355,36 @@ def _build_eval_bundle(doc, frames, is_deep, timeout_s, *, rolling_csv_path=None
         require_fold_posterior=_opt_bool(doc.get("require_fold_posterior"), "require_fold_posterior"),
         preview_scenarios=tuple(s for s in scens if s != shared["baseline_scenario"]), **shared,
     )
-    h_cfg = HoldoutEvalConfig(
+
+
+def _build_holdout_cfg(doc, frames, shared, scens, timeout_s, h_forb):
+    from v3.host_runner import HoldoutEvalConfig
+
+    obs_tr, obs_ro, holdout_path, _, pre_ho, h_orig = frames
+    ref_obs, raw_cut = (obs_tr if obs_tr is not None else obs_ro), doc.get("policy_information_cutoff")
+    horizon = _req_pos_int(doc["horizon"], "horizon")
+    claims = frozenset((*shared["claim_ids"], *shared["policy_claim_ids"]))
+    return HoldoutEvalConfig(
         origin=h_orig, horizon=_doc_pos_int(doc, "holdout_horizon", horizon), scenarios=scens,
         obs_train_df=pre_ho, obs_holdout_df=None, holdout_csv_path=holdout_path,
-        claim_tier_caps=_parse_claim_tier_caps(doc.get("claim_tier_caps"), frozenset((*shared["claim_ids"], *shared["policy_claim_ids"]))),
+        claim_tier_caps=_parse_claim_tier_caps(doc.get("claim_tier_caps"), claims),
         forbidden_roots=h_forb, timeout_s=_doc_pos_int(doc, "holdout_timeout_s", timeout_s),
         max_eval_draws=_doc_pos_int(doc, "max_eval_draws", 64),
         policy_information_cutoff=None if raw_cut is None else _normalize_origin(raw_cut, ref_obs), **shared,
     )
+
+
+def _build_eval_bundle(doc, frames, is_deep, timeout_s, *, rolling_csv_path=None, base_dir=None, app_dir=None):
+    from v3.lib.v5_audit_helpers import build_stage2a_forbidden_roots
+
+    shared, scens = _parse_shared_cfg(doc, is_deep, frames[3])
+    s2a_roots = build_stage2a_forbidden_roots((), (), base_dir=base_dir, rolling_csv=rolling_csv_path, app_dir=app_dir)
+    h_forb, _ = build_stage2a_forbidden_roots((), (), base_dir=base_dir)
+    raw_cr = doc.get("max_critic_repair_rounds")
     return V5StudySpec(
-        s2a_cfg, h_cfg, parse_policy_thresholds(doc.get("policy_thresholds")),
+        _build_s2a_cfg(doc, frames, shared, scens, timeout_s, s2a_roots),
+        _build_holdout_cfg(doc, frames, shared, scens, timeout_s, h_forb),
+        parse_policy_thresholds(doc.get("policy_thresholds")),
         branch_deadline_s=_opt_timeout(doc, "branch_deadline_s"),
         post_unlock_grace_s=_opt_timeout(doc, "post_unlock_grace_s", allow_zero=True),
         max_critic_repair_rounds=None if raw_cr is None else _req_pos_int(raw_cr, "max_critic_repair_rounds", 0),

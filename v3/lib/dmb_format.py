@@ -24,10 +24,11 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from v3.error_codes import PolicyThresholds
+from v3._contract_utils import sha256_file
+from v3.error_codes import PolicyThresholds, fin_float
 from v3.eval_protocol import make_batch_adapter
 from v3.host_cea import summarize_scenarios
-from v3.host_data import HostData
+from v3.host_data import HostData, pick_evenly_spaced_draws
 from v3.schema import ManifestV2, SchemaError
 
 _POINT_COLS = ("point", "median", "mean", "value", "p50")
@@ -54,15 +55,7 @@ _STRICT_DOI_RE = re.compile(rf"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?{_DOI_RE
 _STRICT_PMID_RE = re.compile(r"^(?:pmid[:\s#]*|https?://pubmed\.ncbi\.nlm\.nih\.gov/)(\d{5,10})/?$", re.I | re.A)
 
 
-def fin_or_none(val: Any) -> float | None:
-    """Return finite float or None (rejecting bools and non-finite numbers)."""
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        fv = float(val)
-    except (TypeError, ValueError):
-        return None
-    return fv if math.isfinite(fv) else None
+fin_or_none = fin_float
 
 
 def int_or_none(val: Any) -> int | None:
@@ -140,6 +133,14 @@ def _assert_metric_target_consistent(rows: Sequence[Mapping[str, Any]], fnames: 
                 raise SchemaError(f"scenarios.csv row {idx}: metric {m_val!r} != target_id {t_val!r}")
 
 
+def _write_csv_str(cols, rows, lt="\n", *, proj=False):
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(cols), lineterminator=lt)
+    writer.writeheader()
+    writer.writerows(({k: r.get(k, "") for k in cols} for r in rows) if proj else rows)
+    return buf.getvalue()
+
+
 def normalize_scenarios_csv_text(raw_text: str) -> tuple[str, dict[str, dict[str, dict[str, Any]]], bool]:
     """Parse scenarios.csv text, enforce metric==target_id, and emit both `metric` and `target_id`."""
     reader = csv.DictReader(io.StringIO(raw_text))
@@ -152,9 +153,6 @@ def normalize_scenarios_csv_text(raw_text: str) -> tuple[str, dict[str, dict[str
     if "metric" in fnames and "target_id" in fnames:
         return raw_text, parsed, True
     lt = "\r\n" if "\r\n" in raw_text else "\n"
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=list(DMB_SCENARIO_HEADER), lineterminator=lt)
-    writer.writeheader()
     if tgt_col:
         out_rows = (
             {
@@ -174,8 +172,7 @@ def normalize_scenarios_csv_text(raw_text: str) -> tuple[str, dict[str, dict[str
             }
             for scen, tmap in parsed.items() for tgt, rec in tmap.items()
         )
-    writer.writerows(out_rows)
-    return buf.getvalue(), parsed, True
+    return _write_csv_str(DMB_SCENARIO_HEADER, out_rows, lt), parsed, True
 
 
 def scenarios_sha_matches(raw_bytes: bytes, expected_sha: str) -> bool:
@@ -193,11 +190,8 @@ def scenarios_sha_matches(raw_bytes: bytes, expected_sha: str) -> bool:
         rows = list(reader)
         _assert_metric_target_consistent(rows, fnames)
         for lt in ("\r\n", "\n") if "\r\n" in text else ("\n", "\r\n"):
-            buf = io.StringIO()
-            writer = csv.DictWriter(buf, fieldnames=list(DMB_RAW_SCENARIO_HEADER), lineterminator=lt)
-            writer.writeheader()
-            writer.writerows({k: r.get(k, "") for k in DMB_RAW_SCENARIO_HEADER} for r in rows)
-            if f"sha256:{hashlib.sha256(buf.getvalue().encode('utf-8')).hexdigest()}" == expected_sha:
+            cand_b = _write_csv_str(DMB_RAW_SCENARIO_HEADER, rows, lt, proj=True).encode("utf-8")
+            if f"sha256:{hashlib.sha256(cand_b).hexdigest()}" == expected_sha:
                 return True
     except Exception:
         return False
@@ -260,7 +254,7 @@ def extract_export_spec_config(spec: Any) -> dict[str, Any]:
             "baseline_scenario": g(ho, "baseline_scenario", None), "driver_mode": g(ho, "driver_mode", None),
             "max_eval_draws": int_or_none(g(ho, "max_eval_draws", None)),
             "policy_information_cutoff": _json_safe_period(g(ho, "policy_information_cutoff", None)),
-            "allowed_realized_drivers": sorted(str(x) for x in allow) if allow is not None else None,
+            "allowed_realized_drivers": sorted(map(str, allow)) if allow is not None else None,
             "discount_rate": fin_or_none(g(ho, "discount_rate", None)),
             "periods_per_year": fin_or_none(g(ho, "periods_per_year", None)),
             "scenarios": list(g(ho, "scenarios", ()) or ()), "scored_targets": list(g(ho, "scored_targets", ()) or ()),
@@ -360,11 +354,7 @@ def build_calibration_fit_rows(
 
 def render_calibration_fit_csv(rows: Sequence[Mapping[str, Any]]) -> str:
     """Serialize per-observation calibration_fit rows to CSV."""
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=list(DMB_CAL_FIT_HEADER), lineterminator="\n")
-    writer.writeheader()
-    writer.writerows({k: r.get(k, "") for k in DMB_CAL_FIT_HEADER} for r in rows)
-    return buf.getvalue()
+    return _write_csv_str(DMB_CAL_FIT_HEADER, rows, proj=True)
 
 
 def _put_unique_key(target: dict[str, Any], raw_map: dict[str, str], base_key: str, raw_id: str, val: Any) -> None:
@@ -389,9 +379,9 @@ def build_calibration_json(
         sname: {**{k: v for k, v in rep.items() if k != "fit_rows"}, "summary_rows": rows_for_split(sname, rep)}
         for sname, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published)
     }
-    if "holdout" not in splits and published and (
-        "R:holdout_wape" in host_nums or "R:holdout_coverage" in host_nums or "R:holdout_crps" in host_nums
-    ):
+    if "holdout" not in splits and published and not {
+        "R:holdout_wape", "R:holdout_coverage", "R:holdout_crps",
+    }.isdisjoint(host_nums):
         splits["holdout"] = {
             "pooled_wape": fin_or_none(host_nums.get("R:holdout_wape")),
             "coverage_95": fin_or_none(host_nums.get("R:holdout_coverage")),
@@ -527,7 +517,7 @@ def build_dmb_decisions(
     cea_m = _map(cea_summary)
     f_strats = []
     if cea_m.get("available"):
-        f_strats = [str(s) for s in _seq(cea_m.get("frontier_strategies")) if str(s).strip()] or [
+        f_strats = list(filter(str.strip, map(str, _seq(cea_m.get("frontier_strategies"))))) or [
             str(r["strategy"]) for r in _seq_maps(cea_m.get("frontier")) if r.get("strategy")
         ]
     ranking = list(dict.fromkeys([*f_strats, *sorted(scenarios_map)]))
@@ -542,10 +532,10 @@ def build_dmb_decisions(
     else:
         primary = f"Study completed with host verdict {verdict}."
 
-    flips = [
-        txt for f in _seq_maps(host_dec.get("open_pivotal_findings"))
-        if (txt := f"{f.get('finding_id') or ''}: {_s(f, 'explanation') or _s(f, 'check')}".strip(": "))
-    ] + [
+    flips = list(filter(None, (
+        f"{f.get('finding_id') or ''}: {_s(f, 'explanation') or _s(f, 'check')}".strip(": ")
+        for f in _seq_maps(host_dec.get("open_pivotal_findings"))
+    ))) + [
         f"{v.get('code', 'VIOLATION')}: {v.get('detail', '')}".strip(": ")
         for v in _seq_maps(host_dec.get("blocking_violations"))
     ]
@@ -735,39 +725,15 @@ def build_dmb_bibliography(
     return {"schema_version": 2, "papers": papers, "parameters": params}
 
 
-def build_dmb_model_spec(
-    manifest_dict: Mapping[str, Any] | None,
-    proposal_doc: Mapping[str, Any] | None,
-    spec_doc: Mapping[str, Any] | None,
-    host_dec: Mapping[str, Any],
-    scenarios_map: Mapping[str, Mapping[str, Any]],
-    evidence_rows: Sequence[Mapping[str, Any]],
-    strata: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Deterministically translate manifest.yaml + proposal/spec into DMB output/model_spec.yaml."""
-    m, p, s = _map(manifest_dict), _map(proposal_doc), _map(spec_doc)
-    eng = _map(m.get("engine"))
-    paradigm = str(eng.get("paradigm") or "mechanistic_model")
-    integrator = str(eng.get("integrator") or "fixed_dt")
-
-    comps = list(s.get("scenarios") or p.get("scenarios") or sorted(scenarios_map) or ["baseline"])
-    outcomes = [str(t["target_id"]) for t in _seq_maps(m.get("targets")) if t.get("target_id")] or list(
-        s.get("scored_targets") or p.get("targets") or ["primary_outcome"]
-    )
-    pops = sorted({v for r in evidence_rows if (v := _s(r, "population"))})
-    geo = str(p.get("geography") or s.get("geography") or (", ".join(sorted(strata)) if strata else "study_defined"))
-    target_pop = str(p.get("target_population") or s.get("target_population") or (", ".join(pops[:6]) if pops else "study_population"))
-    cfg = {**p, **s}
+def _dr_ppy(cfg, *, pos_ppy=True):
     dr, ppy = fin_or_none(cfg.get("discount_rate")), fin_or_none(cfg.get("periods_per_year"))
-    time_horizon = {
-        "train_origin": cfg.get("origin"), "rolling_horizon": cfg.get("horizon"),
-        "holdout_origin": cfg.get("holdout_origin"),
-        "policy_horizon": s.get("holdout_horizon", p.get("policy_horizon", p.get("holdout_periods"))),
-        "periods_per_year": 1.0 if ppy is None else ppy, "discount_rate": 0.03 if dr is None else dr,
-    }
+    return (0.03 if dr is None else dr), (1.0 if (ppy is None or (pos_ppy and ppy <= 0.0)) else ppy)
+
+
+def _model_spec_notes(m, s, host_dec, cfg, base_sc, eng_lbl):
     assumptions = [
-        f"Model engine paradigm={paradigm}, integrator={integrator}.",
-        f"Baseline scenario={cfg.get('baseline_scenario', comps[0])}; driver_mode={cfg.get('driver_mode', 'frozen_at_origin')}.",
+        f"Model engine {eng_lbl}.",
+        f"Baseline scenario={cfg.get('baseline_scenario', base_sc)}; driver_mode={cfg.get('driver_mode', 'frozen_at_origin')}.",
     ]
     if hyps := _seq_maps(m.get("active_hypotheses")):
         assumptions.append("Active hypothesis ensemble: " + ", ".join(f"{h.get('id')} (w={h.get('weight')})" for h in hyps) + ".")
@@ -783,7 +749,38 @@ def build_dmb_model_spec(
     ]
     if s.get("policy_information_cutoff") is not None:
         limitations.append(f"Information cutoff frozen at period {s['policy_information_cutoff']}.")
+    return assumptions, limitations
 
+
+def build_dmb_model_spec(
+    manifest_dict: Mapping[str, Any] | None,
+    proposal_doc: Mapping[str, Any] | None,
+    spec_doc: Mapping[str, Any] | None,
+    host_dec: Mapping[str, Any],
+    scenarios_map: Mapping[str, Mapping[str, Any]],
+    evidence_rows: Sequence[Mapping[str, Any]],
+    strata: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deterministically translate manifest.yaml + proposal/spec into DMB output/model_spec.yaml."""
+    m, p, s = _map(manifest_dict), _map(proposal_doc), _map(spec_doc)
+    eng = _map(m.get("engine"))
+    paradigm, integrator = str(eng.get("paradigm") or "mechanistic_model"), str(eng.get("integrator") or "fixed_dt")
+    comps = list(s.get("scenarios") or p.get("scenarios") or sorted(scenarios_map) or ["baseline"])
+    outcomes = [str(t["target_id"]) for t in _seq_maps(m.get("targets")) if t.get("target_id")] or list(
+        s.get("scored_targets") or p.get("targets") or ["primary_outcome"]
+    )
+    pops = sorted({v for r in evidence_rows if (v := _s(r, "population"))})
+    geo = str(p.get("geography") or s.get("geography") or (", ".join(sorted(strata)) if strata else "study_defined"))
+    target_pop = str(p.get("target_population") or s.get("target_population") or (", ".join(pops[:6]) if pops else "study_population"))
+    cfg = {**p, **s}
+    dr, ppy = _dr_ppy(cfg, pos_ppy=False)
+    time_horizon = {
+        "train_origin": cfg.get("origin"), "rolling_horizon": cfg.get("horizon"),
+        "holdout_origin": cfg.get("holdout_origin"),
+        "policy_horizon": s.get("holdout_horizon", p.get("policy_horizon", p.get("holdout_periods"))),
+        "periods_per_year": ppy, "discount_rate": dr,
+    }
+    assumptions, limitations = _model_spec_notes(m, s, host_dec, cfg, comps[0], f"paradigm={paradigm}, integrator={integrator}")
     return {
         "schema_version": 2, "geography": geo, "target_population": target_pop,
         "time_horizon": time_horizon, "paradigm": paradigm, "integrator": integrator,
@@ -858,7 +855,7 @@ def build_stage1_data_manifest(
     ev_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Build scrubbed DMB data_collected/manifest.json using canonical 'file' (or legacy 'filename') provenance."""
-    src_entries = _seq_maps(visible_sources.get("sources")) if isinstance(visible_sources, Mapping) else _seq_maps(visible_sources)
+    src_entries = _seq_maps(visible_sources.get("sources") if isinstance(visible_sources, Mapping) else visible_sources)
     has_file = any("file" in item for item in src_entries)
     by_file_url, by_file_yr, non_doi_urls, all_urls = {}, {}, [], []
     for item in src_entries:
@@ -942,7 +939,7 @@ def augment_report_with_traceability(
             *(
                 f"{i}. " + " — ".join(dict.fromkeys(ps))
                 for i, p in enumerate(papers, 1)
-                if (ps := [v for k in ("citation", "title", "doi", "pmid", "url") if (v := _s(p, k))])
+                if (ps := list(filter(None, (_s(p, k) for k in ("citation", "title", "doi", "pmid", "url")))))
             ),
         ]
         if len(ref_lines) > 2:
@@ -1066,10 +1063,42 @@ def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, p
     }
 
 
+def _run_repro_published_forecast(repro_dir, out_p, data_dir, cfg):
+    manifest = ManifestV2.from_yaml_file(repro_dir / "manifest.yaml")
+    draws = _rd_draws(repro_dir / "draws.csv")
+    tr_p, rl_p = repro_dir / "train_draws.csv", repro_dir / "rolling_draws.csv"
+    tr_draws = _rd_draws(tr_p) if tr_p.is_file() else draws
+    rl_draws = _rd_draws(rl_p) if rl_p.is_file() else tr_draws
+    hd, obs_df = _load_repro_host_data(Path(data_dir), cfg)
+    h_origin, h_horizon = cfg.get("holdout_origin"), int(cfg.get("holdout_horizon") or 1)
+    base_sc = str(cfg.get("baseline_scenario") or "baseline")
+    scens = tuple(dict.fromkeys([base_sc, *(str(s) for s in (cfg.get("scenarios") or ()))]))
+    sliced = hd if (hd.observations.empty and not hd.exogenous_drivers) else hd.slice_for_origin(h_origin)
+    saved_sp = list(sys.path)
+    try:
+        runner = _load_interface_runner(repro_dir.parent)
+        raw_df = runner(draws, sliced, origin=h_origin, horizon=h_horizon, scenarios=scens, seeds=(0,), overrides=None)
+        dr, ppy = _dr_ppy(cfg)
+        s_df, cea, viols = summarize_scenarios(
+            raw_df, manifest, baseline_scenario=base_sc, discount_rate=dr,
+            periods_per_year=ppy, expected_scenarios=scens, origin=h_origin,
+        )
+        if viols or s_df.empty:
+            detail = "; ".join(f"{v.code.value}:{v.detail}" for v in viols[:3]) or "empty summarized scenarios"
+            raise SchemaError(f"Offline reproduction forecast validation failed: {detail}")
+        scen_txt, scen_map, has_rows = normalize_scenarios_csv_text(s_df.to_csv(index=False))
+        if not has_rows or not scen_map:
+            raise SchemaError("Offline reproduction produced no valid scenario rows")
+        _wr(out_p / "scenarios.csv", scen_txt)
+        _write_repro_cal_fit(runner, manifest, (tr_draws, rl_draws), hd, obs_df, cfg, out_p)
+    finally:
+        sys.path[:] = saved_sp
+    return scen_map, cea
+
+
 def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[str, Any]:
     """Regenerate scenarios.csv, calibration_fit.csv, and answer.json offline into an isolated DMB_OUT_DIR."""
-    model_dir = Path(app_dir) / "model"
-    repro_dir = model_dir / "_dmb_repro"
+    repro_dir = Path(app_dir) / "model" / "_dmb_repro"
     cfg_path = repro_dir / "repro_config.json"
     if not cfg_path.is_file():
         raise SchemaError(f"Missing host reproduction config: {cfg_path}")
@@ -1085,35 +1114,7 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
         _wr(out_p / "answer.json", dump_json_strict(ans))
         return ans
 
-    manifest = ManifestV2.from_yaml_file(repro_dir / "manifest.yaml")
-    draws = _rd_draws(repro_dir / "draws.csv")
-    tr_p, rl_p = repro_dir / "train_draws.csv", repro_dir / "rolling_draws.csv"
-    tr_draws = _rd_draws(tr_p) if tr_p.is_file() else draws
-    rl_draws = _rd_draws(rl_p) if rl_p.is_file() else tr_draws
-    hd, obs_df = _load_repro_host_data(Path(data_dir), cfg)
-    h_origin, h_horizon = cfg.get("holdout_origin"), int(cfg.get("holdout_horizon") or 1)
-    base_sc = str(cfg.get("baseline_scenario") or "baseline")
-    scens = tuple(dict.fromkeys([base_sc, *(str(s) for s in (cfg.get("scenarios") or ()))]))
-    sliced = hd if (hd.observations.empty and not hd.exogenous_drivers) else hd.slice_for_origin(h_origin)
-    saved_sp = list(sys.path)
-    try:
-        runner = _load_interface_runner(model_dir)
-        raw_df = runner(draws, sliced, origin=h_origin, horizon=h_horizon, scenarios=scens, seeds=(0,), overrides=None)
-        dr, ppy = fin_or_none(cfg.get("discount_rate")), fin_or_none(cfg.get("periods_per_year"))
-        s_df, cea, viols = summarize_scenarios(
-            raw_df, manifest, baseline_scenario=base_sc, discount_rate=0.03 if dr is None else dr,
-            periods_per_year=1.0 if (ppy is None or ppy <= 0.0) else ppy, expected_scenarios=scens, origin=h_origin,
-        )
-        if viols or s_df.empty:
-            detail = "; ".join(f"{v.code.value}:{v.detail}" for v in viols[:3]) or "empty summarized scenarios"
-            raise SchemaError(f"Offline reproduction forecast validation failed: {detail}")
-        scen_txt, scen_map, has_rows = normalize_scenarios_csv_text(s_df.to_csv(index=False))
-        if not has_rows or not scen_map:
-            raise SchemaError("Offline reproduction produced no valid scenario rows")
-        _wr(out_p / "scenarios.csv", scen_txt)
-        _write_repro_cal_fit(runner, manifest, (tr_draws, rl_draws), hd, obs_df, cfg, out_p)
-    finally:
-        sys.path[:] = saved_sp
+    scen_map, cea = _run_repro_published_forecast(repro_dir, out_p, data_dir, cfg)
     ans = {
         **base_ans,
         **_answer_projection_fields(
@@ -1137,7 +1138,7 @@ def _build_repro_cfg(
     src_cfg: Mapping[str, Any], answer: Mapping[str, Any], cea_summary: Any,
     host_dec: Mapping[str, Any], scens_list: list[str], *, published: bool, is_deep: bool,
 ) -> dict[str, Any]:
-    dr, ppy = fin_or_none(src_cfg.get("discount_rate")), fin_or_none(src_cfg.get("periods_per_year"))
+    dr, ppy = _dr_ppy(src_cfg)
     h_orig, h_hor = src_cfg.get("holdout_origin"), int_or_none(src_cfg.get("holdout_horizon"))
     allow = src_cfg.get("allowed_realized_drivers")
     cea_m = _map(cea_summary)
@@ -1153,7 +1154,7 @@ def _build_repro_cfg(
         "holdout_origin": _json_safe_period(src_cfg.get("origin", 0) if h_orig is None else h_orig),
         "holdout_horizon": (int_or_none(src_cfg.get("horizon")) if h_hor is None else h_hor) or 1,
         "scenarios": scens_list, "baseline_scenario": _pick_baseline_scenario(src_cfg, cea_summary, scens_list),
-        "discount_rate": 0.03 if dr is None else dr, "periods_per_year": 1.0 if (ppy is None or ppy <= 0.0) else ppy,
+        "discount_rate": dr, "periods_per_year": ppy,
         "driver_mode": _s(src_cfg, "driver_mode") or "frozen_at_origin",
         "allowed_realized_drivers": list(allow) if isinstance(allow, list) else None,
         "scored_targets": list(src_cfg.get("scored_targets") or src_cfg.get("targets") or ()),
@@ -1223,17 +1224,18 @@ def assemble_dmb_export_bundle(ctx: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _check_reg(path, label):
+def _check_kind(path: Path, label: str, *, is_dir: bool = False) -> bool:
     _no_link(path, label)
     if not path.exists():
         return False
-    if not path.is_file():
-        raise SchemaError(f"Expected regular file for {label}: {path}")
+    ok, kind = (path.is_dir(), "directory") if is_dir else (path.is_file(), "regular file")
+    if not ok:
+        raise SchemaError(f"Expected {kind} for {label}: {path}")
     return True
 
 
 def _opt_load(path, label, loader, want_types, read_text_fn, *, published):
-    if not _check_reg(path, label):
+    if not _check_kind(path, label):
         return None
     try:
         raw = loader(read_text_fn(path))
@@ -1243,11 +1245,11 @@ def _opt_load(path, label, loader, want_types, read_text_fn, *, published):
         if not published:
             return None
         raise SchemaError(f"Invalid {label}: {exc}") from exc
-    if not isinstance(raw, want_types):
-        if not published or want_types == (Mapping,):
-            return None
+    if isinstance(raw, want_types):
+        return dict(raw) if want_types == (Mapping,) else raw
+    if published and want_types != (Mapping,):
         raise SchemaError(f"{label} has unexpected structure")
-    return dict(raw) if want_types == (Mapping,) else raw
+    return None
 
 
 def backfill_stage1_data_manifest(
@@ -1255,29 +1257,23 @@ def backfill_stage1_data_manifest(
 ) -> Path | None:
     """Backfill data_collected/manifest.json when absent on visible Stage-1 artifacts (symlink-safe, no vault)."""
     data_dir = Path(app) / "data_collected"
-    _no_link(data_dir, "data_collected")
-    if not data_dir.exists():
+    if not _check_kind(data_dir, "data_collected", is_dir=True):
         return None
-    if not data_dir.is_dir():
-        raise SchemaError(f"Expected directory for data_collected: {data_dir}")
     man_p = data_dir / "manifest.json"
-    if _check_reg(man_p, "data_collected/manifest.json"):
+    if _check_kind(man_p, "data_collected/manifest.json"):
         return None
 
     cands = [(data_dir / "observations.csv", "observations.csv", "Visible empirical observations series")]
     drv_dir = data_dir / "drivers"
-    _no_link(drv_dir, "data_collected/drivers")
-    if drv_dir.exists():
-        if not drv_dir.is_dir():
-            raise SchemaError(f"Expected directory for data_collected/drivers: {drv_dir}")
+    if _check_kind(drv_dir, "data_collected/drivers", is_dir=True):
         cands.extend((dp, f"drivers/{dp.name}", f"Exogenous driver series ({dp.stem})") for dp in sorted(drv_dir.glob("*.csv")))
     ev_p, src_p = data_dir / "literature_evidence.csv", data_dir / "sources.json"
     cands.append((ev_p, "literature_evidence.csv", "Structured literature evidence"))
     file_records = [
-        (rel, hashlib.sha256(p.read_bytes()).hexdigest(), desc)
-        for p, rel, desc in cands if _check_reg(p, f"data_collected/{rel}")
+        (rel, sha256_file(p), desc)
+        for p, rel, desc in cands if _check_kind(p, f"data_collected/{rel}")
     ]
-    has_src, has_ev = _check_reg(src_p, "data_collected/sources.json"), ev_p.is_file()
+    has_src, has_ev = _check_kind(src_p, "data_collected/sources.json"), ev_p.is_file()
     if not file_records or not (has_src or has_ev):
         return None
 
@@ -1316,7 +1312,7 @@ def read_visible_dmb_inputs(app: Path, manifest_p: Path, read_text_fn: Any, *, p
             data_dir / "literature_evidence.csv", "data_collected/literature_evidence.csv",
             csv_load, (list,), read_text_fn, published=False,
         ) or [],
-        "strata": sorted({st for r in obs_rows if (st := _s(r, "stratum"))}),
+        "strata": sorted(set(filter(None, (_s(r, "stratum") for r in obs_rows)))),
         "manifest_dict": _opt_load(manifest_p, "output/manifest.yaml", yaml.safe_load, (Mapping,), read_text_fn, published=published),
     }
 
@@ -1387,13 +1383,6 @@ def enrich_holdout_receipt_private(
     return {**dict(ho_rcpt), "holdout_report": {**dict(_map(ho_rcpt.get("holdout_report"))), "fit_rows": fit_rows}}
 
 
-def _even_pick_df(df: pd.DataFrame, max_n: int) -> pd.DataFrame:
-    reset = df.reset_index(drop=True)
-    if len(reset) <= max_n:
-        return reset
-    return reset.iloc[np.linspace(0, len(reset) - 1, max(1, int(max_n)), dtype=int)].reset_index(drop=True)
-
-
 def load_split_repro_draws(
     app_root: Path,
     manifest_p: Path,
@@ -1410,6 +1399,7 @@ def load_split_repro_draws(
     max_eval = max(1, int_or_none(spec_m.get("max_eval_draws")) or 64)
     max_ppc = max(1, int_or_none(spec_m.get("max_ppc_draws")) or 32)
     root = app_root.resolve()
+
     def _load_checked(n_draws: int, *, fold_key: str | None = None) -> pd.DataFrame:
         lbl = f"fold {fold_key!r} " if fold_key else ""
         try:
@@ -1423,12 +1413,12 @@ def load_split_repro_draws(
         return df
 
     eval_draws = _load_checked(max_eval)
-    train_draws = _even_pick_df(_load_checked(max(max_ppc, 8)), max_ppc)
+    train_draws = pick_evenly_spaced_draws(_load_checked(max(max_ppc, 8)), max_ppc)
     roll_rep = _map(_map(s2a_rcpt).get("rolling_report"))
     eff_fold = _s(spec_m, "fold_key") or _s(roll_rep, "fold_key") or "rolling"
     hyps = manifest.active_hypotheses
     if eff_fold and hyps and all(eff_fold in h.fold_posteriors for h in hyps):
-        roll_draws = _even_pick_df(_load_checked(max(max_ppc, 8), fold_key=eff_fold), max_ppc)
+        roll_draws = pick_evenly_spaced_draws(_load_checked(max(max_ppc, 8), fold_key=eff_fold), max_ppc)
     else:
         roll_draws = train_draws
     return {"eval": eval_draws, "train": train_draws, "rolling": roll_draws}
@@ -1444,10 +1434,12 @@ def _check_no_symlinks_under(root: Path, label: str) -> None:
 
 
 def _rm_repro_tmp(path: Path) -> None:
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
+    if path.is_symlink():
         path.unlink()
     elif path.is_dir():
         shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
 
 
 def stage_repro_dir_atomic(
