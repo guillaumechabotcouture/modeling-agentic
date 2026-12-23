@@ -14,7 +14,7 @@ from typing import Any, Literal, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from v3.error_codes import CheckState, FailureCode, Violation
+from v3.error_codes import CheckState, FailureCode, Violation, fail_v
 from v3.schema import ManifestV2, SchemaError
 
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
@@ -346,11 +346,20 @@ def before_period(origin: Any, min_p: Any) -> bool:
     return bool((ov[1] if ok.startswith("iso:") else ov) < (pv[1] if pk.startswith("iso:") else pv))
 
 
-def resolve_obs_target_cols(manifest: ManifestV2, obs_df: pd.DataFrame, scored_targets: Sequence[str] = ()) -> list[str]:
-    """Resolve scored observation columns matching host runner semantics."""
+def resolve_obs_target_cols(
+    manifest: ManifestV2,
+    obs_df: pd.DataFrame,
+    scored_targets: Sequence[str] = (),
+    *,
+    prefer_observable: bool = False,
+) -> list[str]:
+    """Resolve scored observation columns matching host runner or training PPC semantics."""
     if scored_targets:
         return list(scored_targets)
-    obs_data = [c for c in obs_df.columns if c not in _OBS_KEY_COLS]
+    if prefer_observable:
+        obs_data = [t.target_id for t in manifest.targets if t.kind == "observable" and t.target_id in obs_df.columns]
+    else:
+        obs_data = [c for c in obs_df.columns if c not in _OBS_KEY_COLS]
     return obs_data or [t.target_id for t in manifest.targets if t.target_id in obs_df.columns]
 
 
@@ -362,13 +371,47 @@ def resolve_train_ppc_window(obs_df: pd.DataFrame, origin: Any = None, horizon: 
     return infer_pre_period(obs_p), period_span(obs_p)
 
 
+def period_cmp_key(val: Any) -> tuple[str, Any]:
+    """Parse period value into comparable `(kind, cmp_key)`, raising SchemaError if invalid."""
+    try:
+        kind, key = parse_period_key(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SchemaError(f"Invalid period: {val!r}") from exc
+    return (kind, _cmp_key(kind, key))
+
+
 def safe_period_cmp(val: Any) -> tuple[str, Any] | None:
     """Return comparable `(kind, cmp_key)` tuple or None for invalid/overflowing periods."""
     try:
-        kind, key = parse_period_key(val)
-        return (kind, key[1] if kind.startswith("iso:") else key)
-    except (SchemaError, TypeError, ValueError, OverflowError):
+        return period_cmp_key(val)
+    except SchemaError:
         return None
+
+
+def check_finite_numeric_cols(
+    df: pd.DataFrame,
+    cols: Sequence[str],
+    split: str,
+    *,
+    nan_msg: str = "NaN/Inf output",
+) -> list[Violation]:
+    """Validate that each listed column in `df` is non-bool numeric and finite."""
+    viols: list[Violation] = []
+    for col in cols:
+        if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "non-numeric column"))
+            continue
+        if not np.isfinite(df[col].to_numpy(dtype=float)).all():
+            viols.append(fail_v(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", nan_msg))
+    return viols
+
+
+def pick_evenly_spaced_draws(draws: pd.DataFrame, max_n: int) -> pd.DataFrame:
+    """Deterministically subsample up to `max_n` evenly spaced rows with a fresh RangeIndex."""
+    reset = draws.reset_index(drop=True)
+    if len(reset) <= max_n:
+        return reset
+    return reset.iloc[np.linspace(0, len(reset) - 1, max(1, int(max_n)), dtype=int)].reset_index(drop=True)
 
 
 def check_period_column(df: pd.DataFrame, pcol: str, subj: str) -> list[Violation]:

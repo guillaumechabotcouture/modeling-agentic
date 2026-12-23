@@ -23,14 +23,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from v3.decide import StudyDecision
-from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, StudyVerdict, Violation
+from v3.decide import decision_from_dict, decision_to_dict
+from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation, viol_from_dict, viol_to_dict
 from v3.eval_protocol import ProbeOverrides
 from v3.host_data import HostData
 from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, parse_cleanroom_response_json
 from v3.posterior_audit import audit_posterior_artifact, audit_posterior_with_stats
 from v3.posterior_io import load_netcdf_bundle, load_npz_bundle
-from v3.schema import HypothesisRef, ManifestV2, ReviewFinding, SchemaError
+from v3.schema import HypothesisRef, ManifestV2, SchemaError
 
 __all__ = [
     "CleanroomError",
@@ -352,49 +352,6 @@ def write_text_atomic(path: Path, text: str) -> None:
 def write_json_atomic(path: Path, payload: Any) -> None:
     """Atomically write sorted pretty JSON."""
     write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def viol_to_dict(v: Violation) -> dict[str, Any]:
-    """Serialize a Violation to a JSON-safe dict."""
-    obs = float(v.observed) if (v.observed is not None and math.isfinite(float(v.observed))) else None
-    lim = float(v.limit) if (v.limit is not None and math.isfinite(float(v.limit))) else None
-    return {
-        "code": v.code.value, "state": v.state.value, "subject": v.subject,
-        "observed": obs, "limit": lim, "affected_claims": list(v.affected_claims), "detail": v.detail,
-    }
-
-
-def viol_from_dict(raw: Mapping[str, Any]) -> Violation:
-    """Deserialize a Violation from a JSON dict."""
-    return Violation(
-        FailureCode(str(raw["code"])), CheckState(str(raw["state"])), str(raw["subject"]),
-        raw.get("observed"), raw.get("limit"), tuple(str(x) for x in raw.get("affected_claims", ())),
-        str(raw.get("detail", "")),
-    )
-
-
-def decision_to_dict(dec: StudyDecision) -> dict[str, Any]:
-    """Serialize a StudyDecision to a JSON-safe dict."""
-    return {
-        "verdict": dec.verdict.value, "stage2a_unlock_allowed": bool(dec.stage2a_unlock_allowed),
-        "claim_tiers": {k: v.value for k, v in dec.claim_tiers.items()},
-        "blocking_violations": [viol_to_dict(v) for v in dec.blocking_violations],
-        "restricting_violations": [viol_to_dict(v) for v in dec.restricting_violations],
-        "open_pivotal_findings": [f.to_dict() for f in dec.open_pivotal_findings],
-        "reasons": list(dec.reasons),
-    }
-
-
-def decision_from_dict(raw: Mapping[str, Any]) -> StudyDecision:
-    """Deserialize a StudyDecision from a JSON dict."""
-    return StudyDecision(
-        StudyVerdict(str(raw["verdict"])), bool(raw["stage2a_unlock_allowed"]),
-        {str(k): ClaimTier(str(v)) for k, v in dict(raw.get("claim_tiers", {})).items()},
-        tuple(viol_from_dict(v) for v in raw.get("blocking_violations", ())),
-        tuple(viol_from_dict(v) for v in raw.get("restricting_violations", ())),
-        tuple(ReviewFinding.from_dict(f) for f in raw.get("open_pivotal_findings", ())),
-        tuple(str(r) for r in raw.get("reasons", ())),
-    )
 
 
 def _safe_inside(app_root: Path, raw_path: str | Path, label: str) -> Path:

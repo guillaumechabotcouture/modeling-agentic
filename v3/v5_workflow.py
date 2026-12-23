@@ -7,7 +7,6 @@ repair/closure, host-only sealed holdout evaluation, and host-rendered outputs. 
 from __future__ import annotations
 
 import dataclasses
-import math
 import shutil
 import threading
 import time
@@ -196,36 +195,34 @@ def _write_host_decision(app_dir, decision, committed_digest, final_state, *, re
     return _write_json(Path(app_dir) / "output" / "host_decision.json", payload)
 
 
+def _replace_fields(cfg: Any, candidates: Mapping[str, Any]) -> Any:
+    fnames = {f.name for f in dataclasses.fields(cfg)}
+    updates = {k: v for k, v in candidates.items() if k in fnames}
+    return dataclasses.replace(cfg, **updates) if updates else cfg
+
+
 def _with_stage2a_opts(cfg, vault_dir, state_dir, self_abstain, holdout_csv=None, app_dir=None):
     if not dataclasses.is_dataclass(cfg):
         return cfg
     from v3.lib.v5_audit_helpers import build_stage2a_forbidden_roots
 
-    fnames, updates = {f.name for f in dataclasses.fields(cfg)}, {}
     forb, r_forb = build_stage2a_forbidden_roots(
         tuple(getattr(cfg, "forbidden_roots", ()) or ()),
         tuple(getattr(cfg, "rolling_forbidden_roots", ()) or ()),
         vault_dir=vault_dir, state_dir=state_dir, holdout_csv=holdout_csv, app_dir=app_dir,
     )
-    if "forbidden_roots" in fnames:
-        updates["forbidden_roots"] = forb
-    if "rolling_forbidden_roots" in fnames:
-        updates["rolling_forbidden_roots"] = r_forb
-    if "self_abstain" in fnames and self_abstain:
-        updates["self_abstain"] = True
-    return dataclasses.replace(cfg, **updates) if updates else cfg
+    cands = {"forbidden_roots": forb, "rolling_forbidden_roots": r_forb, **({"self_abstain": True} if self_abstain else {})}
+    return _replace_fields(cfg, cands)
 
 
 def _update_holdout_config(cfg, ledger, has_cross_family, *, s2a_receipt, committed_digest):
     if not dataclasses.is_dataclass(cfg):
         raise TypeError(f"holdout_config must be a dataclass, got {type(cfg).__name__}")
-    fnames = {f.name for f in dataclasses.fields(cfg)}
-    updates = {"review_ledger": ledger, "has_cross_family_review": has_cross_family}
-    if "stage2a_receipt" in fnames:
-        updates["stage2a_receipt"] = s2a_receipt
-    if "expected_digest" in fnames and committed_digest:
-        updates["expected_digest"] = committed_digest
-    return dataclasses.replace(cfg, **updates)
+    cands = {
+        "review_ledger": ledger, "has_cross_family_review": has_cross_family,
+        "stage2a_receipt": s2a_receipt, **({"expected_digest": committed_digest} if committed_digest else {}),
+    }
+    return _replace_fields(cfg, cands)
 
 
 def _has_self_abstain(receipt, build_meta):
@@ -282,6 +279,9 @@ class V5Workflow:
     def _record(self, state: WorkflowState) -> None:
         self._transitions.append(state.value)
 
+    def _write_s2a(self, rel: str | Path, rcpt: Any) -> Path:
+        return _write_json(self._cfg.state_dir / rel, _receipt_to_dict(rcpt) or {})
+
     def _eval_stage2a(self, work_dir: Path, meta: Mapping[str, Any] | None) -> Any:
         abstained = isinstance(meta, Mapping) and bool(meta.get("self_abstain", False))
         h_csv = _get_field(self._cfg.holdout_config, "holdout_csv_path")
@@ -310,49 +310,42 @@ class V5Workflow:
             q_map[branch_id] = prev and isinstance(meta, Mapping) and meta.get("reap_quiesced") is True
         return meta
 
+    def _build_and_eval_step(self, branch_id, work_dir, prompt, tag, record_transitions, cancel_event, q_map):
+        if record_transitions:
+            self._record(WorkflowState.STAGE2A_BUILD)
+        meta = self._call_tracked(branch_id, prompt, work_dir, tag, cancel_event, q_map)
+        if _is_cancelled(cancel_event):
+            return None, None
+        if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
+            raise RuntimeError(f"Branch {branch_id} ({tag}) failed process quiescence verification")
+        if record_transitions:
+            self._record(WorkflowState.HOST_STAGE2A_EVAL)
+        return meta, self._eval_stage2a(work_dir, meta)
+
     def _run_single_branch(self, branch_id: str, work_dir: Path, *, record_transitions: bool, cancel_event=None, q_map=None):
         if _is_cancelled(cancel_event):
             return None
-        if record_transitions:
-            self._record(WorkflowState.STAGE2A_BUILD)
-        meta = self._call_tracked(
-            branch_id, _compose_build_prompt(work_dir, branch_id, self._cfg.branch_deadline_s),
-            work_dir, branch_id, cancel_event, q_map,
+        meta, receipt = self._build_and_eval_step(
+            branch_id, work_dir, _compose_build_prompt(work_dir, branch_id, self._cfg.branch_deadline_s),
+            branch_id, record_transitions, cancel_event, q_map,
         )
-        if _is_cancelled(cancel_event):
+        if receipt is None:
             return None
-        if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
-            raise RuntimeError(f"Branch {branch_id} failed process quiescence verification")
-        if record_transitions:
-            self._record(WorkflowState.HOST_STAGE2A_EVAL)
-        receipt = self._eval_stage2a(work_dir, meta)
-
         for r_idx in range(1, self._cfg.max_repair_rounds + 1):
-            if _is_cancelled(cancel_event):
-                return None
-            if receipt.decision.stage2a_unlock_allowed or _has_self_abstain(receipt, meta):
+            if _is_cancelled(cancel_event) or receipt.decision.stage2a_unlock_allowed or _has_self_abstain(receipt, meta):
                 break
             prev_sig = _progress_signature(receipt)
-            if record_transitions:
-                self._record(WorkflowState.STAGE2A_BUILD)
-            meta = self._call_tracked(
-                branch_id, _compose_repair_prompt(work_dir, r_idx, receipt),
-                work_dir, f"{branch_id}:repair_{r_idx}", cancel_event, q_map,
+            meta, receipt = self._build_and_eval_step(
+                branch_id, work_dir, _compose_repair_prompt(work_dir, r_idx, receipt),
+                f"{branch_id}:repair_{r_idx}", record_transitions, cancel_event, q_map,
             )
-            if _is_cancelled(cancel_event):
+            if receipt is None:
                 return None
-            if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
-                raise RuntimeError(f"Branch {branch_id} repair {r_idx} failed process quiescence verification")
-            if record_transitions:
-                self._record(WorkflowState.HOST_STAGE2A_EVAL)
-            receipt = self._eval_stage2a(work_dir, meta)
-            if receipt.decision.stage2a_unlock_allowed or _has_self_abstain(receipt, meta):
-                break
             if _progress_signature(receipt) == prev_sig:
                 break
         if _is_cancelled(cancel_event):
             return None
-        _write_json(self._cfg.state_dir / "branches" / branch_id / "stage2a_receipt.json", _receipt_to_dict(receipt) or {})
+        self._write_s2a(Path("branches") / branch_id / "stage2a_receipt.json", receipt)
         return BranchCandidateResult(branch_id, work_dir, receipt, _compute_rank_key(receipt))
 
     @staticmethod
@@ -432,7 +425,7 @@ class V5Workflow:
         )
         cands, s_ids = [], set()
         for bid, snap_dir, rcpt in rescued:
-            _write_json(self._cfg.state_dir / "branches" / bid / "stage2a_receipt.json", _receipt_to_dict(rcpt) or {})
+            self._write_s2a(Path("branches") / bid / "stage2a_receipt.json", rcpt)
             cands.append(BranchCandidateResult(bid, snap_dir, rcpt, _compute_rank_key(rcpt)))
             s_ids.add(bid)
         return cands, remaining, s_ids
@@ -446,23 +439,13 @@ class V5Workflow:
         summary.extend({"branch_id": b, "rank_key": None, "unlock_allowed": False, "status": st} for b, st in failed)
         return summary
 
-    def _run_stage2a_stage(self) -> tuple[BranchCandidateResult, list[dict[str, Any]]]:
-        k_branches = self._cfg.parallel_branches
-        if k_branches == 1 and self._cfg.branch_deadline_s is None:
-            cand = self._run_single_branch("branch_0", self._cfg.app_dir, record_transitions=True)
-            if cand is None:
-                raise RuntimeError("Single Stage-2a branch cancelled unexpectedly")
-            if cand.receipt.decision.stage2a_unlock_allowed:
-                snapshot_repair_support(self._cfg.app_dir, self._cfg.state_dir, cand.receipt.committed_digest)
-            return cand, [self._branch_summary_row(cand)]
-
+    def _run_parallel_stage2a(self, k_branches):
         self._record(WorkflowState.STAGE2A_BUILD)
         branch_specs = [(f"branch_{i}", self._cfg.state_dir / "branches" / f"branch_{i}") for i in range(k_branches)]
         for _, bdir in branch_specs:
             clone_for_branch(self._cfg.app_dir, bdir, self._cfg.state_dir)
-
         candidates, timed_out, term_tmo, errors = self._collect_parallel_branches(branch_specs)
-        salvaged_ids: set[str] = set()
+        salvaged_ids = set()
         if timed_out and not any(c.receipt.decision.stage2a_unlock_allowed for c in candidates):
             s_cands, timed_out, salvaged_ids = self._try_salvage_timed_out(branch_specs, timed_out, term_tmo)
             candidates.extend(s_cands)
@@ -479,6 +462,17 @@ class V5Workflow:
             src_sup = self._cfg.state_dir / "branches" / winner.branch_id
             snapshot_repair_support(src_sup if src_sup.is_dir() else winner.work_dir, self._cfg.state_dir, winner.receipt.committed_digest)
         return winner, summary
+
+    def _run_stage2a_stage(self) -> tuple[BranchCandidateResult, list[dict[str, Any]]]:
+        k_branches = self._cfg.parallel_branches
+        if k_branches == 1 and self._cfg.branch_deadline_s is None:
+            cand = self._run_single_branch("branch_0", self._cfg.app_dir, record_transitions=True)
+            if cand is None:
+                raise RuntimeError("Single Stage-2a branch cancelled unexpectedly")
+            if cand.receipt.decision.stage2a_unlock_allowed:
+                snapshot_repair_support(self._cfg.app_dir, self._cfg.state_dir, cand.receipt.committed_digest)
+            return cand, [self._branch_summary_row(cand)]
+        return self._run_parallel_stage2a(k_branches)
 
     @staticmethod
     def _branch_summary_row(cand: BranchCandidateResult) -> dict[str, Any]:
@@ -524,7 +518,7 @@ class V5Workflow:
         keep_bak = False
         try:
             self._promote_and_verify(repair_dir, digest_b)
-            _write_json(self._cfg.state_dir / "stage2a_receipt.json", _receipt_to_dict(receipt_b) or {})
+            self._write_s2a("stage2a_receipt.json", receipt_b)
             _write_json(self._cfg.state_dir / "review_ledger.json", merged.to_dict())
             snapshot_repair_support(repair_dir, self._cfg.state_dir, digest_b)
             return receipt_b, digest_b, merged, {"round": r_idx, "promoted": True, "new_digest": digest_b}
@@ -543,7 +537,7 @@ class V5Workflow:
         self, r_idx: int, repair_dir: Path, digests: tuple[str, str], cur_ledger: ReviewLedger, receipt_b: Any
     ) -> tuple[ReviewLedger | None, str | None]:
         cur_digest, digest_b = digests
-        s2a_b_path = _write_json(self._cfg.state_dir / f"stage2a_receipt_repair_{r_idx}.json", _receipt_to_dict(receipt_b) or {})
+        s2a_b_path = self._write_s2a(f"stage2a_receipt_repair_{r_idx}.json", receipt_b)
         claim_ids = tuple(_get_field(self._cfg.holdout_config, "claim_ids", ()) or ())
         cl_prompt = _compose_critic_closure_prompt(
             repair_dir, (cur_digest, digest_b), s2a_b_path, cur_ledger.open_findings(cur_digest), claim_ids
@@ -559,14 +553,11 @@ class V5Workflow:
         except Exception as exc:
             return None, f"closure_error: {_short_err(exc)}"
 
-    def _run_one_critic_repair(
-        self,
-        r_idx: int,
-        cur_receipt: Any,
-        cur_digest: str,
-        cur_ledger: ReviewLedger,
-        repairable: Sequence[ReviewFinding],
-    ) -> tuple[Any | None, str | None, ReviewLedger | None, dict[str, Any]]:
+    @staticmethod
+    def _repair_fail(r_idx, reason, **extra):
+        return None, None, None, {"round": r_idx, "promoted": False, "reason": reason, **extra}
+
+    def _run_critic_repair_build(self, r_idx, cur_digest, repairable):
         repair_dir = self._cfg.state_dir / f"critic_repair_{r_idx}"
         clone_for_branch(
             self._cfg.app_dir, repair_dir, self._cfg.state_dir, exclude_roots=("scripts", "calib", "analysis")
@@ -582,20 +573,31 @@ class V5Workflow:
             )
             if timed_out:
                 why = "critic_repair_deadline" if terminated else "critic_repair_unterminated"
-                return None, None, None, {"round": r_idx, "promoted": False, "reason": why, "terminated": terminated}
-            receipt_b = self._eval_stage2a(repair_dir, meta)
+                return self._repair_fail(r_idx, why, terminated=terminated)
+            return repair_dir, self._eval_stage2a(repair_dir, meta)
         except Exception as exc:
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": f"builder_or_eval_error: {_short_err(exc)}"}
+            return self._repair_fail(r_idx, f"builder_or_eval_error: {_short_err(exc)}")
+
+    def _run_one_critic_repair(
+        self,
+        r_idx: int,
+        cur_receipt: Any,
+        cur_digest: str,
+        cur_ledger: ReviewLedger,
+        repairable: Sequence[ReviewFinding],
+    ) -> tuple[Any | None, str | None, ReviewLedger | None, dict[str, Any]]:
+        built = self._run_critic_repair_build(r_idx, cur_digest, repairable)
+        if len(built) == 4:
+            return built
+        repair_dir, receipt_b = built
         digest_b = str(getattr(receipt_b, "committed_digest", ""))
         if not receipt_b.decision.stage2a_unlock_allowed or not digest_b or digest_b == cur_digest:
-            why = "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged"
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": why}
-        reg_why = _critic_repair_regressed(cur_receipt, receipt_b)
-        if reg_why is not None:
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": reg_why}
+            return self._repair_fail(r_idx, "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged")
+        if (reg_why := _critic_repair_regressed(cur_receipt, receipt_b)) is not None:
+            return self._repair_fail(r_idx, reg_why)
         merged, err_reason = self._run_repair_closure(r_idx, repair_dir, (cur_digest, digest_b), cur_ledger, receipt_b)
         if merged is None:
-            return None, None, None, {"round": r_idx, "promoted": False, "reason": err_reason or "closure_error"}
+            return self._repair_fail(r_idx, err_reason or "closure_error")
         return self._commit_repair_tx(r_idx, repair_dir, receipt_b, digest_b, merged)
 
     def _maybe_run_critic_repair(
@@ -750,7 +752,7 @@ class V5Workflow:
             return self._finalize_blocked(winner, branch_summary, committed_digest)
 
         self._record(WorkflowState.COMMITTED)
-        s2a_path = _write_json(self._cfg.state_dir / "stage2a_receipt.json", _receipt_to_dict(s2a_receipt) or {})
+        s2a_path = self._write_s2a("stage2a_receipt.json", s2a_receipt)
         ledger, has_cf, critic_err = self._run_critic_stage(committed_digest, s2a_path)
         s2a_receipt, committed_digest, ledger, repair_info = self._maybe_run_critic_repair(
             s2a_receipt, committed_digest, ledger, has_cf

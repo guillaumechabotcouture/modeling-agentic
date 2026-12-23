@@ -19,7 +19,6 @@ Layer-5 `v3.v5_workflow`. Imports ONLY stdlib, pandas, Layer-0/1 modules. Zero d
 """
 from __future__ import annotations
 
-import hashlib
 import inspect
 import json
 import math
@@ -37,6 +36,8 @@ from typing import Any, Callable, Mapping, Sequence
 import pandas as pd
 import yaml
 
+from v3._contract_utils import sha256_file as _sha256_file
+from v3.error_codes import fin_float
 from v3.host_data import parse_period_key, period_le
 from v3.lib.sprint_evaluator import (
     EvaluatorDecision,
@@ -77,27 +78,17 @@ def _gfield(obj: Any, key: str, default: Any = None) -> Any:
 def _extract_wape_local(report: Any, *, conservative: bool = False) -> float | None:
     if not isinstance(report, Mapping):
         return None
-    keys = ("equal_group_wape", "pooled_wape", "wape")
-    vals = []
-    for k in keys:
-        v = report.get(k)
-        if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)):
-            vals.append(float(v))
+    vals = [
+        fv for k in ("equal_group_wape", "pooled_wape", "wape")
+        if (fv := fin_float(report.get(k), allow_str=False)) is not None
+    ]
     if not vals:
         return None
-    if conservative:
-        return max(vals[:2]) if len(vals) >= 2 else vals[0]
-    return vals[0]
+    return max(vals[:2]) if (conservative and len(vals) >= 2) else vals[0]
 
 
 def _extract_finite(report: Any, key: str) -> float | None:
-    if not isinstance(report, Mapping):
-        return None
-    v = report.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    fv = float(v)
-    return fv if math.isfinite(fv) else None
+    return fin_float(report.get(key), allow_str=False) if isinstance(report, Mapping) else None
 
 
 def tight_rhat_rank(receipt: Any) -> int:
@@ -110,10 +101,8 @@ def tight_rhat_rank(receipt: Any) -> int:
     mr = ps.get("max_rhat")
     if mr is None:
         return 1
-    if isinstance(mr, bool) or not isinstance(mr, (int, float)):
-        return 2
-    fv = float(mr)
-    return 0 if (math.isfinite(fv) and fv <= 1.05) else 2
+    fv = fin_float(mr, allow_str=False)
+    return 0 if (fv is not None and fv <= 1.05) else 2
 
 
 def compute_v5_rank_key(receipt: Any) -> tuple[int, int, int, int, int, float]:
@@ -254,29 +243,28 @@ def sprint_proper_score(receipt: Any, *, prefer_rolling: bool = False) -> tuple[
 # ---------------------------------------------------------------------------
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _is_regular_inside(root: Path, path: Path) -> bool:
-    """Verify `path` and every ancestor beneath `root` has no symlinks and ends in a regular file."""
+def _resolve_safe_inside(root: Path, path: Path) -> tuple[Path, Path] | None:
+    root_res = root.resolve()
     try:
-        root_res = root.resolve()
         rel = Path(os.path.normpath(str(path))).relative_to(Path(os.path.normpath(str(root_res))))
     except ValueError:
         try:
             rel = path.relative_to(root)
         except ValueError:
-            return False
+            return None
     cur = root_res
     for part in rel.parts:
         cur = cur / part
         if cur.is_symlink():
-            return False
+            return None
+    return root_res, cur
+
+
+def _is_regular_inside(root: Path, path: Path) -> bool:
+    """Verify `path` and every ancestor beneath `root` has no symlinks and ends in a regular file."""
+    if (res := _resolve_safe_inside(root, path)) is None:
+        return False
+    root_res, cur = res
     try:
         st = os.lstat(cur)
     except OSError:
@@ -285,57 +273,43 @@ def _is_regular_inside(root: Path, path: Path) -> bool:
 
 
 def _is_safe_dir_inside(root: Path, path: Path) -> bool:
-    root_res = root.resolve()
-    try:
-        rel = Path(os.path.normpath(str(path))).relative_to(Path(os.path.normpath(str(root_res))))
-    except ValueError:
-        try:
-            rel = path.relative_to(root)
-        except ValueError:
-            return False
-    cur = root_res
-    for part in rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return False
+    if (res := _resolve_safe_inside(root, path)) is None:
+        return False
+    root_res, cur = res
     return cur.is_dir() and cur.resolve().is_relative_to(root_res)
+
+
+def _atomic_write_with(dst: Path, write_fn: Callable[[Any], None]) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".v53tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "wb") as wfh:
+            write_fn(wfh)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _atomic_copy_regular(src: Path, dst: Path) -> None:
     st = os.lstat(src)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise SchemaError(f"Refusing non-regular or symlink file: {src}")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".v53tmp", dir=str(dst.parent))
-    try:
-        with src.open("rb") as rfh, os.fdopen(fd, "wb") as wfh:
+
+    def _copy(wfh: Any) -> None:
+        with src.open("rb") as rfh:
             shutil.copyfileobj(rfh, wfh)
-            wfh.flush()
-            os.fsync(wfh.fileno())
-        os.replace(tmp_name, dst)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+
+    _atomic_write_with(dst, _copy)
 
 
 def _atomic_write_bytes(dst: Path, data: bytes) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".v53tmp", dir=str(dst.parent))
-    try:
-        with os.fdopen(fd, "wb") as wfh:
-            wfh.write(data)
-            wfh.flush()
-            os.fsync(wfh.fileno())
-        os.replace(tmp_name, dst)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _atomic_write_with(dst, lambda wfh: wfh.write(data))
 
 
 def _copy_tree_strict(src: Path, dst: Path, *, root_bound: Path) -> None:
@@ -1043,6 +1017,10 @@ def _call_builder_bounded(
     return res, timed_out_flag[0]
 
 
+def _score_regressed(pre_s: float, post_s: float, mult: float) -> bool:
+    return math.isfinite(pre_s) and (not math.isfinite(post_s) or post_s > max(mult * pre_s, pre_s + 1e-6))
+
+
 def _check_finalize_acceptance(
     r_pre: Any,
     r_post: Any,
@@ -1067,9 +1045,7 @@ def _check_finalize_acceptance(
         return "finalize_added_restricting_violations"
     pre_tr_rank = sprint_proper_score(r_pre, prefer_rolling=False)
     post_tr_rank = sprint_proper_score(r_post, prefer_rolling=False)
-    if math.isfinite(pre_tr_rank[3]) and (
-        not math.isfinite(post_tr_rank[3]) or post_tr_rank[3] > max(1.35 * pre_tr_rank[3], pre_tr_rank[3] + 1e-6)
-    ):
+    if _score_regressed(pre_tr_rank[3], post_tr_rank[3], 1.35):
         return f"finalize_train_score_regression:{pre_tr_rank[3]}->{post_tr_rank[3]}"
     pre_r = _gfield(r_pre, "rolling_report")
     if isinstance(pre_r, Mapping) and (
@@ -1078,11 +1054,48 @@ def _check_finalize_acceptance(
         reg = critic_repair_regressed(r_pre, r_post)
         if reg is not None:
             return f"finalize_{reg}"
-        if math.isfinite(pre_roll_rank[3]) and (
-            not math.isfinite(post_roll_rank[3]) or post_roll_rank[3] > max(1.15 * pre_roll_rank[3], pre_roll_rank[3] + 1e-6)
-        ):
+        if _score_regressed(pre_roll_rank[3], post_roll_rank[3], 1.15):
             return f"finalize_rolling_score_regression:{pre_roll_rank[3]}->{post_roll_rank[3]}"
     return None
+
+
+def _budget_exhausted(s_idx: int, max_sprints: int, rem_s: float | None, reserve_s: float, rem_usd: float | None) -> bool:
+    return (
+        s_idx >= max_sprints
+        or (rem_s is not None and rem_s <= reserve_s)
+        or (rem_usd is not None and rem_usd <= 0.0)
+    )
+
+
+def _run_bounded_step(
+    base_builder_fn: Callable[..., Mapping[str, Any]],
+    prompt: str,
+    wd: Path,
+    step_tag: str,
+    cancel_event: threading.Event | None,
+    step_cap: float | None,
+    rem_usd: float | None,
+) -> tuple[dict[str, Any], bool, str | None]:
+    step_timed_out = False
+    step_exc_err: str | None = None
+    try:
+        step_res, step_timed_out = _call_builder_bounded(
+            base_builder_fn, prompt, wd, step_tag, cancel_event, step_cap, max_budget_usd=rem_usd,
+        )
+    except Exception as exc:
+        if getattr(exc, "read_only_mutation", False) or type(exc).__name__ == "ReadOnlyMutationError":
+            raise
+        if cancel_event is not None and cancel_event.is_set():
+            raise
+        step_exc_err = f"{type(exc).__name__}: {str(exc)[:140]}"
+        # Fail-closed default: unknown exception quiescence MUST be False (Codex P1-3)
+        step_res = {
+            "rc": 1,
+            "error": step_exc_err,
+            "cost_usd": _extract_step_cost(exc),
+            "reap_quiesced": getattr(exc, "reap_quiesced", False) is True,
+        }
+    return step_res, step_timed_out, step_exc_err
 
 
 def wrap_sprint_builder(
@@ -1184,27 +1197,9 @@ def wrap_sprint_builder(
                     s_idx, phase="explore", quickstart_rel=qs_rel, dossier_rel=dossier_rel,
                     directives=directives, pivoted=pivoted_prev, lens=lens_s, step_cap_s=step_cap,
                 )
-                step_tag = f"{tag}__s{s_idx}"
-                step_timed_out = False
-                step_exc_err: str | None = None
-                try:
-                    step_res, step_timed_out = _call_builder_bounded(
-                        base_builder_fn, f"{prompt}\n\n{add}", wd, step_tag, cancel_event, step_cap,
-                        max_budget_usd=rem_usd_pre,
-                    )
-                except Exception as exc:
-                    if getattr(exc, "read_only_mutation", False) or type(exc).__name__ == "ReadOnlyMutationError":
-                        raise
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise
-                    step_exc_err = f"{type(exc).__name__}: {str(exc)[:140]}"
-                    # Fail-closed default: unknown exception quiescence MUST be False (Codex P1-3)
-                    step_res = {
-                        "rc": 1,
-                        "error": step_exc_err,
-                        "cost_usd": _extract_step_cost(exc),
-                        "reap_quiesced": getattr(exc, "reap_quiesced", False) is True,
-                    }
+                step_res, step_timed_out, step_exc_err = _run_bounded_step(
+                    base_builder_fn, f"{prompt}\n\n{add}", wd, f"{tag}__s{s_idx}", cancel_event, step_cap, rem_usd_pre,
+                )
                 cum_cost += _extract_step_cost(step_res)
                 last_res = step_res
                 step_q = step_res.get("reap_quiesced") is True
@@ -1240,12 +1235,7 @@ def wrap_sprint_builder(
                             stagnation_streak = 0
                         else:
                             stagnation_streak += 1
-                        rem_after, rem_usd_a = rem_s_fn(), rem_usd_fn()
-                        budget_done = (
-                            s_idx >= max_sprints
-                            or (rem_after is not None and rem_after <= reserve_s)
-                            or (rem_usd_a is not None and rem_usd_a <= 0.0)
-                        )
+                        budget_done = _budget_exhausted(s_idx, max_sprints, rem_s_fn(), reserve_s, rem_usd_fn())
                         act_s = "STOP" if budget_done else "CONTINUE"
                         history.append(_sprint_hist_row(
                             s_idx, ev, improved, (act_s, reason_s, "fuse", f"{reason_s}_salvaged"),
@@ -1268,12 +1258,7 @@ def wrap_sprint_builder(
                         "action": "PIVOT_FRESH" if pivots_used < 2 else "STOP",
                         "raw_action": reason_s, "eval_source": "fuse", "rationale": reason_s,
                     })
-                    rem_after, rem_usd_a = rem_s_fn(), rem_usd_fn()
-                    if (
-                        s_idx >= max_sprints
-                        or (rem_after is not None and rem_after <= reserve_s)
-                        or (rem_usd_a is not None and rem_usd_a <= 0.0)
-                    ):
+                    if _budget_exhausted(s_idx, max_sprints, rem_s_fn(), reserve_s, rem_usd_fn()):
                         break
                     if pivots_used < 2:
                         pivots_used += 1
@@ -1324,11 +1309,7 @@ def wrap_sprint_builder(
                     untrusted_notes=notes_txt,
                 )
                 # Enforce hard budget/sprint/deadline fuses BEFORE paying for an LLM evaluator call!
-                pre_budget_out = (
-                    s_idx >= max_sprints
-                    or (rem_s is not None and rem_s <= reserve_s)
-                    or (rem_usd is not None and rem_usd <= 0.0)
-                )
+                pre_budget_out = _budget_exhausted(s_idx, max_sprints, rem_s, reserve_s, rem_usd)
                 use_llm = evaluator_llm_fn if (config.evaluator_mode == "llm" and not pre_budget_out) else None
                 eval_log = sprint_state / f"evaluator_s{s_idx}.jsonl"
                 raw_dec = evaluate_sprint_progress(
@@ -1416,25 +1397,9 @@ def wrap_sprint_builder(
                     len(history) + 1, phase="finalize_rolling", quickstart_rel=qs_rel,
                     dossier_rel=dossier_rel, directives=(), pivoted=False, step_cap_s=fin_cap,
                 )
-                fin_err: str | None = None
-                fin_tmo = False
-                try:
-                    fin_res, fin_tmo = _call_builder_bounded(
-                        base_builder_fn, f"{prompt}\n\n{add_fin}", wd, f"{tag}__finalize", cancel_event, fin_cap,
-                        max_budget_usd=rem_usd,
-                    )
-                except Exception as exc:
-                    if getattr(exc, "read_only_mutation", False) or type(exc).__name__ == "ReadOnlyMutationError":
-                        raise
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise
-                    fin_err = f"{type(exc).__name__}: {str(exc)[:140]}"
-                    fin_res = {
-                        "rc": 1,
-                        "error": fin_err,
-                        "cost_usd": _extract_step_cost(exc),
-                        "reap_quiesced": getattr(exc, "reap_quiesced", False) is True,
-                    }
+                fin_res, fin_tmo, fin_err = _run_bounded_step(
+                    base_builder_fn, f"{prompt}\n\n{add_fin}", wd, f"{tag}__finalize", cancel_event, fin_cap, rem_usd,
+                )
                 cum_cost += _extract_step_cost(fin_res)
                 fin_q = fin_res.get("reap_quiesced") is True
                 all_quiesced = all_quiesced and fin_q

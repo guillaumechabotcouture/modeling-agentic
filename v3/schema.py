@@ -10,7 +10,7 @@ import math
 import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 import yaml
 
@@ -61,20 +61,37 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """YAML SafeLoader rejecting duplicate mapping keys."""
 
 
+def no_dup_json_pairs(pairs: Iterable[tuple[Any, Any]], ctx: str = "JSON") -> dict[Any, Any]:
+    """Build a dict from key-value pairs, raising SchemaError on duplicate keys."""
+    out: dict[Any, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise SchemaError(f"Duplicate {ctx} key: {k!r}")
+        out[k] = v
+    return out
+
+
 def _construct_unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key = loader.construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise SchemaError(f"Duplicate YAML mapping key: {key!r}")
-        mapping[key] = loader.construct_object(value_node, deep=deep)
-    return mapping
+    return no_dup_json_pairs(
+        ((loader.construct_object(k, deep=deep), loader.construct_object(v, deep=deep)) for k, v in node.value),
+        "YAML mapping",
+    )
 
 
 _UniqueKeySafeLoader.add_constructor(
     yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
+
+
+def read_unique_yaml(raw_text: str) -> Any:
+    """Parse YAML text rejecting duplicate mapping keys."""
+    try:
+        return yaml.load(raw_text, Loader=_UniqueKeySafeLoader)
+    except SchemaError:
+        raise
+    except yaml.YAMLError as exc:
+        raise SchemaError(f"YAML parse error: {exc}") from exc
 
 
 def _req_mapping(raw: Any, ctx: str) -> Mapping[str, Any]:
@@ -120,12 +137,12 @@ def _req_int(value: Any, ctx: str, *, min_value: int | None = None) -> int:
     return value
 
 
-def _req_str(value: Any, ctx: str, *, allow_empty: bool = False) -> str:
+def _req_str(value: Any, ctx: str, *, allow_empty: bool = False, strip: bool = False) -> str:
     if not isinstance(value, str):
         raise SchemaError(f"{ctx}: expected str, got {type(value).__name__}")
     if not allow_empty and not value.strip():
         raise SchemaError(f"{ctx}: expected non-empty str")
-    return value
+    return value.strip() if strip else value
 
 
 def _opt_str(value: Any, ctx: str) -> str | None:
@@ -514,8 +531,8 @@ class ManifestV2:
         if file_path.is_symlink():
             raise SchemaError(f"Refusing symlink manifest path: {file_path}")
         try:
-            payload = yaml.load(file_path.read_text(encoding="utf-8"), Loader=_UniqueKeySafeLoader)
-        except (OSError, yaml.YAMLError) as exc:
+            payload = read_unique_yaml(file_path.read_text(encoding="utf-8"))
+        except OSError as exc:
             raise SchemaError(f"Failed to read ManifestV2 YAML {file_path}: {exc}") from exc
         return cls.from_dict(payload)
 
@@ -523,10 +540,10 @@ class ManifestV2:
         out = _to_plain(asdict(self))
         if not self.estimands:
             out.pop("estimands", None)
-        for k, keys in (("targets", ("aggregation",)), ("parameters", ("unit", "evidence_ref"))):
+        for k, item_cls in (("targets", TargetSpec), ("parameters", ParameterSpec)):
             for item in out.get(k, ()):
                 if isinstance(item, dict):
-                    _strip_none(item, *keys)
+                    _strip_none(item, *item_cls._OPT_KEYS)
         return out
 
 

@@ -6,7 +6,7 @@ Fail-closed defaults, strict monotonic claim tiers, zero overrides.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from v3.error_codes import (
     HARD_INVARIANTS,
@@ -19,6 +19,8 @@ from v3.error_codes import (
     PolicyThresholds,
     StudyVerdict,
     Violation,
+    viol_from_dict,
+    viol_to_dict,
 )
 from v3.schema import ReviewFinding, ReviewLedger, SchemaError
 
@@ -79,6 +81,30 @@ class StudyDecision:
     restricting_violations: tuple[Violation, ...]
     open_pivotal_findings: tuple[ReviewFinding, ...]
     reasons: tuple[str, ...]
+
+
+def decision_to_dict(dec: StudyDecision) -> dict[str, Any]:
+    """Serialize a StudyDecision to a JSON-safe dict."""
+    return {
+        "verdict": dec.verdict.value, "stage2a_unlock_allowed": bool(dec.stage2a_unlock_allowed),
+        "claim_tiers": {k: v.value for k, v in dec.claim_tiers.items()},
+        "blocking_violations": [viol_to_dict(v) for v in dec.blocking_violations],
+        "restricting_violations": [viol_to_dict(v) for v in dec.restricting_violations],
+        "open_pivotal_findings": [f.to_dict() for f in dec.open_pivotal_findings],
+        "reasons": list(dec.reasons),
+    }
+
+
+def decision_from_dict(raw: Mapping[str, Any]) -> StudyDecision:
+    """Deserialize a StudyDecision from a JSON dict."""
+    return StudyDecision(
+        StudyVerdict(str(raw["verdict"])), bool(raw["stage2a_unlock_allowed"]),
+        {str(k): ClaimTier(str(v)) for k, v in dict(raw.get("claim_tiers", {})).items()},
+        tuple(viol_from_dict(v) for v in raw.get("blocking_violations", ())),
+        tuple(viol_from_dict(v) for v in raw.get("restricting_violations", ())),
+        tuple(ReviewFinding.from_dict(f) for f in raw.get("open_pivotal_findings", ())),
+        tuple(str(r) for r in raw.get("reasons", ())),
+    )
 
 
 def _downgrade(current: ClaimTier, target: ClaimTier) -> ClaimTier:

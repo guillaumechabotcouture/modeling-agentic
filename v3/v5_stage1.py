@@ -24,9 +24,9 @@ import pandas as pd
 import yaml
 
 from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
-from v3.host_data import parse_period_key, period_le
+from v3.host_data import parse_period_key, period_cmp_key, period_le
 from v3.host_ledger import hash_bytes, verify_dir_isolation
-from v3.lib.dmb_format import build_stage1_data_manifest
+from v3.lib.dmb_format import build_stage1_data_manifest, dump_json_strict
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
 from v3.lib.v5_audit_helpers import (
     STAGE1_VISIBLE_SOURCE_KEYS,
@@ -39,16 +39,14 @@ from v3.lib.v5_audit_helpers import (
     validate_literature_evidence,
     validate_source_file_bindings,
 )
-from v3.schema import SchemaError
+from v3.schema import SchemaError, no_dup_json_pairs, read_unique_yaml
 from v3.v5_spec import (
-    _no_dup_pairs,
     _req_float,
     _req_pos_int,
     _req_str,
     _req_str_list,
     load_v5_study_bundle,
     parse_probe_levers,
-    read_unique_yaml,
 )
 
 __all__ = [
@@ -151,10 +149,6 @@ def _assert_vault_isolated(vault_dir, forbidden):
             raise SchemaError(f"vault_dir ({v_res}) must be physically outside {label} ({o_res})")
 
 
-def _cmp_key(kind, key):
-    return key[1] if kind.startswith("iso:") else key
-
-
 def _native_period(val):
     if isinstance(val, (dt.datetime, dt.date)):
         return val.isoformat()
@@ -178,10 +172,6 @@ def _read_period_csv(path, label):
     return df
 
 
-def _dump_json(obj):
-    return json.dumps(obj, indent=2, sort_keys=True) + "\n"
-
-
 def _write_hashed(path, text):
     write_text_atomic(path, text)
     return hash_bytes(text.encode("utf-8"))
@@ -197,7 +187,7 @@ def _reap_ok(token, grace_s=2.0):
 def _validate_sources(sources_path, *, valid_files=None, data_root=None, require_file_bindings=False):
     _req_regular(sources_path, "sources.json")
     try:
-        parsed = json.loads(read_text_nofollow(sources_path), object_pairs_hook=_no_dup_pairs)
+        parsed = json.loads(read_text_nofollow(sources_path), object_pairs_hook=no_dup_json_pairs)
     except SchemaError:
         raise
     except Exception as exc:
@@ -280,11 +270,10 @@ def _index_obs_periods(df, has_stratum):
     table_kind, row_cmps, period_by_cmp, seen_keys = None, [], {}, set()
     strata = df["stratum"].tolist() if has_stratum else [None] * len(df)
     for raw_p, st_val in zip(df["period"].tolist(), strata):
-        kind, key = parse_period_key(raw_p)
+        kind, ck = period_cmp_key(raw_p)
         table_kind = table_kind or kind
         if kind != table_kind:
             raise SchemaError(f"observations.csv mixes period granularities {table_kind!r} and {kind!r}")
-        ck = _cmp_key(kind, key)
         rk = (ck, str(st_val).strip()) if has_stratum else (ck,)
         if rk in seen_keys:
             raise SchemaError(f"Duplicate observation key in observations.csv: {rk!r}")
@@ -355,7 +344,7 @@ def _write_vault_and_host_spec(state_dir, vault_dir, frames, drivers, spec_doc, 
         ("host_obs_train_csv", hs / "obs_train.csv", frames["train"].to_csv(index=False)),
         ("host_obs_rolling_csv", hs / "obs_rolling.csv", frames["rolling"].to_csv(index=False)),
         *((f"driver_{n}_csv", hs / "drivers" / f"{n}.csv", ddf.to_csv(index=False)) for n, ddf in sorted(drivers.items())),
-        *((("host_sources_json", vault_dir / "sources_host.json", _dump_json(host_sources)),) if host_sources is not None else ()),
+        *((("host_sources_json", vault_dir / "sources_host.json", dump_json_strict(host_sources)),) if host_sources is not None else ()),
         ("v5_spec_yaml", sp, yaml.safe_dump(dict(spec_doc), sort_keys=False)),
     ]
     return sp, {k: _write_hashed(p, txt) for k, p, txt in items}
@@ -371,8 +360,8 @@ def _build_visible_stage1_files(vis_df, drivers, docs, ev_df=None):
         ),
     ]
     m_recs = [(fn, hash_bytes(txt.encode("utf-8")), desc) for fn, _, txt, desc in csvs]
-    src_txt = _dump_json(docs["sources"])
-    man_txt = _dump_json(build_stage1_data_manifest(m_recs, docs["sources"], ev_df=ev_df))
+    src_txt = dump_json_strict(docs["sources"])
+    man_txt = dump_json_strict(build_stage1_data_manifest(m_recs, docs["sources"], ev_df=ev_df))
     files = [
         *((fn, dk, txt) for fn, dk, txt, _ in csvs),
         ("manifest.json", "data_manifest_json", man_txt),

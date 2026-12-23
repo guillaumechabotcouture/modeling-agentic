@@ -13,8 +13,8 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
-from v3.host_data import HostData, merge_strict, validate_grid_structure
+from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation, fail_v, fin_float
+from v3.host_data import HostData, check_finite_numeric_cols, merge_strict, validate_grid_structure
 from v3.schema import ManifestV2
 
 __all__ = [
@@ -30,14 +30,6 @@ _EPI = frozenset({"observable", "health_flow", "event_metric"})
 _COST = frozenset({"cost_flow"})
 _RES = frozenset({"resource_flow"})
 _FLOW_KEYS = ("treated", "wasted", "screened_negative", "billed")
-
-
-def _fail(code, subj, detail, obs=None, lim=None):
-    return Violation(code, CheckState.FAIL, subj, observed=obs, limit=lim, detail=detail)
-
-
-def _fin(val):
-    return float(val) if math.isfinite(val) else None
 
 
 def _arr(df, col):
@@ -176,11 +168,11 @@ def _check_conservation_target(df, target, pol, tag):
     if target.conservation_role == "ledger_residual":
         mx = float(np.abs(vals).max())
         if mx > pol.conservation_rel_tol:
-            return [_fail(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
+            return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
         return []
     lo = float(vals.min())
     if lo < pol.min_state_tol:
-        return [_fail(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "state < min_state_tol", lo, pol.min_state_tol)]
+        return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "state < min_state_tol", lo, pol.min_state_tol)]
     if target.conservation_role == "total_mass":
         grp_cols = [c for c in ("scenario", "draw_id", "seed", "stratum") if c in df.columns]
         for _, grp in df.groupby(grp_cols, sort=False):
@@ -188,36 +180,33 @@ def _check_conservation_target(df, target, pol, tag):
             if s.size >= 2:
                 ok, w = _within_tol(s, np.full_like(s, s[0]), pol.probe_atol, pol.conservation_rel_tol)
                 if not ok:
-                    return [_fail(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "mass drift > tol", w, pol.conservation_rel_tol)]
+                    return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "mass drift > tol", w, pol.conservation_rel_tol)]
     return []
 
 
 def _validate_frame(df, manifest, pol, tag, exp_scenarios, exp_seeds, n_draws):
     if not isinstance(df, pd.DataFrame) or df.empty:
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, tag, "empty or non-DataFrame forecast output")]
+        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, tag, "empty or non-DataFrame forecast output")]
     req_cols = {"scenario", "draw_id", "period", "seed"} | {t.target_id for t in manifest.targets}
     missing = sorted(req_cols - set(df.columns))
     if missing:
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, tag, f"missing required columns: {missing}")]
+        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, tag, f"missing required columns: {missing}")]
     grid_viols = validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag)
     if grid_viols:
         return grid_viols
-    viols = []
+    viols = check_finite_numeric_cols(df, [t.target_id for t in manifest.targets], tag)
+    bad = {v.subject[len(tag) + 1:] for v in viols}
     for t in manifest.targets:
         col = t.target_id
-        if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{tag}:{col}", "non-numeric target column"))
+        if col in bad:
             continue
         vals = _arr(df, col)
-        if not np.isfinite(vals).all():
-            viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{tag}:{col}", "NaN/Inf output"))
-            continue
         if t.kind == "conservation":
             viols.extend(_check_conservation_target(df, t, pol, tag))
         if t.kind == "resource_flow" and float(vals.min()) < -pol.probe_atol:
-            viols.append(_fail(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative resource flow", float(vals.min()), 0.0))
+            viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative resource flow", float(vals.min()), 0.0))
         if t.kind == "cost_flow" and not _is_net_cost(t) and float(vals.min()) < -pol.probe_atol:
-            viols.append(_fail(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative gross cost", float(vals.min()), 0.0))
+            viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative gross cost", float(vals.min()), 0.0))
     return viols
 
 
@@ -237,7 +226,7 @@ def _mcse_parity(merged, cols, code, pol, rel_tol, mcse_z):
             se = float(np.std(diffs, ddof=1) / math.sqrt(len(diffs)))
             lim = pol.probe_atol + rel_tol * abs(float(_arr(by_s, f"{col}_r").mean())) + t_crit * se
             if not math.isfinite(obs) or not math.isfinite(lim) or obs > lim:
-                return [_fail(code, f"{col}@{grp_key}", "per-period Student-t MCSE failed", _fin(obs), _fin(lim))]
+                return [fail_v(code, f"{col}@{grp_key}", "per-period Student-t MCSE failed", fin_float(obs), fin_float(lim))]
     return []
 
 
@@ -250,7 +239,7 @@ def _parity_check(df_p, df_r, cols, code, pol, rel_tol, mcse_z=None):
     for col in cols:
         ok, worst = _within_tol(_arr(merged, f"{col}_l"), _arr(merged, f"{col}_r"), pol.probe_atol, rel_tol)
         if not ok:
-            return [_fail(code, col, "CRN parity failed", _fin(worst), rel_tol)]
+            return [fail_v(code, col, "CRN parity failed", fin_float(worst), rel_tol)]
     return []
 
 
@@ -261,7 +250,7 @@ def _check_replay(df_act, df_rep, all_cols):
     for col in all_cols:
         diff = np.abs(_arr(m_rep, f"{col}_l") - _arr(m_rep, f"{col}_r"))
         if not np.isfinite(diff).all() or float(diff.max()) > 0.0:
-            return [_fail(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"replay:{col}", "same seed mismatch")]
+            return [fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"replay:{col}", "same seed mismatch")]
     return []
 
 
@@ -279,12 +268,14 @@ def _check_seeds(df_act, df_rep, df_b, manifest, pol, seeds_a, seeds_b):
         for col in all_cols:
             ok, worst = _within_tol(_arr(m_sb, f"{col}_l"), _arr(m_sb, f"{col}_r"), pol.probe_atol, 0.0)
             if not ok:
-                viols.append(_fail(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"ode:{col}", "ODE varied with seed", _fin(worst), 0.0))
+                viols.append(
+                    fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"ode:{col}", "ODE varied with seed", fin_float(worst), 0.0)
+                )
                 break
     else:
         max_var = max(float(np.abs(_arr(m_sb, f"{c}_l") - _arr(m_sb, f"{c}_r")).max()) for c in epi_cols)
         if max_var == 0.0:
-            viols.append(_fail(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, "stoch_seed", "stochastic ignored seed", 0.0))
+            viols.append(fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, "stoch_seed", "stochastic ignored seed", 0.0))
     return viols
 
 
@@ -303,14 +294,14 @@ def _resolve_unit_cost(df, draws, cfg, pol):
         return None, False, []
     if isinstance(uc, str):
         if uc not in draws.columns or pd.api.types.is_bool_dtype(draws[uc]) or not pd.api.types.is_numeric_dtype(draws[uc]):
-            return None, False, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, uc, "invalid unit_cost col")]
+            return None, False, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, uc, "invalid unit_cost col")]
         per_draw = draws.reset_index(drop=True)[uc].to_numpy(dtype=float)
         if not np.isfinite(per_draw).all():
-            return None, False, [_fail(FailureCode.NONFINITE_OUTPUT, uc, "non-finite unit_cost")]
+            return None, False, [fail_v(FailureCode.NONFINITE_OUTPUT, uc, "non-finite unit_cost")]
         vec = per_draw[df["draw_id"].astype(int).to_numpy()]
         return vec, bool((np.abs(vec) <= pol.probe_atol).all()), []
     if isinstance(uc, bool) or not isinstance(uc, (int, float)) or not math.isfinite(float(uc)):
-        return None, False, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "unit_cost", "invalid unit_cost")]
+        return None, False, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "unit_cost", "invalid unit_cost")]
     val = float(uc)
     return np.full(len(df), val, dtype=float), abs(val) <= pol.probe_atol, []
 
@@ -332,7 +323,9 @@ def _check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag):
         cols = [t.target_id for t in use_c]
         ok, w = _within_tol(_sum_cols(df, cols), qty * uc_vec, pol.probe_atol, 1e-4)
         if not ok:
-            viols.append(_fail(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{'+'.join(cols)}", "cost != qty*unit_cost", _fin(w), 1e-4))
+            viols.append(
+                fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{'+'.join(cols)}", "cost != qty*unit_cost", fin_float(w), 1e-4)
+            )
     return viols
 
 
@@ -348,7 +341,7 @@ def _check_lever_billing_one(df, uc_vec, manifest, lid, pol, tag):
         if roles["billed"] and nb:
             ok, w = _within_tol(_sum_cols(df, roles["billed"]), _sum_cols(df, nb), pol.probe_atol, 1e-4)
             if not ok:
-                viols.append(_fail(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{lid}:{key}", "billed != sum(flows)", _fin(w), 1e-4))
+                viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{lid}:{key}", "billed != sum(flows)", fin_float(w), 1e-4))
     if uc_vec is not None and cost_t and res_t:
         viols.extend(_check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag))
     return viols
@@ -372,11 +365,11 @@ def _check_gross_price_scaling(merged, gross_cost, all_zero_uc, pol):
         c1, c2 = _arr(merged, f"{col}_l"), _arr(merged, f"{col}_r")
         if all_zero_uc:
             if float(np.abs(c1).max()) > pol.probe_atol or float(np.abs(c2).max()) > pol.probe_atol:
-                viols.append(_fail(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "non-zero cost when unit_cost=0"))
+                viols.append(fail_v(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "non-zero cost when unit_cost=0"))
         else:
             ok, worst = _within_tol(c2, 2.0 * c1, pol.probe_atol, 1e-4)
             if float(c1.sum()) <= pol.probe_atol or not ok:
-                viols.append(_fail(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "cost failed 2x scaling", _fin(worst), 1e-4))
+                viols.append(fail_v(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "cost failed 2x scaling", fin_float(worst), 1e-4))
     return viols
 
 
@@ -407,7 +400,7 @@ def _check_lever_bounds(df, draws, manifest, cfg, pol, code, *, expect_zero):
         for col in [t.target_id for t in cost_targets + res_targets]:
             vmax = float(np.abs(_arr(df, col)).max())
             if vmax > pol.probe_atol:
-                return [_fail(code, col, "non-zero lever flow/cost at zero coverage", vmax, 0.0)]
+                return [fail_v(code, col, "non-zero lever flow/cost at zero coverage", vmax, 0.0)]
         return []
     for lid in lids:
         l_res = _lever_targets(manifest.targets, lid, _RES)
@@ -415,14 +408,14 @@ def _check_lever_bounds(df, draws, manifest, cfg, pol, code, *, expect_zero):
         act_res = billed_cols or [t.target_id for t in l_res]
         for col in act_res:
             if float(_arr(df, col).sum()) <= pol.probe_atol:
-                return [_fail(code, col, "zero billed/resource flow at zero efficacy", 0.0, pol.probe_atol)]
+                return [fail_v(code, col, "zero billed/resource flow at zero efficacy", 0.0, pol.probe_atol)]
     _, all_zero_uc, uc_err = _resolve_unit_cost(df, draws, cfg, pol)
     if uc_err:
         return uc_err
     if not all_zero_uc:
         for ct in _lever_targets(manifest.targets, cfg.lever_id, _COST):
             if _is_gross_undisc(ct) and float(_arr(df, ct.target_id).sum()) <= pol.probe_atol:
-                return [_fail(code, ct.target_id, "zero gross cost at zero efficacy", 0.0, pol.probe_atol)]
+                return [fail_v(code, ct.target_id, "zero gross cost at zero efficacy", 0.0, pol.probe_atol)]
     return []
 
 

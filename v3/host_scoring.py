@@ -12,16 +12,18 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
-from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
+from v3.error_codes import FailureCode, PolicyThresholds, Violation, fail_v, fin_float, viol_to_dict
 from v3.eval_protocol import AgentModel
 from v3.host_cea import summarize_scenarios
 from v3.host_data import (
     HostData,
     before_period,
+    check_finite_numeric_cols,
     check_period_column,
     infer_pre_period,
-    parse_period_key,
+    period_cmp_key,
     period_span,
+    pick_evenly_spaced_draws,
     resolve_obs_target_cols,
     resolve_train_ppc_window,
     safe_period_cmp as _safe_pkey,
@@ -33,7 +35,7 @@ from v3.lib.v5_audit_helpers import (
     persistence_skill_viol as _persistence_skill_viol,
     record_scored_cell,
 )
-from v3.schema import ManifestV2, SchemaError
+from v3.schema import ManifestV2
 
 __all__ = [
     "PPCReplayConfig",
@@ -47,31 +49,6 @@ __all__ = [
     "score_predictions",
     "summarize_scenarios",
 ]
-
-
-def _fail(code, subject, detail, observed=None, limit=None):
-    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
-
-
-def _fin(val):
-    if val is None:
-        return None
-    fv = float(val)
-    return fv if math.isfinite(fv) else None
-
-
-def _viol_dict(v):
-    return {
-        "code": v.code.value, "state": v.state.value, "subject": v.subject,
-        "observed": _fin(v.observed), "limit": _fin(v.limit),
-        "affected_claims": list(v.affected_claims), "detail": v.detail,
-    }
-
-
-def _pkey(val):
-    if (pk := _safe_pkey(val)) is None:
-        raise SchemaError(f"Invalid period: {val!r}")
-    return pk
 
 
 def _empirical_crps(samples, obs):
@@ -106,35 +83,31 @@ class SplitScoreReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
-        pt = {
-            k: {
-                mk: (
-                    [str(x) for x in mv]
-                    if isinstance(mv, (list, tuple))
-                    else int(mv)
-                    if mk == "n_rows" and mv is not None
-                    else _fin(mv)
-                )
-                for mk, mv in m.items()
+        out: dict[str, Any] = {
+            f: fin_float(getattr(self, f))
+            for f in (
+                "pooled_wape", "equal_group_wape", "coverage_95", "mean_crps", "equal_group_scaled_crps",
+                "persistence_wape", "pooled_persistence_wape", "equal_group_persistence_wape",
+            )
+        }
+        for name in ("per_target", "per_stratum"):
+            out[name] = {
+                k: {
+                    mk: (
+                        [str(x) for x in mv]
+                        if isinstance(mv, (list, tuple))
+                        else int(mv)
+                        if mk == "n_rows" and mv is not None
+                        else fin_float(mv)
+                    )
+                    for mk, mv in m.items()
+                }
+                for k, m in getattr(self, name).items()
             }
-            for k, m in self.per_target.items()
-        }
-        ps = {
-            k: {mk: (int(mv) if mk == "n_rows" and mv is not None else _fin(mv)) for mk, mv in m.items()}
-            for k, m in self.per_stratum.items()
-        }
         sc_nonfin = self.equal_group_scaled_crps is not None and not math.isfinite(float(self.equal_group_scaled_crps))
-        return {
-            "split": self.split, "n_rows": int(self.n_rows),
-            "pooled_wape": _fin(self.pooled_wape), "equal_group_wape": _fin(self.equal_group_wape),
-            "coverage_95": _fin(self.coverage_95), "mean_crps": _fin(self.mean_crps),
-            "equal_group_scaled_crps": _fin(self.equal_group_scaled_crps),
-            "scaled_crps_nonfinite": sc_nonfin,
-            "persistence_wape": _fin(self.persistence_wape),
-            "pooled_persistence_wape": _fin(self.pooled_persistence_wape),
-            "equal_group_persistence_wape": _fin(self.equal_group_persistence_wape),
-            "beats_persistence": self.beats_persistence,
-            "per_target": pt, "per_stratum": ps, "violations": [_viol_dict(v) for v in self.violations],
+        return out | {
+            "split": self.split, "n_rows": int(self.n_rows), "scaled_crps_nonfinite": sc_nonfin,
+            "beats_persistence": self.beats_persistence, "violations": [viol_to_dict(v) for v in self.violations],
             "fit_rows": [dict(r) for r in self.fit_rows],
         }
 
@@ -159,32 +132,28 @@ def _empty_report(split, violations):
 def _check_cols(pred_df, obs_df, split, target_cols):
     viols = []
     if "stratum" in obs_df.columns and "stratum" not in pred_df.columns:
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:stratum", "pred_df missing stratum"))
-    miss_p = [c for c in target_cols if c not in pred_df.columns]
-    miss_o = [c for c in target_cols if c not in obs_df.columns]
-    if miss_p:
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_cols", f"missing {miss_p}"))
-    if miss_o:
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:obs_cols", f"missing {miss_o}"))
+        viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:stratum", "pred_df missing stratum"))
+    for tag, df in (("pred_cols", pred_df), ("obs_cols", obs_df)):
+        if miss := [c for c in target_cols if c not in df.columns]:
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{tag}", f"missing {miss}"))
     return viols
 
 
 def _validate_inputs(pred_df, obs_df, split, target_cols, period_col):
-    if not isinstance(pred_df, pd.DataFrame) or pred_df.empty:
-        return [], [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred", "empty predictions")]
-    if not isinstance(obs_df, pd.DataFrame) or obs_df.empty:
-        return [], [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:obs", "empty observations")]
+    for tag, df, msg in (("pred", pred_df, "empty predictions"), ("obs", obs_df, "empty observations")):
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            return [], [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{tag}", msg)]
     if not target_cols:
-        return [], [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:targets", "no target_cols")]
+        return [], [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:targets", "no target_cols")]
     if period_col not in pred_df.columns or period_col not in obs_df.columns:
-        return [], [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:period", f"missing {period_col!r}")]
+        return [], [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:period", f"missing {period_col!r}")]
     viols = _check_cols(pred_df, obs_df, split, target_cols)
     if not viols:
         viols.extend(check_period_column(obs_df, period_col, f"{split}:obs_period"))
         viols.extend(check_period_column(pred_df, period_col, f"{split}:pred_period"))
     if "scenario" in pred_df.columns and "scenario" not in obs_df.columns:
         if int(pred_df["scenario"].nunique(dropna=False)) > 1:
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:scenario", "multiple scenarios"))
+            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:scenario", "multiple scenarios"))
     keys = [period_col, "stratum"] if ("stratum" in pred_df.columns and "stratum" in obs_df.columns) else [period_col]
     return keys, viols
 
@@ -209,7 +178,7 @@ def _origin_cutoff(obs_src, pcol, origin):
 
 def _bad_num_col(df, col, subj):
     if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
-        return _fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "non-numeric/bool observations")
+        return fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "non-numeric/bool observations")
     return None
 
 
@@ -217,10 +186,10 @@ def _parse_num_val(raw_y, subj):
     if pd.isna(raw_y):
         return None, None
     if isinstance(raw_y, (bool, np.bool_)):
-        return None, _fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "bool value in observations")
+        return None, fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "bool value in observations")
     yv = float(raw_y)
     if not math.isfinite(yv):
-        return None, _fail(FailureCode.NONFINITE_OUTPUT, subj, "non-finite observations")
+        return None, fail_v(FailureCode.NONFINITE_OUTPUT, subj, "non-finite observations")
     return yv, None
 
 
@@ -231,14 +200,14 @@ def _scan_origin_rows(df, pcol, col, cut_pk, inc, has_s):
     for pv, sv, raw_y in zip(df[pcol].tolist(), s_iter, df[col].tolist()):
         pk = _safe_pkey(pv)
         if pk is None or pk[0] != cut_pk[0]:
-            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mismatched period {pv!r}")]
+            return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mismatched period {pv!r}")]
         if pk > cut_pk if inc else pk >= cut_pk:
             continue
         if o_has_s and pd.isna(sv):
-            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "null stratum")]
+            return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "null stratum")]
         okey = (pk, sv) if o_has_s else (pk,)
         if okey in seen:
-            return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate origin key {okey}")]
+            return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate origin key {okey}")]
         seen.add(okey)
         yv, err = _parse_num_val(raw_y, subj)
         if err is not None:
@@ -253,7 +222,7 @@ def _origin_anchors(origin_obs_df, obs_src, keys, col, origin=None):
         return None, []
     subj = f"origin:{col}"
     if not isinstance(origin_obs_df, pd.DataFrame):
-        return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "origin_obs_df must be a DataFrame")]
+        return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "origin_obs_df must be a DataFrame")]
     pcol, has_s = keys[0], len(keys) > 1
     if origin_obs_df.empty or not {pcol, col, *(["stratum"] if has_s else [])}.issubset(origin_obs_df.columns):
         return None, []
@@ -261,7 +230,7 @@ def _origin_anchors(origin_obs_df, obs_src, keys, col, origin=None):
         return None, [err]
     cut_pk, inc = _origin_cutoff(obs_src, pcol, origin)
     if cut_pk is None:
-        return None, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "invalid origin or split period")]
+        return None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, "invalid origin or split period")]
     return _scan_origin_rows(origin_obs_df, pcol, col, cut_pk, inc, has_s)
 
 
@@ -271,30 +240,34 @@ def _persistence_totals(rows, anchors=None, *, require_anchor=False):
         by_s.setdefault(row[1], []).append((row[0], row[2], float(row[3]) if len(row) > 3 else 0.0))
     err_s, den_s, mod_s = 0.0, 0.0, 0.0
     for s_val, entries in by_s.items():
-        ordered = sorted(entries, key=lambda item: _pkey(item[0]))
-        if anchors is not None and s_val in anchors:
-            anc, start = anchors[s_val], 0
-        elif not require_anchor and len(ordered) >= 2:
-            anc, start = ordered[0][1], 1
-        else:
+        ordered = sorted(entries, key=lambda item: period_cmp_key(item[0]))
+        has_anc = anchors is not None and s_val in anchors
+        if not has_anc and (require_anchor or len(ordered) < 2):
             continue
-        for idx in range(start, len(ordered)):
-            err_s += abs(anc - ordered[idx][1])
-            den_s += abs(ordered[idx][1])
-            mod_s += ordered[idx][2]
+        anc = anchors[s_val] if has_anc else ordered[0][1]
+        for _, y_v, m_e in ordered[0 if has_anc else 1:]:
+            err_s += abs(anc - y_v)
+            den_s += abs(y_v)
+            mod_s += m_e
     return err_s, den_s, mod_s
 
 
-def _persistence_ratio(err_s, den_s):
-    if not (math.isfinite(err_s) and math.isfinite(den_s)) or den_s <= 0.0:
+def _safe_ratio(num, den, *, inf_on_nonfin=False, n_rows=None):
+    if n_rows == 0:
         return None
-    return float(err_s / den_s)
+    if not (math.isfinite(num) and math.isfinite(den)):
+        return float("inf") if (inf_on_nonfin and (n_rows is not None or (math.isfinite(den) and den > 0.0))) else None
+    if den <= 0.0:
+        return (0.0 if num == 0.0 else float("inf")) if (n_rows is not None and den == 0.0) else None
+    return float(num / den)
+
+
+def _persistence_ratio(err_s, den_s):
+    return _safe_ratio(err_s, den_s)
 
 
 def _paired_ratio(num_s, den_s):
-    if not math.isfinite(den_s) or den_s <= 0.0:
-        return None
-    return float(num_s / den_s) if math.isfinite(num_s) else float("inf")
+    return _safe_ratio(num_s, den_s, inf_on_nonfin=True)
 
 
 def _obs_lookup(obs_df, keys, col, split):
@@ -309,7 +282,7 @@ def _obs_lookup(obs_df, keys, col, split):
             continue
         pk = _safe_pkey(pv)
         if pk is None or (p_kind is not None and pk[0] != p_kind):
-            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mixed period {pv!r}")]
+            return {}, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"invalid/mixed period {pv!r}")]
         p_kind = pk[0]
         yv, verr = _parse_num_val(raw_y, subj)
         if verr is not None:
@@ -319,7 +292,7 @@ def _obs_lookup(obs_df, keys, col, split):
             return {}, [verr]
         key = (pv, sv) if has_s else (pv,)
         if key in obs_map:
-            return {}, [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate observation key {key}")]
+            return {}, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, f"duplicate observation key {key}")]
         obs_map[key] = yv
     return obs_map, viols
 
@@ -335,27 +308,17 @@ def _score_cell(samples, y):
     return err, (1.0 if lo <= y <= hi else 0.0), crps, pt, lo, hi
 
 
-def _safe_wape(abs_err, obs_abs, n_r):
-    if n_r == 0:
-        return None
-    if not (math.isfinite(abs_err) and math.isfinite(obs_abs)):
-        return float("inf")
-    if obs_abs == 0.0:
-        return 0.0 if abs_err == 0.0 else float("inf")
-    return float(abs_err / obs_abs)
-
-
 def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows, anc_spec=(None, False)):
     anchors, req_anc = anc_spec
     pe, po, me = _persistence_totals(pers_rows, anchors, require_anchor=req_anc) if n_r >= 1 else (0.0, 0.0, 0.0)
     m_crps = float(np.mean(crps_v)) if n_r > 0 else None
     return {
         "n_rows": n_r,
-        "wape": _safe_wape(abs_err, obs_abs, n_r),
+        "wape": _safe_ratio(abs_err, obs_abs, inf_on_nonfin=True, n_rows=n_r),
         "coverage_95": float(np.mean(covs)) if n_r > 0 else None,
         "mean_crps": m_crps,
         "scaled_crps": compute_scaled_crps(m_crps, obs_abs, n_r),
-        "persistence_wape": _persistence_ratio(pe, po),
+        "persistence_wape": _safe_ratio(pe, po),
     }, (pe, po, me)
 
 
@@ -367,9 +330,9 @@ def _target_tail_viols(n_m, n_o, abs_err, obs_abs, split, col):
     viols = []
     if n_m < n_o:
         msg = f"incomplete predictions: matched {n_m}/{n_o} observed cells"
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(n_m), float(n_o)))
+        viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}:coverage", msg, float(n_m), float(n_o)))
     if not math.isfinite(abs_err + obs_abs):
-        viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
+        viols.append(fail_v(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "score aggregation overflow"))
     return viols
 
 
@@ -406,7 +369,7 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
             continue
         cell = _score_cell(pred_groups[k][col].to_numpy(dtype=float), y)
         if cell is None:
-            return _empty_target_res(viols + [_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite output")])
+            return _empty_target_res(viols + [fail_v(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "non-finite output")])
         matched.add(k)
         abs_err += cell[0]
         obs_abs += abs(y)
@@ -422,17 +385,6 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
     return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot, fit_rows), viols
 
 
-def _check_finite(pred_df, cols, split):
-    viols = []
-    for col in cols:
-        if pd.api.types.is_bool_dtype(pred_df[col]) or not pd.api.types.is_numeric_dtype(pred_df[col]):
-            viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "non-numeric column"))
-            continue
-        if not np.isfinite(pred_df[col].to_numpy(dtype=float)).all():
-            viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:{col}", "NaN/Inf in predictions"))
-    return viols
-
-
 def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
     independent_oos = bool(opts.pop("independent_oos", False))
     persistence_wape = opts.pop("persistence_wape", None)
@@ -442,20 +394,18 @@ def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
         raise TypeError(f"_gate_viols() got unexpected keyword argument(s): {sorted(opts)}")
     viols = []
     if n_rows == 0 and not existing:
-        viols.append(_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:alignment", "zero matched obs rows"))
+        viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:alignment", "zero matched obs rows"))
     cands = [w for w in (pooled_wape, eq_wape) if w is not None]
     has_nonfin = any(not math.isfinite(w) for w in cands)
     eff_wape = float("inf") if has_nonfin else (max(cands) if cands else None)
     if split == "train" and eff_wape is not None and (has_nonfin or eff_wape > policy.train_wape_max):
         msg = f"train WAPE {eff_wape:.4f} > {policy.train_wape_max}"
-        viols.append(_fail(FailureCode.TRAIN_FIT_FAIL, "train:wape", msg, _fin(eff_wape), policy.train_wape_max))
+        viols.append(fail_v(FailureCode.TRAIN_FIT_FAIL, "train:wape", msg, fin_float(eff_wape), policy.train_wape_max))
     if split == "rolling" and eff_wape is not None and (has_nonfin or eff_wape > policy.rolling_wape_max):
-        if independent_oos and not has_nonfin:
-            msg = f"independent OOS rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
-            viols.append(_fail(FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
-        else:
-            msg = f"rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
-            viols.append(_fail(FailureCode.ROLLING_FIT_FAIL, "rolling:wape", msg, _fin(eff_wape), policy.rolling_wape_max))
+        is_ind = independent_oos and not has_nonfin
+        code = FailureCode.OOS_ROLLING_FIT_RESTRICT if is_ind else FailureCode.ROLLING_FIT_FAIL
+        msg = f"{'independent OOS ' if is_ind else ''}rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
+        viols.append(fail_v(code, "rolling:wape", msg, fin_float(eff_wape), policy.rolling_wape_max))
     pairs = skill_pairs if skill_pairs is not None else (("", eff_wape, persistence_wape),)
     viols.extend(_persistence_skill_viol(split, pairs, policy, independent_oos=independent_oos))
     viols.extend(holdout_coverage_viol(split, coverage_95, n_rows, policy))
@@ -476,7 +426,7 @@ def _build_per_stratum(s_rows):
         n_rows = len(covs)
         out[sid] = {
             "n_rows": n_rows,
-            "wape": _safe_wape(ae, oa, n_rows),
+            "wape": _safe_ratio(ae, oa, inf_on_nonfin=True, n_rows=n_rows),
             "coverage_95": float(np.mean(covs)) if covs else None,
             "mean_crps": float(np.mean(crps_v)) if crps_v else None,
         }
@@ -484,15 +434,14 @@ def _build_per_stratum(s_rows):
 
 
 def _accum_persistence(p_acc, t_sum, pers_tot):
-    if t_sum["persistence_wape"] is None:
+    if (pw := t_sum["persistence_wape"]) is None:
         return
     pe, po, me = pers_tot
     p_acc[0] += pe
     p_acc[1] += po
     p_acc[2] += me
-    p_acc[3].append(float(t_sum["persistence_wape"]))
-    pm = _paired_ratio(me, po)
-    if pm is not None:
+    p_acc[3].append(float(pw))
+    if (pm := _safe_ratio(me, po, inf_on_nonfin=True)) is not None:
         p_acc[4].append(pm)
 
 
@@ -502,16 +451,14 @@ def _summarize_persistence(p_acc, policy):
     pooled_m = _paired_ratio(tot_me, tot_po) if pooled_p is not None else None
     eq_p = float(np.mean(pers)) if pers else None
     eq_m = float(np.mean(paired_w)) if (eq_p is not None and paired_w) else None
-    p_cands = [p for p in (pooled_p, eq_p) if p is not None and math.isfinite(p)]
-    pers_m = max(p_cands) if p_cands else None
+    p_cands = [p for p in (pooled_p, eq_p) if fin_float(p) is not None]
     pairs = (("pooled", pooled_m, pooled_p), ("equal_group", eq_m, eq_p))
     applicable = [
         (m, p) for _, m, p in pairs
-        if p is not None and math.isfinite(p) and p >= policy.persistence_skill_min_wape
-        and m is not None and not math.isnan(m)
+        if fin_float(p) is not None and p >= policy.persistence_skill_min_wape and m is not None and not math.isnan(m)
     ]
     beats = None if not applicable else all(math.isfinite(m) and m <= p for m, p in applicable)
-    return pers_m, pooled_p, eq_p, beats, pairs
+    return (max(p_cands) if p_cands else None), pooled_p, eq_p, beats, pairs
 
 
 def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None)):
@@ -528,12 +475,12 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
         tot_o += do
         _accum_persistence(p_acc, t_sum, acc[6])
     n_r = len(all_k)
-    pooled_w = _safe_wape(tot_e, tot_o, n_r)
+    pooled_w = _safe_ratio(tot_e, tot_o, inf_on_nonfin=True, n_rows=n_r)
     eq_w = float(np.mean(wapes)) if wapes else None
     crps_m = float(np.mean(all_crps)) if all_crps else None
     eq_sc_crps = float(np.mean(sc_crps)) if sc_crps else None
     if crps_m is not None and not math.isfinite(crps_m):
-        viols.append(_fail(FailureCode.NONFINITE_OUTPUT, f"{split}:crps", "non-finite mean CRPS"))
+        viols.append(fail_v(FailureCode.NONFINITE_OUTPUT, f"{split}:crps", "non-finite mean CRPS"))
     per_s = _build_per_stratum(all_sr) if all_sr else {}
     cov_m = float(np.mean(all_cov)) if all_cov else None
     pers_m, pooled_p, eq_p, beats, pairs = _summarize_persistence(p_acc, policy)
@@ -543,12 +490,12 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
 def _check_pred_grid(pred_df, split, period_col):
     key_cols = [c for c in ("scenario", "draw_id", "seed", period_col, "stratum") if c in pred_df.columns]
     if key_cols and pred_df.duplicated(subset=key_cols).any():
-        return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", f"duplicate prediction rows on {key_cols}")]
+        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", f"duplicate prediction rows on {key_cols}")]
     if "draw_id" in pred_df.columns:
         per_cell = [c for c in (period_col, "stratum") if c in pred_df.columns]
         counts = pred_df.groupby(per_cell, sort=False).size()
         if int(counts.nunique()) > 1:
-            return [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", "inconsistent draw counts across cells")]
+            return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", "inconsistent draw counts across cells")]
     return []
 
 
@@ -569,14 +516,10 @@ def score_predictions(
     if opts:
         raise TypeError(f"score_predictions() got unexpected keyword argument(s): {sorted(opts)}")
     keys, s_viols = _validate_inputs(pred_df, obs_df, split, target_cols, period_col)
-    if s_viols:
-        return _empty_report(split, s_viols)
-    grid_viols = _check_pred_grid(pred_df, split, period_col)
-    if grid_viols:
-        return _empty_report(split, grid_viols)
-    f_viols = _check_finite(pred_df, target_cols, split)
-    if f_viols:
-        return _empty_report(split, f_viols)
+    if pre_v := s_viols or _check_pred_grid(pred_df, split, period_col) or check_finite_numeric_cols(
+        pred_df, target_cols, split, nan_msg="NaN/Inf in predictions"
+    ):
+        return _empty_report(split, pre_v)
     norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
     stats, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split, policy, (origin_obs_df, origin))
@@ -592,20 +535,6 @@ def score_predictions(
     )
 
 
-def _evenly_spaced(draws, max_draws):
-    reset = draws.reset_index(drop=True)
-    if len(reset) <= max_draws:
-        return reset
-    return reset.iloc[np.linspace(0, len(reset) - 1, max(1, int(max_draws)), dtype=int)].reset_index(drop=True)
-
-
-def _obs_targets(manifest, obs_df, explicit=()):
-    if explicit:
-        return list(explicit)
-    cols = [t.target_id for t in manifest.targets if t.kind == "observable" and t.target_id in obs_df.columns]
-    return cols or [t.target_id for t in manifest.targets if t.target_id in obs_df.columns]
-
-
 def check_training_ppc_replay(
     model: AgentModel,
     manifest: ManifestV2,
@@ -617,24 +546,27 @@ def check_training_ppc_replay(
 ) -> SplitScoreReport:
     """Replay posterior draws over the training window and score predictive fit."""
     if not isinstance(draws, pd.DataFrame) or draws.empty:
-        return _empty_report("train", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:draws", "empty draws")])
-    t_cols = _obs_targets(manifest, cfg.obs_df, cfg.target_cols)
+        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:draws", "empty draws")])
+    t_cols = resolve_obs_target_cols(manifest, cfg.obs_df, cfg.target_cols, prefer_observable=True)
     if not t_cols:
-        return _empty_report("train", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:targets", "no obs targets")])
+        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:targets", "no obs targets")])
     try:
         pred = model.forecast_batch(
-            _evenly_spaced(draws, cfg.max_draws), data, origin=cfg.origin, horizon=int(cfg.horizon),
+            pick_evenly_spaced_draws(draws, cfg.max_draws), data, origin=cfg.origin, horizon=int(cfg.horizon),
             scenarios=(cfg.baseline_scenario,), seeds=(int(cfg.seed),), overrides=None,
         )
     except Exception as exc:
         code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
-        return _empty_report("train", [_fail(code, "train_ppc:exec", f"training PPC replay failed: {exc}")])
+        return _empty_report("train", [fail_v(code, "train_ppc:exec", f"training PPC replay failed: {exc}")])
     if not isinstance(pred, pd.DataFrame) or pred.empty:
-        return _empty_report("train", [_fail(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:pred", "empty forecast")])
+        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:pred", "empty forecast")])
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
     all_t = [t.target_id for t in manifest.targets if t.target_id in pred.columns]
-    extra = [v for v in _check_finite(pred, all_t, "train") if v.subject.split(":", 1)[-1] not in t_cols]
+    extra = [
+        v for v in check_finite_numeric_cols(pred, all_t, "train", nan_msg="NaN/Inf in predictions")
+        if v.subject.split(":", 1)[-1] not in t_cols
+    ]
     rep = score_predictions(pred, cfg.obs_df, split="train", target_cols=t_cols, policy=policy)
     if not extra:
         return rep

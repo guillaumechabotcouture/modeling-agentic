@@ -172,7 +172,7 @@
       "mod_ast": 15110,
       "mod_branches": 585,
       "max_fn_cc": 36,
-      "max_fn_ast": 728,
+      "max_fn_ast": 586,
       "max_fn_args": 7,
       "long_code_lines": 0
     },
@@ -186,9 +186,9 @@
     },
     "v3/lib/sprint_coordinator.py": {
       "mod_ast": 11171,
-      "mod_branches": 483,
-      "max_fn_cc": 114,
-      "max_fn_ast": 2730,
+      "mod_branches": 451,
+      "max_fn_cc": 92,
+      "max_fn_ast": 2439,
       "max_fn_args": 9,
       "long_code_lines": 4
     },
@@ -212,7 +212,7 @@
       "mod_ast": 15637,
       "mod_branches": 652,
       "max_fn_cc": 53,
-      "max_fn_ast": 983,
+      "max_fn_ast": 703,
       "max_fn_args": 8,
       "long_code_lines": 8
     }

@@ -130,10 +130,9 @@ def _load_supporting_receipts(
         if wf is None:
             wf = _read_opt(st / "v5_workflow_receipt.json", "state_dir/v5_workflow_receipt.json")
         s2a = _read_opt(st / "stage2a_receipt.json", "state_dir/stage2a_receipt.json")
-        if s1_spec := _read_opt(st / "host_spec" / "v5_spec.yaml", "state_dir/host_spec/v5_spec.yaml", is_yaml=True):
-            spec_doc.update(s1_spec)
-        if exp_cfg := _read_opt(st / "export_spec_config.json", "state_dir/export_spec_config.json"):
-            spec_doc.update(exp_cfg)
+        for rel, is_y in (("host_spec/v5_spec.yaml", True), ("export_spec_config.json", False)):
+            if cfg_d := _read_opt(st / rel, f"state_dir/{rel}", is_yaml=is_y):
+                spec_doc.update(cfg_d)
     if isinstance(spec_config, Mapping) and spec_config:
         spec_doc.update(dict(spec_config))
         if state_dir is not None:
@@ -161,8 +160,7 @@ def _resolve_decision_and_state(
         return (wf_dec if wf_dec is not None else disk_dec or {}), wf_state
     if disk_state and disk_state != "PUBLISHED":
         return (disk_dec if disk_dec is not None else wf_dec or {}), disk_state
-    final_state = disk_state or wf_state or "BLOCKED"
-    return (disk_dec if disk_dec is not None else wf_dec or {}), final_state
+    return (disk_dec if disk_dec is not None else wf_dec or {}), (disk_state or wf_state or "BLOCKED")
 
 
 def _load_published_artifacts(
@@ -176,14 +174,12 @@ def _load_published_artifacts(
     if ho_rcpt is None and isinstance(wf, Mapping) and isinstance(wf.get("holdout_receipt"), Mapping):
         ho_rcpt = dict(wf["holdout_receipt"])
     if expected_digest:
-        if ho_rcpt is not None:
-            ho_dig = str(ho_rcpt.get("committed_digest") or "").strip()
-            if ho_dig != expected_digest:
-                raise SchemaError(f"host_holdout_receipt.json committed_digest {ho_dig!r} != {expected_digest!r}")
-        if host_nums:
-            hn_dig = str(host_nums.get("R:meta:committed_digest") or "").strip()
-            if hn_dig != expected_digest:
-                raise SchemaError(f"host_numbers.json R:meta:committed_digest {hn_dig!r} != {expected_digest!r}")
+        for name, rec, key in (
+            ("host_holdout_receipt.json", ho_rcpt, "committed_digest"),
+            ("host_numbers.json", host_nums or None, "R:meta:committed_digest"),
+        ):
+            if rec is not None and (got := str(rec.get(key) or "").strip()) != expected_digest:
+                raise SchemaError(f"{name} {key} {got!r} != {expected_digest!r}")
     ho_rcpt = enrich_holdout_receipt_private(ho_rcpt, wf, state_dir, expected_digest, _read_opt)
     return ho_rcpt, host_nums
 
