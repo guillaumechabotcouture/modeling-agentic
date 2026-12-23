@@ -22,12 +22,16 @@ from v3.lib.v5_audit_helpers import (
 )
 from v3.schema import EstimandSpec, ManifestV2, SchemaError, TargetSpec
 
-__all__ = ["stratum_agg", "summarize_scenarios", "target_reducer"]
+__all__ = ["estimand_horizon", "period_step_delta", "stratum_agg", "summarize_scenarios", "target_reducer"]
 
 _MORT_TOK = ("death", "mortal")
 _DALY_TOK = ("daly",)
 _NS_PER_YEAR = 365.25 * 86400.0 * 1e9
 _DENOM_TOL = 1e-12
+
+
+def _sf(subj, msg):
+    return fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, msg)
 
 
 def _period_offset_years(kind0, k0, p0, k, p, ppy):
@@ -68,6 +72,42 @@ def _est_pkey(val):
     return ("num", float(key)) if kind in ("int", "float") else (kind, key)
 
 
+def period_step_delta(origin, end, *, periods_per_year=1.0):
+    """Compute integer forecast step delta from `origin` to `end`, or None if incompatible/unparseable."""
+    if origin is None or end is None:
+        return None
+    try:
+        ok, orig_v = _est_pkey(origin)
+        ek, end_v = _est_pkey(end)
+    except SchemaError:
+        return None
+    if ok != ek:
+        return None
+    p = float(periods_per_year)
+    ppy = max(1.0, p) if math.isfinite(p) and p > 0.0 else 1.0
+    if ok == "num":
+        mult = 1.0 if isinstance(origin, (int, np.integer)) and not isinstance(origin, bool) and end_v.is_integer() else ppy
+        return math.ceil((end_v - orig_v) * mult)
+    if ok.startswith("iso:"):
+        return (
+            end_v.year - orig_v.year if ok == "iso:Y"
+            else (end_v.year - orig_v.year) * 12 + end_v.month - orig_v.month if ok == "iso:M"
+            else (end_v - orig_v).days // (7 if ok == "iso:W" else 1)
+        )
+    if ok.startswith("period:"):
+        return end_v - orig_v
+    return math.ceil((end_v - orig_v) / _NS_PER_YEAR * ppy) if ok in ("ts:naive", "ts:tz") else None
+
+
+def estimand_horizon(manifest: ManifestV2, origin: Any, *, periods_per_year: float = 1.0) -> int:
+    """Compute maximum positive integer horizon steps needed after `origin` to cover all manifest estimands."""
+    steps = [
+        s for est in manifest.estimands
+        if est.period_end is not None and (s := period_step_delta(origin, est.period_end, periods_per_year=periods_per_year)) is not None
+    ]
+    return max(0, max(steps, default=0))
+
+
 def target_reducer(target: TargetSpec) -> str:
     """Resolve canonical temporal reducer ('min' | 'sum' | 'mean' | 'last') from TargetSpec kind/aggregation."""
     if target.conservation_role == "min_state":
@@ -92,7 +132,7 @@ def stratum_agg(target: TargetSpec | None) -> str:
     return "mean"
 
 
-def _reduce_series(vals: np.ndarray, reducer: str) -> float:
+def _reduce_series(vals, reducer):
     if reducer == "min":
         return float(np.min(vals))
     if reducer in ("last", "snapshot"):
@@ -102,7 +142,7 @@ def _reduce_series(vals: np.ndarray, reducer: str) -> float:
     return float(np.sum(vals))
 
 
-def _order_by_period(df: pd.DataFrame) -> pd.DataFrame:
+def _order_by_period(df):
     return df.iloc[sorted(range(len(df)), key=lambda i: period_cmp_key(df["period"].iloc[i]))]
 
 
@@ -132,19 +172,19 @@ def _validate_scenario_grid(scen_df, expected_scenarios):
     if expected_scenarios:
         missing_sc = sorted(set(str(s) for s in expected_scenarios) - set(present_sc))
         if missing_sc:
-            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:missing", f"missing scenarios {missing_sc}"))
+            viols.append(_sf("scenarios:missing", f"missing scenarios {missing_sc}"))
     gcols = [c for c in ("draw_id", "seed", "period", "stratum") if c in scen_df.columns]
     ref_grid = None
     for sc in present_sc:
         sub = scen_df.loc[scen_df["scenario"] == sc]
         grid = sorted(tuple(r) for r in sub[gcols].itertuples(index=False, name=None))
         if len(set(grid)) != len(grid):
-            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "duplicate grid rows"))
+            viols.append(_sf(f"scenarios:{sc}", "duplicate grid rows"))
             break
         if ref_grid is None:
             ref_grid = grid
         elif grid != ref_grid:
-            viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"scenarios:{sc}", "scenario grid mismatch vs baseline"))
+            viols.append(_sf(f"scenarios:{sc}", "scenario grid mismatch vs baseline"))
             break
     return viols
 
@@ -158,18 +198,20 @@ def _collapse_horizon(scen_df, targets, discount_rate, periods_per_year):
         kt = dkey if isinstance(dkey, tuple) else (dkey,)
         u_r, d_r, err = _collapse_draw(dict(zip(keys, kt)), grp, present, has_s, discount_rate, periods_per_year)
         if err is not None:
-            return None, None, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:periods", err)]
+            return None, None, [_sf("scenarios:periods", err)]
         u_rows.append(u_r)
         d_rows.append(d_r)
     return pd.DataFrame(u_rows), pd.DataFrame(d_rows), []
 
 
 def _find_tagged(targets, tokens):
-    for kind in ("health_flow", "observable"):
-        for t in targets:
-            if t.kind == kind and any(tok in t.target_id.lower() for tok in tokens):
-                return t
-    return None
+    return next(
+        (
+            t for kind in ("health_flow", "observable") for t in targets
+            if t.kind == kind and any(tok in t.target_id.lower() for tok in tokens)
+        ),
+        None,
+    )
 
 
 def _mean_se(arr):
@@ -211,12 +253,10 @@ def _check_daly_mort(disc_df, scens, baseline, mort_t, daly_t):
 
 def _pick_health_t(targets, avail):
     health_ts = [t for t in targets if t.kind == "health_flow" and t.target_id in avail]
-    if not health_ts:
-        return None
-    for t in health_ts:
-        if "qaly" in t.target_id.lower() or "daly" in t.target_id.lower():
-            return t
-    return health_ts[0]
+    return next(
+        (t for t in health_ts if "qaly" in t.target_id.lower() or "daly" in t.target_id.lower()),
+        health_ts[0] if health_ts else None,
+    )
 
 
 def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
@@ -235,14 +275,10 @@ def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
         return _unavail("missing cost_flow or health_flow target columns"), []
     if (higher := resolve_health_direction(health_t)) is None:
         msg = f"ambiguous health_flow direction for {health_t.target_id!r}; declare health_direction='benefit'|'burden'"
-        return _unavail("ambiguous_health_direction"), [
-            fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:health_direction:{health_t.target_id}", msg)
-        ]
+        return _unavail("ambiguous_health_direction"), [_sf(f"cea:health_direction:{health_t.target_id}", msg)]
     scens = sorted(str(s) for s in disc_df["scenario"].unique())
     if baseline not in scens:
-        return _unavail(f"baseline scenario {baseline!r} missing"), [
-            fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:baseline", f"baseline {baseline!r} missing from scenarios")
-        ]
+        return _unavail(f"baseline scenario {baseline!r} missing"), [_sf("cea:baseline", f"baseline {baseline!r} missing from scenarios")]
     means = disc_df.groupby("scenario", sort=True)[list(dict.fromkeys([*cost_cols, health_t.target_id]))].mean()
     base_h = float(means.loc[baseline, health_t.target_id])
     costs = [float(sum(means.loc[s, c] for c in cost_cols)) for s in scens]
@@ -257,7 +293,7 @@ def _cea_summary(disc_df, targets, baseline, discount_rate, mort_id, daly_id):
     }, []
 
 
-def _q_row(scen: str, tid: str, vals: np.ndarray, kind: str) -> dict[str, Any]:
+def _q_row(scen, tid, vals, kind):
     return {
         "scenario": scen, "target_id": tid,
         "point": float(np.median(vals)), "ci_low": float(np.quantile(vals, 0.025)),
@@ -265,7 +301,7 @@ def _q_row(scen: str, tid: str, vals: np.ndarray, kind: str) -> dict[str, Any]:
     }
 
 
-def _pair_contrast(sv: np.ndarray, cv: np.ndarray, contrast: str, higher: bool | None) -> tuple[np.ndarray | None, str | None]:
+def _pair_contrast(sv, cv, contrast, higher):
     if contrast == "relative_reduction":
         if np.any(np.abs(cv) <= _DENOM_TOL):
             return None, "zero_comparator_denominator"
@@ -301,7 +337,28 @@ def _default_contrast_rows(undisc_df, present, scens, baseline_scenario):
     return rows
 
 
-def _slice_estimand_df(scen_df: pd.DataFrame, est: EstimandSpec) -> tuple[pd.DataFrame | None, str | None]:
+def _window_slice(sub, pks, lo_k, hi_k):
+    mask = [(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]
+    pks_m = [pk[1] for pk, keep in zip(pks, mask) if keep]
+    if not pks_m:
+        return None, "empty_period_window"
+    if (lo_k is not None and min(pks_m) > lo_k[1]) or (hi_k is not None and max(pks_m) < hi_k[1]):
+        return None, "truncated_period_window"
+    if gcols := [c for c in ("scenario", "draw_id", "seed") if c in sub.columns]:
+        by_g = {}
+        for gk, pk, keep in zip(sub[gcols].itertuples(index=False, name=None), pks, mask):
+            vals = by_g.setdefault(gk, [])
+            if keep:
+                vals.append(pk[1])
+        if any(
+            not vals or (lo_k is not None and min(vals) > lo_k[1]) or (hi_k is not None and max(vals) < hi_k[1])
+            for vals in by_g.values()
+        ):
+            return None, "truncated_period_window"
+    return sub.loc[mask], None
+
+
+def _slice_estimand_df(scen_df, est):
     if est.target_id not in scen_df.columns:
         return None, "missing_target_column"
     sub = scen_df
@@ -325,13 +382,10 @@ def _slice_estimand_df(scen_df: pd.DataFrame, est: EstimandSpec) -> tuple[pd.Dat
     k0 = next(iter(kinds), "")
     if (lo_k and lo_k[0] != k0) or (hi_k and hi_k[0] != k0):
         return None, "period_kind_mismatch"
-    sub = sub.loc[[(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]]
-    return (sub, None) if not sub.empty else (None, "empty_period_window")
+    return _window_slice(sub, pks, lo_k, hi_k)
 
 
-def _reduce_estimand_draws(
-    df: pd.DataFrame, tid: str, reducer: str, keys: Sequence[str], target: TargetSpec | None = None,
-) -> pd.Series:
+def _reduce_estimand_draws(df, tid, reducer, keys, target=None):
     has_s, agg = "stratum" in df.columns, stratum_agg(target)
     return pd.Series(
         {
@@ -345,10 +399,7 @@ def _reduce_estimand_draws(
     )
 
 
-def _est_record(
-    est: EstimandSpec, comp: str | None, status: str, reason: str | None = None,
-    q: Mapping[str, Any] | None = None, source_kind: str = "",
-) -> dict[str, Any]:
+def _est_record(est, comp, status, reason=None, q=None, source_kind=""):
     return {
         **asdict(est), "comparator": comp, "unit": est.unit or f"estimand_{est.contrast}",
         "source_kind": source_kind, "status": status, "reason": reason,
@@ -356,9 +407,7 @@ def _est_record(
     }
 
 
-def _eval_estimand_vals(
-    sub: pd.DataFrame, est: EstimandSpec, comp: str | None, t_map: Mapping[str, TargetSpec],
-) -> tuple[np.ndarray | None, str | None]:
+def _eval_estimand_vals(sub, est, comp, t_map):
     keys = ["draw_id"] + (["seed"] if "seed" in sub.columns else [])
     tgt = t_map.get(est.target_id)
     s_df = sub.loc[sub["scenario"] == est.scenario]
@@ -380,9 +429,7 @@ def _eval_estimand_vals(
     return _pair_contrast(jn["s"].to_numpy(dtype=float), jn["c"].to_numpy(dtype=float), est.contrast, hi)
 
 
-def _append_estimands(
-    scen_df: pd.DataFrame, manifest: ManifestV2, baseline_scenario: str, rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+def _append_estimands(scen_df, manifest, baseline_scenario, rows):
     if not manifest.estimands:
         return []
     t_map = {t.target_id: t for t in manifest.targets}
@@ -419,17 +466,17 @@ def _target_quantiles(undisc_df, present, cols_out, baseline_scenario):
 
 def _preflight_scenarios(scen_df, manifest, expected_scenarios):
     if not isinstance(scen_df, pd.DataFrame) or scen_df.empty:
-        return [], "empty", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", "empty scenario DataFrame")]
+        return [], "empty", [_sf("scenarios", "empty scenario DataFrame")]
     missing = sorted({"scenario", "draw_id", "period"} - set(scen_df.columns))
     if missing:
-        return [], "missing cols", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios", f"missing columns {missing}")]
+        return [], "missing cols", [_sf("scenarios", f"missing columns {missing}")]
     grid_v = _validate_scenario_grid(scen_df, expected_scenarios)
     if grid_v:
         return [], "grid_invalid", grid_v
     req_t = [t.target_id for t in manifest.targets if t.kind in ("cost_flow", "health_flow")]
     miss_t = [tid for tid in req_t if tid not in scen_df.columns]
     if miss_t:
-        return [], "missing targets", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "scenarios:targets", f"missing {miss_t}")]
+        return [], "missing targets", [_sf("scenarios:targets", f"missing {miss_t}")]
     present = [t for t in manifest.targets if t.target_id in scen_df.columns]
     viols = check_finite_numeric_cols(
         scen_df, [t.target_id for t in present], "scenarios", nan_msg="NaN/Inf in scenario outputs"

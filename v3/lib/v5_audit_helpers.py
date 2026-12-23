@@ -1285,9 +1285,27 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
                 elif (lo_k and lo_k[0] != k0) or (hi_k and hi_k[0] != k0):
                     err = "period_kind_mismatch"
                 else:
-                    sub = sub.loc[[(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]]
-                    if sub.empty:
+                    mask = [(lo_k is None or pk[1] >= lo_k[1]) and (hi_k is None or pk[1] <= hi_k[1]) for pk in pks]
+                    pks_m = [pk[1] for pk, keep in zip(pks, mask) if keep]
+                    if not pks_m:
                         err = "empty_period_window"
+                    elif (lo_k is not None and min(pks_m) > lo_k[1]) or (hi_k is not None and max(pks_m) < hi_k[1]):
+                        err = "truncated_period_window"
+                    else:
+                        gcols = [c for c in ("scenario", "draw_id", "seed") if c in sub.columns]
+                        by_g = {{}}
+                        if gcols:
+                            for gk, pk, keep in zip(sub[gcols].itertuples(index=False, name=None), pks, mask):
+                                vals = by_g.setdefault(gk, [])
+                                if keep:
+                                    vals.append(pk[1])
+                        if by_g and any(
+                            not vals or (lo_k is not None and min(vals) > lo_k[1]) or (hi_k is not None and max(vals) < hi_k[1])
+                            for vals in by_g.values()
+                        ):
+                            err = "truncated_period_window"
+                        else:
+                            sub = sub.loc[mask]
         if err is None:
             ekeys = ["draw_id"] + (["seed"] if "seed" in sub.columns else [])
             sagg = _t_sagg(t_def)
@@ -1342,18 +1360,18 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         w = csv.DictWriter(fh, fieldnames=scen_hdr, lineterminator="\\n")
         w.writeheader()
         w.writerows(s_out_rows)
-    if is_wh and all_eids:
+    if is_wh:
         old_hn = base_ans.get("host_numbers") or {{}}
-        clean_hn = {{}}
-        for hk, hv in old_hn.items():
-            if hk.startswith("R:est:") and hk.rsplit(":", 1)[-1] in ("point", "lo", "hi"):
-                continue
-            if hk.startswith("R:scen:") and len(hk.split(":")) >= 4 and hk.split(":")[3] in all_eids:
-                continue
-            clean_hn[hk] = hv
-        base_ans = {{**base_ans, "host_numbers": clean_hn}}
+        clean_hn = {{
+            hk: hv for hk, hv in old_hn.items()
+            if not hk.startswith(("R:scen:", "R:cea:"))
+            and not (hk.startswith("R:est:") and hk.rsplit(":", 1)[-1] in ("point", "lo", "hi"))
+        }}
+        decs = dict(base_ans.get("decisions") or {{}})
+        decs["strategy_ranking"] = []
+        base_ans = {{**base_ans, "host_numbers": clean_hn, "decisions": decs, "recommendation": None}}
     cea_sp = cfg.get("cea_spec")
-    if isinstance(cea_sp, dict) and cea_sp.get("cost_targets") and cea_sp.get("health_target"):
+    if not is_wh and isinstance(cea_sp, dict) and cea_sp.get("cost_targets") and cea_sp.get("health_target"):
         c_cols, h_col = list(cea_sp["cost_targets"]), str(cea_sp["health_target"])
         higher = bool(cea_sp.get("higher_is_better", False))
         if h_col in ddf.columns and all(c in ddf.columns for c in c_cols):
@@ -1399,6 +1417,13 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
         w = csv.DictWriter(fh, fieldnames=cal_hdr, lineterminator="\\n")
         w.writeheader()
         w.writerows(cal_rows)
+    if is_wh:
+        scen_map = {{}}
+        scalars = {{}}
+    elif base_ans.get("verdict") in ("WITHHELD", "BLOCKED", "INVALID"):
+        base_ans["recommendation"] = None
+    elif "recommendation" not in base_ans and isinstance(base_ans.get("decisions"), dict):
+        base_ans["recommendation"] = base_ans["decisions"].get("primary_recommendation")
     ans = {{**base_ans, "scenarios": scen_map, "scalar_outputs": scalars}}
     if est_records:
         ans["estimands"] = est_records
@@ -1543,6 +1568,10 @@ _CANONICAL_REPRODUCE_SHA256S: frozenset[str] = frozenset({
     "8f0836de2dd51f2658934a36e7de996bab078dd80567ead480714a6f8b329669",
     "be03accc3eb153c169dbdda44c3dbff0113052319ad91cdace43f15fa7a34209",
     "548eacbd1a7ccb38f3abc58c384706eac08c9cae976ab3d48b72a7f766a2635a",
+    "5846b422c311d50560a4ac3e1552c3db300a414acc3b7be5fe537b3fe190ea2e",
+    "a124569ff8adf2ce324200545e281965486ddc5cd504568119201420c9f8ce13",
+    "1daf5cfc2b7fbc51dda2cabca683e5938ea8c9c0eec9bc49a490fd585d06689e",
+    "9db913be5f7758a6d79b1f408ff7aa5653e7ab368050cd9e4931b2085d3b50be",
 })
 
 
@@ -2060,15 +2089,19 @@ def holdout_coverage_viol(
     coverage_95: float | None,
     n_rows: int,
     policy: PolicyThresholds,
+    *,
+    n_periods: int | None = None,
 ) -> list[Violation]:
-    """Emit RESTRICT_CLAIMS violation capping verdict at SCOPED when holdout 95% coverage collapses."""
-    if split != "holdout" or n_rows < int(policy.holdout_min_rows):
+    """Emit RESTRICT_CLAIMS violation when holdout or rolling 95% coverage collapses."""
+    eff_n = int(n_periods if (split == "rolling" and n_periods is not None) else n_rows)
+    if split not in ("holdout", "rolling") or eff_n < int(policy.holdout_min_rows):
         return []
     cov, lim = fin_float(coverage_95), float(policy.holdout_coverage_min)
     if cov is None or cov >= lim:
         return []
-    msg = f"holdout 95% coverage {cov:.4f} < {lim:.2f} across n_rows={n_rows}; capping verdict at SCOPED"
-    return [fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:coverage", msg, cov, lim)]
+    sfx = "; capping verdict at SCOPED" if split == "holdout" else ""
+    msg = f"{split} 95% coverage {cov:.4f} < {lim:.2f} across n_periods={eff_n}{sfx}"
+    return [fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, f"{split}:coverage", msg, cov, lim)]
 
 
 def legacy_holdout_cap_viols(facts: Mapping[str, Any], policy: PolicyThresholds) -> list[Violation]:
