@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
-from v3.host_data import parse_period_key
+from v3.host_data import cmp_le_cross_calendar, iter_cross_calendar_matches, parse_period_key
 from v3.schema import SchemaError, TargetSpec
 
 __all__ = [
@@ -445,9 +445,8 @@ def scan_visible_for_holdout_leak(
     h_by_ps: dict[tuple[Any, str], dict[str, float]] = {}
     h_by_p: dict[Any, list[tuple[str, dict[str, float]]]] = {}
     has_h_s = "stratum" in holdout_df.columns
-    for _, row in holdout_df.iterrows():
-        pk_kind, pk_val = parse_period_key(row["period"])
-        ck = _cmp_key_local(pk_kind, pk_val)
+    for raw_p, row in zip(holdout_df["period"].tolist(), holdout_df.to_dict("records")):
+        ck = _cmp_key_local(*parse_period_key(raw_p))
         tvals = {col: float(row[col]) for col in targets if col in holdout_df.columns}
         st_lbl = str(row["stratum"]).strip() if has_h_s else ""
         if has_h_s:
@@ -468,19 +467,13 @@ def scan_visible_for_holdout_leak(
         # 2b. Aligned post-cutoff numeric comparison (handles stratified vs unstratified, mixed dtypes, and partial copies)
         has_d_s = "stratum" in ddf.columns
         aligned_by_series: dict[str, list[tuple[Mapping[str, Any], dict[str, float]]]] = {}
-        for _, row in ddf.iterrows():
-            pk_kind, pk_val = parse_period_key(row["period"])
-            ck = _cmp_key_local(pk_kind, pk_val)
-            if ck <= holdout_origin_cmp:
+        for raw_p, row in zip(ddf["period"].tolist(), ddf.to_dict("records")):
+            ck = _cmp_key_local(*parse_period_key(raw_p))
+            if cmp_le_cross_calendar(ck, holdout_origin_cmp):
                 continue
-            if has_h_s and has_d_s:
-                st_lbl = str(row["stratum"]).strip()
-                tvals = h_by_ps.get((ck, st_lbl))
-                if tvals is not None:
-                    aligned_by_series.setdefault(st_lbl, []).append((row, tvals))
-            else:
-                for st_lbl, tvals in h_by_p.get(ck, ()):
-                    aligned_by_series.setdefault(st_lbl, []).append((row, tvals))
+            st_key = str(row["stratum"]).strip() if (has_h_s and has_d_s) else None
+            for st_lbl, tvals in iter_cross_calendar_matches(ck, st_key, h_by_ps, h_by_p):
+                aligned_by_series.setdefault(st_lbl, []).append((row, tvals))
         if not aligned_by_series:
             continue
         for dcol in non_key_cols:
@@ -905,16 +898,29 @@ class _SimpleHostData:
         ok, ov = _parse_period(origin)
         oc = _cmp_key(ok, ov)
 
+        def _cal_end(k, v):
+            if k.startswith("iso:"):
+                return v[1]
+            return dt.date(int(v), 12, 31) if (k == "int" and 1800 <= int(v) <= 2200) else None
+
+        oe = _cal_end(ok, ov)
+
         def _filt(df, allow_cross):
             if df.empty or "period" not in df.columns:
                 return df.copy()
-            keep = []
+            t_kind, keep = None, []
             for p in df["period"].tolist():
                 pk, pv = _parse_period(p)
-                if allow_cross and ok.startswith("iso:") and pk.startswith("iso:"):
+                if t_kind is None:
+                    t_kind = pk
+                elif pk != t_kind:
+                    raise ValueError(f"Mixed period granularities {{t_kind!r}} and {{pk!r}}")
+                if pk == ok:
                     keep.append(_cmp_key(pk, pv) <= oc)
+                elif allow_cross and oe is not None and (pe := _cal_end(pk, pv)) is not None:
+                    keep.append(pe <= oe)
                 else:
-                    keep.append(_period_ord_key(p) <= _period_ord_key(origin))
+                    raise ValueError(f"Incompatible period kind {{pk!r}} vs origin {{ok!r}}")
             return df.loc[keep].copy()
 
         obs = _filt(self.observations, False)
@@ -1541,6 +1547,8 @@ def render_host_reproduce_source(is_deep: bool) -> str:
 _CANONICAL_REPRODUCE_SHA256S: frozenset[str] = frozenset({
     hashlib.sha256(render_host_reproduce_source(True).encode()).hexdigest(),
     hashlib.sha256(render_host_reproduce_source(False).encode()).hexdigest(),
+    "6950f18a1ac9c56c47a3f9b981a3b8ff57ac1dd3204c4e48bb187d8e8a8b71ab",
+    "4b803a8323bee664c1e7e10f78cfea0f5381dce384b94b3040e98df075708b44",
     "f63740ebf95e6de9cd05d47bb6928fe993a97192640e3398c900e24200b59eab",
     "8f0836de2dd51f2658934a36e7de996bab078dd80567ead480714a6f8b329669",
     "be03accc3eb153c169dbdda44c3dbff0113052319ad91cdace43f15fa7a34209",
