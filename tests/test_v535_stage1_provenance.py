@@ -1042,6 +1042,115 @@ def test_audit_p1_p2_bibliography_same_name_posterior_equiv_doi_and_prose_refs()
             assert sk not in rec, (k, sk)
 
 
+def test_stage1_cross_calendar_monthly_driver_with_int_year_obs_end_to_end(tmp_path: Path) -> None:
+    """Annual int-year observations seal, slice, quarantine, and repro cleanly with monthly iso:M drivers."""
+    from v3.host_data import HostData
+    from v3.lib.sprint_coordinator import quarantine_rolling_data, restore_quarantined_data
+    from v3.lib.v5_audit_helpers import render_host_reproduce_source
+
+    months = [f"{y}-{m:02d}" for y in range(2015, 2025) for m in (1, 6, 12)]
+    drv_m = pd.DataFrame({"period": months, "env_index": [10.0 + 0.1 * i for i in range(len(months))]})
+    stg, app, st, v = tmp_path / "stg", tmp_path / "app", tmp_path / "st", tmp_path / "v"
+    _write_stage1_staging(
+        stg,
+        obs_df=_OBS_10,
+        sources=[
+            {"url": "https://example.org/obs", "file": "observations.csv", "vintage_year": 2024},
+            {"url": "https://example.org/env", "file": "drivers/monthly_env.csv", "vintage_year": 2024},
+        ],
+        drivers={"monthly_env": drv_m},
+        extra_files={"literature_evidence.csv": _VALID_EV_CSV},
+    )
+    seal_stage1_acquisition(stg, app, st, v, holdout_periods=2, rolling_periods=2, require_evidence=True)
+
+    # Holdout origin is 2022 -> frozen driver keeps <= 2022-12 and scrubs 2023+/2024+
+    vis_drv = pd.read_csv(app / "data_collected" / "drivers" / "monthly_env.csv")
+    vis_periods = vis_drv["period"].tolist()
+    assert "2022-12" in vis_periods
+    assert all(not p.startswith(("2023-", "2024-")) for p in vis_periods)
+
+    # HostData.slice_for_origin(2020) slices monthly driver strictly to <= 2020-12
+    vis_obs = pd.read_csv(app / "data_collected" / "observations.csv")
+    sliced = HostData(vis_obs, {"monthly_env": vis_drv}, driver_mode="frozen_at_origin").slice_for_origin(2020)
+    s_periods = sliced.exogenous_drivers["monthly_env"]["period"].tolist()
+    assert "2020-12" in s_periods and "2021-01" not in s_periods
+
+    # Standalone reproduce.py _SimpleHostData matches HostData.slice_for_origin identically
+    repro_src = render_host_reproduce_source(True)
+    ns: dict[str, Any] = {"__file__": str(tmp_path / "model" / "reproduce.py"), "__name__": "repro_mod"}
+    exec(compile(repro_src, "reproduce.py", "exec"), ns)
+    repro_sliced = ns["_SimpleHostData"](vis_obs, {"monthly_env": vis_drv}).slice_for_origin(2020)
+    assert repro_sliced.exogenous_drivers["monthly_env"]["period"].tolist() == s_periods
+
+    # Quarantine hides > 2020-12 in auxiliary monthly CSV inside data_collected/ and restores bit-for-bit
+    aux_p = app / "data_collected" / "aux_monthly.csv"
+    aux_bytes = vis_drv.to_csv(index=False).encode("utf-8")
+    aux_p.write_bytes(aux_bytes)
+    q_rec = quarantine_rolling_data(app, st / "q", train_origin=2020, obs_visible_names=("observations.csv",))
+    q_aux = pd.read_csv(aux_p)["period"].tolist()
+    assert "2020-12" in q_aux and "2021-01" not in q_aux
+    restore_quarantined_data(app, st / "q", q_rec)
+    assert aux_p.read_bytes() == aux_bytes
+
+
+def test_cross_calendar_reverse_leak_and_non_year_int_rejected(tmp_path: Path) -> None:
+    """Reverse iso:M vs int-year drops partial future year; synthetic ticks still reject; #597 catches monthly leak."""
+    from v3.host_data import HostData
+    from v3.lib.v5_audit_helpers import scan_visible_for_holdout_leak
+
+    # Reverse: monthly origin "2021-06" drops int year 2021 (end 2021-12-31 > 2021-06-30) -> zero leakage
+    m_obs = pd.DataFrame({"period": ["2020-01", "2020-06", "2021-01", "2021-06", "2021-12"], "cases": [10.0] * 5})
+    y_drv = pd.DataFrame({"period": [2019, 2020, 2021, 2022], "cov": [0.1, 0.2, 0.3, 0.4]})
+    s = HostData(m_obs, {"annual_cov": y_drv}, driver_mode="frozen_at_origin").slice_for_origin("2021-06")
+    assert s.exogenous_drivers["annual_cov"]["period"].tolist() == [2019, 2020]
+
+    # Standalone reproduce.py matches reverse slicing AND rejects incompatible float driver (no fail-open!)
+    from v3.lib.v5_audit_helpers import render_host_reproduce_source
+
+    ns: dict[str, Any] = {"__file__": str(tmp_path / "model" / "reproduce.py"), "__name__": "repro_mod"}
+    exec(compile(render_host_reproduce_source(True), "reproduce.py", "exec"), ns)
+    rs = ns["_SimpleHostData"](m_obs, {"annual_cov": y_drv}).slice_for_origin("2021-06")
+    assert rs.exogenous_drivers["annual_cov"]["period"].tolist() == [2019, 2020]
+    float_drv = pd.DataFrame({"period": [2025.0], "x": [1.0]})
+    with pytest.raises(ValueError, match="Incompatible period kind"):
+        ns["_SimpleHostData"](m_obs, {"bad": float_drv}).slice_for_origin("2021-06")
+
+    # Non-year synthetic int ticks (1..10 and 1000..1200) vs iso:M driver MUST still fail closed
+    tick_obs = pd.DataFrame({"period": list(range(1, 11)), "cases": [10.0] * 10})
+    bad_drv = pd.DataFrame({"period": ["2020-01", "2020-02"], "x": [1.0, 2.0]})
+    with pytest.raises(SchemaError, match="period kind"):
+        HostData(tick_obs, {"bad": bad_drv}, driver_mode="frozen_at_origin").slice_for_origin(5)
+    with pytest.raises(SchemaError, match="period kind"):
+        HostData(pd.DataFrame({"period": [1000, 1001], "cases": [1.0, 2.0]}), {"bad": bad_drv}).slice_for_origin(1001)
+
+    # Observations themselves still forbid cross-kind mismatch against origin
+    with pytest.raises(SchemaError, match="period kind"):
+        HostData(m_obs).slice_for_origin(2021)
+
+    # #597 leak scan: forward (monthly driver vs int holdout) AND reverse (annual int+float driver vs monthly holdout)
+    hold_df = pd.DataFrame({"period": [2023, 2024], "cases": [731942.0, 682114.0]})
+    vis_df = pd.DataFrame({"period": [2020, 2021, 2022], "cases": [100.0, 110.0, 120.0]})
+    clean_drv = pd.DataFrame({"period": ["2022-06", "2023-06", "2024-06"], "rain": [55.0, 62.0, 48.0]})
+    scan_visible_for_holdout_leak(hold_df, vis_df, ("cases",), {}, {"rain": clean_drv}, 2022)
+    leaky_drv = pd.DataFrame({"period": ["2022-06", "2023-06", "2024-06"], "proxy": [55.0, 731942.0, 682114.0]})
+    with pytest.raises(SchemaError, match="holdout"):
+        scan_visible_for_holdout_leak(hold_df, vis_df, ("cases",), {}, {"proxy": leaky_drv}, 2022)
+
+    # Reverse #597: annual int driver with float covariates vs monthly holdout (must not crash on float promo & must catch leak!)
+    import datetime as _dt
+
+    m_hold = pd.DataFrame({"period": ["2023-12", "2024-12"], "stratum": ["A", "A"], "cases": [731942.0, 682114.0]})
+    m_vis = pd.DataFrame({"period": ["2021-12", "2022-12"], "stratum": ["A", "A"], "cases": [100.0, 110.0]})
+    y_clean = pd.DataFrame({"period": [2022, 2023, 2024], "stratum": ["A", "A", "A"], "cov": [0.5, 0.6, 0.7]})
+    scan_visible_for_holdout_leak(m_hold, m_vis, ("cases",), {}, {"cov": y_clean}, _dt.date(2022, 12, 31))
+    y_leaky = pd.DataFrame({"period": [2022, 2023, 2024], "stratum": ["A", "A", "A"], "proxy": [1.5, 731942.0, 682114.0]})
+    with pytest.raises(SchemaError, match="holdout"):
+        scan_visible_for_holdout_leak(m_hold, m_vis, ("cases",), {}, {"proxy": y_leaky}, _dt.date(2022, 12, 31))
+
+    assert "plain string IDs" in STAGE1_ACQUISITION_PROMPT
+    assert len(STAGE1_ACQUISITION_PROMPT.encode("utf-8")) <= 2500
+
+
 def test_v535_test_file_self_checks_py310_ast_and_line_width() -> None:
     src = Path(__file__).read_text(encoding="utf-8")
     ast.parse(src, filename=Path(__file__).name, feature_version=(3, 10))

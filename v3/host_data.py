@@ -76,6 +76,65 @@ def _cmp_key(kind: str, key: Any) -> Any:
     return key[1] if kind.startswith("iso:") else key
 
 
+def _cal_end_val(val: Any) -> dt.date | None:
+    if isinstance(val, dt.date) and not isinstance(val, dt.datetime):
+        return val
+    if isinstance(val, (int, np.integer)) and not isinstance(val, bool) and 1800 <= int(val) <= 2200:
+        return dt.date(int(val), 12, 31)
+    return None
+
+
+def period_le(
+    row_pk: tuple[str, Any],
+    ref_pk: tuple[str, Any],
+    label: str,
+    *,
+    allow_cross_calendar: bool = False,
+) -> bool:
+    """Return True iff row_pk <= ref_pk; optionally bridge calendar-year int (1800-2200) and ISO spans."""
+    r_kind, r_key = row_pk
+    o_kind, o_key = ref_pk
+    if r_kind == o_kind:
+        return bool(_cmp_key(r_kind, r_key) <= _cmp_key(o_kind, o_key))
+    if allow_cross_calendar:
+        r_raw = r_key[1] if r_kind.startswith("iso:") else (r_key if r_kind == "int" else None)
+        o_raw = o_key[1] if o_kind.startswith("iso:") else (o_key if o_kind == "int" else None)
+        r_end, o_end = _cal_end_val(r_raw), _cal_end_val(o_raw)
+        if r_end is not None and o_end is not None:
+            return r_end <= o_end
+    raise SchemaError(f"{label} period kind {r_kind!r} != origin kind {o_kind!r}")
+
+
+def cmp_le_cross_calendar(a: Any, b: Any) -> bool:
+    """Compare scalar/date period keys, bridging calendar-year int (1800-2200) and datetime.date."""
+    num_t = (int, float, np.integer, np.floating)
+    if type(a) is type(b) or (isinstance(a, num_t) and isinstance(b, num_t)):
+        return bool(a <= b)
+    ae, be = _cal_end_val(a), _cal_end_val(b)
+    return bool(ae <= be) if (ae is not None and be is not None) else bool(a <= b)
+
+
+def iter_cross_calendar_matches(
+    ck: Any,
+    st_lbl: str | None,
+    h_by_ps: Mapping[tuple[Any, str], Any],
+    h_by_p: Mapping[Any, Sequence[tuple[str, Any]]],
+) -> list[tuple[str, Any]]:
+    """Resolve bidirectional date<->int-year holdout entries for stratified or unstratified scan."""
+    ce = _cal_end_val(ck)
+    if ck in h_by_p:
+        m_keys: tuple[Any, ...] = (ck,)
+    elif ce is not None and ck is ce and ce.year in h_by_p:
+        m_keys = (ce.year,)
+    elif ce is not None and ck is not ce:
+        m_keys = tuple(k for k in h_by_p if type(k) is dt.date and k.year == ce.year)
+    else:
+        return []
+    if st_lbl is not None:
+        return [(st_lbl, tv) for mk in m_keys if (tv := h_by_ps.get((mk, st_lbl))) is not None]
+    return [pair for mk in m_keys for pair in h_by_p.get(mk, ())]
+
+
 def _filter_period_df(
     df: pd.DataFrame,
     period_col: str,
@@ -88,7 +147,7 @@ def _filter_period_df(
 ) -> pd.DataFrame:
     if period_col not in df.columns:
         raise SchemaError(f"{label} missing period column {period_col!r}")
-    origin_cmp = _cmp_key(origin_kind, origin_key)
+    origin_pk = (origin_kind, origin_key)
     table_kind: str | None = None
     drvs = df["driver"].tolist() if allowed_drivers is not None else (None,) * len(df)
     keep: list[bool] = []
@@ -98,9 +157,8 @@ def _filter_period_df(
             table_kind = kind
         elif kind != table_kind:
             raise SchemaError(f"{label} mixes period granularities {table_kind!r} and {kind!r}")
-        if not (allow_cross_iso and origin_kind.startswith("iso:") and kind.startswith("iso:")) and kind != origin_kind:
-            raise SchemaError(f"{label} period kind {kind!r} != origin kind {origin_kind!r}")
-        keep.append((allowed_drivers is not None and str(drv_name) in allowed_drivers) or _cmp_key(kind, key) <= origin_cmp)
+        le = period_le((kind, key), origin_pk, label, allow_cross_calendar=allow_cross_iso)
+        keep.append((allowed_drivers is not None and str(drv_name) in allowed_drivers) or le)
     return df.loc[keep].copy()
 
 

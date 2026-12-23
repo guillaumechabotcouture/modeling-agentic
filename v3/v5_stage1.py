@@ -24,7 +24,7 @@ import pandas as pd
 import yaml
 
 from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
-from v3.host_data import parse_period_key
+from v3.host_data import parse_period_key, period_le
 from v3.host_ledger import hash_bytes, verify_dir_isolation
 from v3.lib.dmb_format import build_stage1_data_manifest
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
@@ -82,7 +82,7 @@ Write these files with verified empirical data (do not build models or split hol
 3. `data_collected/sources.json`: `{"sources": [...]}` with non-empty `url` or `citation`,
    `retrieval_note` (sealed host-side), `"file"` (`observations.csv`, `drivers/<name>.csv`,
    or `literature_evidence.csv`) binding every staged CSV, and optional 4-digit `vintage_year`.
-4. `data_collected/study_proposal.yaml`: `targets`, `scenarios`, `baseline_scenario`
+4. `data_collected/study_proposal.yaml`: `targets`, `scenarios` (plain string IDs), `baseline_scenario`
    (factual/historical series, not counterfactual), optional `active_scenario`, `claim_ids`,
    `policy_claim_ids`, `probe_levers` (1-2 active-scenario levers: `lever_id` or
    `[lever_id, unit_cost]`), `periods_per_year`, `discount_rate`, optional `holdout_periods`,
@@ -311,7 +311,7 @@ def _validate_observations(obs_path, declared_targets):
     return df, targets, *_index_obs_periods(df, has_s)
 
 
-def _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future):
+def _scrub_driver_frame(csv_p, h_pk, allow_future):
     ddf = _read_period_csv(csv_p, f"Driver CSV {csv_p.name}")
     if "stratum" in ddf.columns and not ddf["stratum"].isna().any():
         ddf["stratum"] = ddf["stratum"].astype(str).str.strip()
@@ -321,13 +321,12 @@ def _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future):
         d_kind = d_kind or kind
         if kind != d_kind:
             raise SchemaError(f"Driver CSV {csv_p.name} mixes period granularities {d_kind!r} and {kind!r}")
-        if not (h_kind.startswith("iso:") and kind.startswith("iso:")) and kind != h_kind:
-            raise SchemaError(f"Driver CSV {csv_p.name} period kind {kind!r} != observations kind {h_kind!r}")
-        keep.append(allow_future or (_cmp_key(kind, key) <= h_cmp))
+        le = period_le((kind, key), h_pk, f"Driver CSV {csv_p.name}", allow_cross_calendar=True)
+        keep.append(allow_future or le)
     return ddf.loc[keep].copy()
 
 
-def _load_and_scrub_drivers(drivers_dir, h_kind, h_cmp, driver_mode, allowed_drv, targets=()):
+def _load_and_scrub_drivers(drivers_dir, h_pk, driver_mode, allowed_drv, targets=()):
     if not drivers_dir.exists():
         return {}
     if not drivers_dir.is_dir():
@@ -339,7 +338,7 @@ def _load_and_scrub_drivers(drivers_dir, h_kind, h_cmp, driver_mode, allowed_drv
         if csv_p.is_symlink() or not csv_p.is_file() or not _SAFE_NAME_RE.match(csv_p.stem):
             raise SchemaError(f"Invalid or symlinked driver CSV: {csv_p}")
         allow_future = driver_mode == "realized_exogenous" and (allowed_set is None or csv_p.stem in allowed_set)
-        scrubbed = _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future)
+        scrubbed = _scrub_driver_frame(csv_p, h_pk, allow_future)
         check_driver_no_target_cols(csv_p.name, list(scrubbed.columns), targets)
         out[csv_p.stem] = scrubbed
     return out
@@ -438,7 +437,7 @@ def seal_stage1_acquisition(
         obs_df, row_cmps, ord_cmps, p_map, prop, holdout_periods=holdout_periods, rolling_periods=rolling_periods,
     )
     drivers = _load_and_scrub_drivers(
-        data_root / "drivers", p_kind, h_cmp, prop["driver_mode"], prop["allowed_realized_drivers"], targets
+        data_root / "drivers", parse_period_key(split["holdout_origin"]), prop["driver_mode"], prop["allowed_realized_drivers"], targets
     )
     ev_df = validate_literature_evidence(data_root / "literature_evidence.csv", required=require_evidence)
     valid_files = {"observations.csv", *(f"drivers/{n}.csv" for n in drivers), *(["literature_evidence.csv"] if ev_df is not None else [])}

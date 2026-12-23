@@ -37,7 +37,7 @@ from typing import Any, Callable, Mapping, Sequence
 import pandas as pd
 import yaml
 
-from v3.host_data import parse_period_key
+from v3.host_data import parse_period_key, period_le
 from v3.lib.sprint_evaluator import (
     EvaluatorDecision,
     _round_opt,
@@ -446,20 +446,12 @@ def quarantine_rolling_data(
             if "period" not in df.columns or df.empty:
                 continue
             keep_mask: list[bool] = []
-            o_kind, o_val = origin_key
-            o_cmp = o_val[1] if o_kind.startswith("iso:") else o_val
             for val in df["period"].tolist():
                 try:
                     pk_kind, pk_val = parse_period_key(val)
                 except Exception as exc:
                     raise SchemaError(f"Ambiguous period value {val!r} in {rel} during train-only quarantine") from exc
-                cross_iso = o_kind.startswith("iso:") and pk_kind.startswith("iso:")
-                if not cross_iso and pk_kind != o_kind:
-                    raise SchemaError(
-                        f"Incompatible period kind {pk_kind!r} vs origin {o_kind!r} in {rel} during quarantine"
-                    )
-                pk_cmp = pk_val[1] if pk_kind.startswith("iso:") else pk_val
-                keep_mask.append(pk_cmp <= o_cmp)
+                keep_mask.append(period_le((pk_kind, pk_val), origin_key, f"{rel} during quarantine", allow_cross_calendar=True))
             if all(keep_mask):
                 continue
             # Includes both partial-rolling AND all-future (not any(keep_mask)) observation CSVs!
