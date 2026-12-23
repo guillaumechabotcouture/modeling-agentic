@@ -30,6 +30,12 @@ _EPI = frozenset({"observable", "health_flow", "event_metric"})
 _COST = frozenset({"cost_flow"})
 _RES = frozenset({"resource_flow"})
 _FLOW_KEYS = ("treated", "wasted", "screened_negative", "billed")
+_SCH = FailureCode.SCHEMA_VALIDATION_ERROR
+_NF = FailureCode.NONFINITE_OUTPUT
+_CONS = FailureCode.CONSERVATION_VIOLATION
+_SEED = FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL
+_TB = FailureCode.TREATED_BILLED_MISMATCH
+_PS = FailureCode.PRICE_SCALING_INVARIANCE_FAIL
 
 
 def _arr(df, col):
@@ -45,12 +51,8 @@ def _within_tol(a, b, atol, rtol):
     return ok, worst
 
 
-def _is_net_cost(target):
-    return bool(target.cost_basis and target.cost_basis.strip().lower().startswith("net"))
-
-
-def _is_gross_undisc(target):
-    return not (target.cost_basis and target.cost_basis.strip().lower().startswith(("net", "discounted")))
+def _has_basis(target, pfx):
+    return bool(target.cost_basis and target.cost_basis.strip().lower().startswith(pfx))
 
 
 # ---------------------------------------------------------------------------
@@ -83,7 +85,7 @@ class ProbeConfig:
 
     def active_lever_ids(self) -> tuple[str, ...]:
         """Return all active lever IDs scaled together in multi-lever portfolios."""
-        return self.lever_ids if self.lever_ids else (self.lever_id,)
+        return self.lever_ids or (self.lever_id,)
 
 
 @runtime_checkable
@@ -166,13 +168,11 @@ def _lever_targets(targets, lever_ids, kinds, flow_roles=None):
 def _check_conservation_target(df, target, pol, tag):
     col, vals = target.target_id, _arr(df, target.target_id)
     if target.conservation_role == "ledger_residual":
-        mx = float(np.abs(vals).max())
-        if mx > pol.conservation_rel_tol:
-            return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
+        if (mx := float(np.abs(vals).max())) > pol.conservation_rel_tol:
+            return [fail_v(_CONS, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
         return []
-    lo = float(vals.min())
-    if lo < pol.min_state_tol:
-        return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "state < min_state_tol", lo, pol.min_state_tol)]
+    if (lo := float(vals.min())) < pol.min_state_tol:
+        return [fail_v(_CONS, f"{tag}:{col}", "state < min_state_tol", lo, pol.min_state_tol)]
     if target.conservation_role == "total_mass":
         grp_cols = [c for c in ("scenario", "draw_id", "seed", "stratum") if c in df.columns]
         for _, grp in df.groupby(grp_cols, sort=False):
@@ -180,17 +180,17 @@ def _check_conservation_target(df, target, pol, tag):
             if s.size >= 2:
                 ok, w = _within_tol(s, np.full_like(s, s[0]), pol.probe_atol, pol.conservation_rel_tol)
                 if not ok:
-                    return [fail_v(FailureCode.CONSERVATION_VIOLATION, f"{tag}:{col}", "mass drift > tol", w, pol.conservation_rel_tol)]
+                    return [fail_v(_CONS, f"{tag}:{col}", "mass drift > tol", w, pol.conservation_rel_tol)]
     return []
 
 
 def _validate_frame(df, manifest, pol, tag, exp_scenarios, exp_seeds, n_draws):
     if not isinstance(df, pd.DataFrame) or df.empty:
-        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, tag, "empty or non-DataFrame forecast output")]
+        return [fail_v(_SCH, tag, "empty or non-DataFrame forecast output")]
     req_cols = {"scenario", "draw_id", "period", "seed"} | {t.target_id for t in manifest.targets}
     missing = sorted(req_cols - set(df.columns))
     if missing:
-        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, tag, f"missing required columns: {missing}")]
+        return [fail_v(_SCH, tag, f"missing required columns: {missing}")]
     grid_viols = validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag)
     if grid_viols:
         return grid_viols
@@ -200,13 +200,13 @@ def _validate_frame(df, manifest, pol, tag, exp_scenarios, exp_seeds, n_draws):
         col = t.target_id
         if col in bad:
             continue
-        vals = _arr(df, col)
         if t.kind == "conservation":
             viols.extend(_check_conservation_target(df, t, pol, tag))
-        if t.kind == "resource_flow" and float(vals.min()) < -pol.probe_atol:
-            viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative resource flow", float(vals.min()), 0.0))
-        if t.kind == "cost_flow" and not _is_net_cost(t) and float(vals.min()) < -pol.probe_atol:
-            viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{col}", "negative gross cost", float(vals.min()), 0.0))
+        if (t.kind == "resource_flow" or (t.kind == "cost_flow" and not _has_basis(t, "net"))) and (
+            vmin := float(_arr(df, col).min())
+        ) < -pol.probe_atol:
+            msg = "negative resource flow" if t.kind == "resource_flow" else "negative gross cost"
+            viols.append(fail_v(_TB, f"{tag}:{col}", msg, vmin, 0.0))
     return viols
 
 
@@ -250,7 +250,7 @@ def _check_replay(df_act, df_rep, all_cols):
     for col in all_cols:
         diff = np.abs(_arr(m_rep, f"{col}_l") - _arr(m_rep, f"{col}_r"))
         if not np.isfinite(diff).all() or float(diff.max()) > 0.0:
-            return [fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"replay:{col}", "same seed mismatch")]
+            return [fail_v(_SEED, f"replay:{col}", "same seed mismatch")]
     return []
 
 
@@ -259,8 +259,8 @@ def _check_seeds(df_act, df_rep, df_b, manifest, pol, seeds_a, seeds_b):
     epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
     viols = _check_replay(df_act, df_rep, all_cols)
     a_idx, b_idx = df_act.copy(), df_b.copy()
-    a_idx["_rep"] = a_idx["seed"].astype(int).map({int(s): i for i, s in enumerate(seeds_a)})
-    b_idx["_rep"] = b_idx["seed"].astype(int).map({int(s): i for i, s in enumerate(seeds_b)})
+    for fr, sds in ((a_idx, seeds_a), (b_idx, seeds_b)):
+        fr["_rep"] = fr["seed"].astype(int).map({int(s): i for i, s in enumerate(sds)})
     m_sb, sb_err = merge_strict(a_idx, b_idx, all_cols, seed_key="_rep")
     if sb_err or m_sb is None:
         return viols + sb_err
@@ -268,14 +268,10 @@ def _check_seeds(df_act, df_rep, df_b, manifest, pol, seeds_a, seeds_b):
         for col in all_cols:
             ok, worst = _within_tol(_arr(m_sb, f"{col}_l"), _arr(m_sb, f"{col}_r"), pol.probe_atol, 0.0)
             if not ok:
-                viols.append(
-                    fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, f"ode:{col}", "ODE varied with seed", fin_float(worst), 0.0)
-                )
+                viols.append(fail_v(_SEED, f"ode:{col}", "ODE varied with seed", fin_float(worst), 0.0))
                 break
-    else:
-        max_var = max(float(np.abs(_arr(m_sb, f"{c}_l") - _arr(m_sb, f"{c}_r")).max()) for c in epi_cols)
-        if max_var == 0.0:
-            viols.append(fail_v(FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL, "stoch_seed", "stochastic ignored seed", 0.0))
+    elif max(float(np.abs(_arr(m_sb, f"{c}_l") - _arr(m_sb, f"{c}_r")).max()) for c in epi_cols) == 0.0:
+        viols.append(fail_v(_SEED, "stoch_seed", "stochastic ignored seed", 0.0))
     return viols
 
 
@@ -294,14 +290,14 @@ def _resolve_unit_cost(df, draws, cfg, pol):
         return None, False, []
     if isinstance(uc, str):
         if uc not in draws.columns or pd.api.types.is_bool_dtype(draws[uc]) or not pd.api.types.is_numeric_dtype(draws[uc]):
-            return None, False, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, uc, "invalid unit_cost col")]
+            return None, False, [fail_v(_SCH, uc, "invalid unit_cost col")]
         per_draw = draws.reset_index(drop=True)[uc].to_numpy(dtype=float)
         if not np.isfinite(per_draw).all():
-            return None, False, [fail_v(FailureCode.NONFINITE_OUTPUT, uc, "non-finite unit_cost")]
+            return None, False, [fail_v(_NF, uc, "non-finite unit_cost")]
         vec = per_draw[df["draw_id"].astype(int).to_numpy()]
         return vec, bool((np.abs(vec) <= pol.probe_atol).all()), []
     if isinstance(uc, bool) or not isinstance(uc, (int, float)) or not math.isfinite(float(uc)):
-        return None, False, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "unit_cost", "invalid unit_cost")]
+        return None, False, [fail_v(_SCH, "unit_cost", "invalid unit_cost")]
     val = float(uc)
     return np.full(len(df), val, dtype=float), abs(val) <= pol.probe_atol, []
 
@@ -319,20 +315,16 @@ def _check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag):
         nb_c = [c for r in _FLOW_KEYS[:3] for c in g[r]] if g else all_nb
         qty = _sum_cols(df, b_c) if b_c else _sum_cols(df, nb_c)
         totals = [t for t in g_costs if getattr(t, "cost_role", None) == "total"]
-        use_c = totals if totals else g_costs
-        cols = [t.target_id for t in use_c]
+        cols = [t.target_id for t in (totals or g_costs)]
         ok, w = _within_tol(_sum_cols(df, cols), qty * uc_vec, pol.probe_atol, 1e-4)
         if not ok:
-            viols.append(
-                fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{'+'.join(cols)}", "cost != qty*unit_cost", fin_float(w), 1e-4)
-            )
+            viols.append(fail_v(_TB, f"{tag}:{'+'.join(cols)}", "cost != qty*unit_cost", fin_float(w), 1e-4))
     return viols
 
 
 def _check_lever_billing_one(df, uc_vec, manifest, lid, pol, tag):
     viols = []
     res_t = _lever_targets(manifest.targets, lid, _RES)
-    cost_t = [t for t in _lever_targets(manifest.targets, lid, _COST) if _is_gross_undisc(t)]
     groups: dict[tuple[str | None, str | None], dict[str, list[str]]] = {}
     for t in res_t:
         groups.setdefault((t.perspective, t.cost_basis), {r: [] for r in _FLOW_KEYS})[str(t.flow_role)].append(t.target_id)
@@ -341,9 +333,10 @@ def _check_lever_billing_one(df, uc_vec, manifest, lid, pol, tag):
         if roles["billed"] and nb:
             ok, w = _within_tol(_sum_cols(df, roles["billed"]), _sum_cols(df, nb), pol.probe_atol, 1e-4)
             if not ok:
-                viols.append(fail_v(FailureCode.TREATED_BILLED_MISMATCH, f"{tag}:{lid}:{key}", "billed != sum(flows)", fin_float(w), 1e-4))
-    if uc_vec is not None and cost_t and res_t:
-        viols.extend(_check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag))
+                viols.append(fail_v(_TB, f"{tag}:{lid}:{key}", "billed != sum(flows)", fin_float(w), 1e-4))
+    if uc_vec is not None and res_t:
+        if cost_t := [t for t in _lever_targets(manifest.targets, lid, _COST) if not _has_basis(t, ("net", "discounted"))]:
+            viols.extend(_check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag))
     return viols
 
 
@@ -351,12 +344,11 @@ def _check_billing_parity(df, draws, manifest, cfg, pol, probe_tag):
     uc_vec, _, uc_err = _resolve_unit_cost(df, draws, cfg, pol)
     if uc_err:
         return uc_err
-    viols = []
     lids = cfg.active_lever_ids()
-    for lid in lids:
-        use_uc = uc_vec if (len(lids) == 1 or lid == cfg.lever_id) else None
-        viols.extend(_check_lever_billing_one(df, use_uc, manifest, lid, pol, probe_tag))
-    return viols
+    return [
+        v for lid in lids
+        for v in _check_lever_billing_one(df, uc_vec if (len(lids) == 1 or lid == cfg.lever_id) else None, manifest, lid, pol, probe_tag)
+    ]
 
 
 def _check_gross_price_scaling(merged, gross_cost, all_zero_uc, pol):
@@ -365,11 +357,11 @@ def _check_gross_price_scaling(merged, gross_cost, all_zero_uc, pol):
         c1, c2 = _arr(merged, f"{col}_l"), _arr(merged, f"{col}_r")
         if all_zero_uc:
             if float(np.abs(c1).max()) > pol.probe_atol or float(np.abs(c2).max()) > pol.probe_atol:
-                viols.append(fail_v(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "non-zero cost when unit_cost=0"))
+                viols.append(fail_v(_PS, col, "non-zero cost when unit_cost=0"))
         else:
             ok, worst = _within_tol(c2, 2.0 * c1, pol.probe_atol, 1e-4)
             if float(c1.sum()) <= pol.probe_atol or not ok:
-                viols.append(fail_v(FailureCode.PRICE_SCALING_INVARIANCE_FAIL, col, "cost failed 2x scaling", fin_float(worst), 1e-4))
+                viols.append(fail_v(_PS, col, "cost failed 2x scaling", fin_float(worst), 1e-4))
     return viols
 
 
@@ -378,9 +370,10 @@ def _check_price_probe(df_act, df_p2, draws, manifest, cfg, pol):
     other_lids = tuple(lid for lid in lids if lid != cfg.lever_id)
     epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
     res_cols = [t.target_id for t in _lever_targets(manifest.targets, lids, _RES)]
-    other_cost = [t.target_id for t in _lever_targets(manifest.targets, other_lids, _COST) if _is_gross_undisc(t)] if other_lids else []
-    gross_cost = [t.target_id for t in _lever_targets(manifest.targets, cfg.lever_id, _COST) if _is_gross_undisc(t)]
-    viols = _parity_check(df_p2, df_act, epi_cols + res_cols + other_cost, FailureCode.PRICE_SCALING_INVARIANCE_FAIL, pol, 1e-6)
+    _gross = lambda ls: [t.target_id for t in _lever_targets(manifest.targets, ls, _COST) if not _has_basis(t, ("net", "discounted"))]
+    other_cost = _gross(other_lids) if other_lids else []
+    gross_cost = _gross(cfg.lever_id)
+    viols = _parity_check(df_p2, df_act, epi_cols + res_cols + other_cost, _PS, pol, 1e-6)
     _, all_zero_uc, uc_err = _resolve_unit_cost(df_act, draws, cfg, pol)
     viols.extend(uc_err)
     if gross_cost and not uc_err:
@@ -392,88 +385,93 @@ def _check_price_probe(df_act, df_p2, draws, manifest, cfg, pol):
     return viols
 
 
+def _first_nonpos(df, cols, code, msg, atol):
+    for col in cols:
+        if float(_arr(df, col).sum()) <= atol:
+            return [fail_v(code, col, msg, 0.0, atol)]
+    return []
+
+
 def _check_lever_bounds(df, draws, manifest, cfg, pol, code, *, expect_zero):
     lids = cfg.active_lever_ids()
-    cost_targets = _lever_targets(manifest.targets, lids, _COST)
-    res_targets = _lever_targets(manifest.targets, lids, _RES)
     if expect_zero:
-        for col in [t.target_id for t in cost_targets + res_targets]:
-            vmax = float(np.abs(_arr(df, col)).max())
-            if vmax > pol.probe_atol:
+        for col in [t.target_id for t in _lever_targets(manifest.targets, lids, _COST | _RES)]:
+            if (vmax := float(np.abs(_arr(df, col)).max())) > pol.probe_atol:
                 return [fail_v(code, col, "non-zero lever flow/cost at zero coverage", vmax, 0.0)]
         return []
     for lid in lids:
         l_res = _lever_targets(manifest.targets, lid, _RES)
-        billed_cols = [t.target_id for t in l_res if t.flow_role == "billed"]
-        act_res = billed_cols or [t.target_id for t in l_res]
-        for col in act_res:
-            if float(_arr(df, col).sum()) <= pol.probe_atol:
-                return [fail_v(code, col, "zero billed/resource flow at zero efficacy", 0.0, pol.probe_atol)]
+        act_res = [t.target_id for t in l_res if t.flow_role == "billed"] or [t.target_id for t in l_res]
+        if err := _first_nonpos(df, act_res, code, "zero billed/resource flow at zero efficacy", pol.probe_atol):
+            return err
     _, all_zero_uc, uc_err = _resolve_unit_cost(df, draws, cfg, pol)
-    if uc_err:
+    if uc_err or all_zero_uc:
         return uc_err
-    if not all_zero_uc:
-        for ct in _lever_targets(manifest.targets, cfg.lever_id, _COST):
-            if _is_gross_undisc(ct) and float(_arr(df, ct.target_id).sum()) <= pol.probe_atol:
-                return [fail_v(code, ct.target_id, "zero gross cost at zero efficacy", 0.0, pol.probe_atol)]
-    return []
+    gross = [t.target_id for t in _lever_targets(manifest.targets, cfg.lever_id, _COST) if not _has_basis(t, ("net", "discounted"))]
+    return _first_nonpos(df, gross, code, "zero gross cost at zero efficacy", pol.probe_atol)
 
 
 def _has_schema_err(viols):
-    return any(v.code == FailureCode.SCHEMA_VALIDATION_ERROR for v in viols)
+    return any(v.code == _SCH for v in viols)
 
 
-def _run_seed_probes(call_active, manifest, cfg, pol, df_act, seeds_a, n_draws):
+def _probe_call(call_active, ctx, seeds, tag, ovr=None):
+    manifest, cfg, pol, n_draws = ctx
+    df = call_active(seeds, ovr)
+    return df, _validate_frame(df, manifest, pol, tag, (cfg.active_scenario,), seeds, n_draws)
+
+
+def _run_seed_probes(call_active, ctx, df_act, seeds_a):
+    manifest, cfg, pol, _ = ctx
     seeds_b = tuple(s + 1001 for s in seeds_a)
-    df_rep, df_sb = call_active(seeds_a), call_active(seeds_b)
-    v_s = _validate_frame(df_rep, manifest, pol, "replay", (cfg.active_scenario,), seeds_a, n_draws) + _validate_frame(
-        df_sb, manifest, pol, "alt_seed", (cfg.active_scenario,), seeds_b, n_draws
-    )
+    df_rep, v_rep = _probe_call(call_active, ctx, seeds_a, "replay")
+    df_sb, v_sb = _probe_call(call_active, ctx, seeds_b, "alt_seed")
+    v_s = v_rep + v_sb
     if not _has_schema_err(v_s):
         v_s.extend(_check_seeds(df_act, df_rep, df_sb, manifest, pol, seeds_a, seeds_b))
     return v_s
 
 
-def _run_dt_probe(call_active, manifest, cfg, pol, df_act, seeds_a, n_draws):
+def _run_dt_probe(call_active, ctx, df_act, seeds_a):
+    manifest, _, pol, _ = ctx
     if manifest.engine.discretization in ("exact_ssa", "adaptive_ode"):
         return []
     epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
-    df_dt2 = call_active(seeds_a, ProbeOverrides(dt_scale=0.5))
-    v_dt = _validate_frame(df_dt2, manifest, pol, "dt_halving", (cfg.active_scenario,), seeds_a, n_draws)
+    df_dt2, v_dt = _probe_call(call_active, ctx, seeds_a, "dt_halving", ProbeOverrides(dt_scale=0.5))
     if _has_schema_err(v_dt):
         return v_dt
     dt_z = pol.probe_mcse_z if manifest.engine.kind != "deterministic_ode" else None
     return v_dt + _parity_check(df_dt2, df_act, epi_cols, FailureCode.TIMESTEP_CONVERGENCE_FAIL, pol, pol.dt_halving_rel_tol, dt_z)
 
 
-def _run_lever_and_dt(call_active, draws, manifest, cfg, pol, df_base, df_act):
-    n_draws = len(draws)
-    seeds_a = cfg.seeds or tuple(range(101, 101 + manifest.engine.probe_replicates))
+def _run_lever_and_dt(call_active, draws, ctx, df_base, df_act, seeds_a):
+    manifest, cfg, pol, _ = ctx
     epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
     lids = cfg.active_lever_ids()
-    is_det = manifest.engine.kind == "deterministic_ode"
-    zc_z = None if (is_det or manifest.engine.crn_zero_coverage) else pol.probe_mcse_z
-    ze_z = None if (is_det or manifest.engine.crn_in_place_efficacy) else pol.probe_mcse_z
+    _mz = lambda attr: None if (manifest.engine.kind == "deterministic_ode" or getattr(manifest.engine, attr)) else pol.probe_mcse_z
     viols = []
     for ovr, code, exp_zero, tag, m_z in (
-        (ProbeOverrides(lever_scale={lid: 0.0 for lid in lids}), FailureCode.ZERO_COVERAGE_INVARIANCE_FAIL, True, "zero_cov", zc_z),
-        (ProbeOverrides(effect_scale={lid: 0.0 for lid in lids}), FailureCode.ZERO_EFFICACY_INVARIANCE_FAIL, False, "zero_eff", ze_z),
+        (
+            ProbeOverrides(lever_scale={lid: 0.0 for lid in lids}),
+            FailureCode.ZERO_COVERAGE_INVARIANCE_FAIL, True, "zero_cov", _mz("crn_zero_coverage"),
+        ),
+        (
+            ProbeOverrides(effect_scale={lid: 0.0 for lid in lids}),
+            FailureCode.ZERO_EFFICACY_INVARIANCE_FAIL, False, "zero_eff", _mz("crn_in_place_efficacy"),
+        ),
     ):
-        df_z = call_active(seeds_a, ovr)
-        v_z = _validate_frame(df_z, manifest, pol, tag, (cfg.active_scenario,), seeds_a, n_draws)
+        df_z, v_z = _probe_call(call_active, ctx, seeds_a, tag, ovr)
         viols.extend(v_z)
         if not _has_schema_err(v_z):
             viols.extend(_parity_check(df_z, df_base, epi_cols, code, pol, pol.probe_crn_rel_tol, m_z))
             viols.extend(_check_lever_bounds(df_z, draws, manifest, cfg, pol, code, expect_zero=exp_zero))
             if not exp_zero:
                 viols.extend(_check_billing_parity(df_z, draws, manifest, cfg, pol, "zero_eff"))
-    df_p2 = call_active(seeds_a, ProbeOverrides(unit_price_mult={cfg.lever_id: 2.0}))
-    v_p2 = _validate_frame(df_p2, manifest, pol, "price2", (cfg.active_scenario,), seeds_a, n_draws)
+    df_p2, v_p2 = _probe_call(call_active, ctx, seeds_a, "price2", ProbeOverrides(unit_price_mult={cfg.lever_id: 2.0}))
     viols.extend(v_p2)
     if not _has_schema_err(v_p2):
         viols.extend(_check_price_probe(df_act, df_p2, draws, manifest, cfg, pol))
-    viols.extend(_run_dt_probe(call_active, manifest, cfg, pol, df_act, seeds_a, n_draws))
-    return viols
+    return viols + _run_dt_probe(call_active, ctx, df_act, seeds_a)
 
 
 def run_perturbation_probes(
@@ -497,25 +495,20 @@ def run_perturbation_probes(
                 detail=f"missing epi/lever targets for {missing_lids or list(lids)}",
             )
         ]
-    n_draws = len(draws)
-    sliced = data.slice_for_origin(config.origin)
+    n_draws, sliced = len(draws), data.slice_for_origin(config.origin)
     seeds_a = config.seeds or tuple(range(101, 101 + manifest.engine.probe_replicates))
 
-    def _call(seeds, overrides=None):
+    def _run_batch(scenarios, seeds, overrides=None):
         return model.forecast_batch(
-            draws, sliced, origin=config.origin, horizon=config.horizon,
-            scenarios=(config.active_scenario,), seeds=seeds, overrides=overrides,
+            draws, sliced, origin=config.origin, horizon=config.horizon, scenarios=scenarios, seeds=seeds, overrides=overrides,
         )
 
-    df_ref = model.forecast_batch(
-        draws, sliced, origin=config.origin, horizon=config.horizon,
-        scenarios=(config.baseline_scenario, config.active_scenario), seeds=seeds_a, overrides=None,
-    )
+    df_ref = _run_batch((config.baseline_scenario, config.active_scenario), seeds_a)
     viols = _validate_frame(df_ref, manifest, pol, "reference", (config.baseline_scenario, config.active_scenario), seeds_a, n_draws)
     if _has_schema_err(viols):
         return viols
     df_base = df_ref.loc[df_ref["scenario"] == config.baseline_scenario].copy()
     df_act = df_ref.loc[df_ref["scenario"] == config.active_scenario].copy()
-    viols.extend(_run_seed_probes(_call, manifest, config, pol, df_act, seeds_a, n_draws))
-    viols.extend(_run_lever_and_dt(_call, draws, manifest, config, pol, df_base, df_act))
-    return viols
+    ctx = (manifest, config, pol, n_draws)
+    _call = lambda s, ovr=None: _run_batch((config.active_scenario,), s, ovr)
+    return viols + _run_seed_probes(_call, ctx, df_act, seeds_a) + _run_lever_and_dt(_call, draws, ctx, df_base, df_act, seeds_a)

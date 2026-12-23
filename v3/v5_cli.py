@@ -124,9 +124,9 @@ def _make_ro_runner(args, instruction, state_dir, log_dir):
         is_aux = key not in ("critic", "critic_closure")
         sub = f"{key}_{slug}" if is_aux else key
         tmp_dir = tmp_root / sub
-        tmp_dir.mkdir(parents=True, exist_ok=True)
         lpath = (advisory_log_root(log_dir, state_dir, work_dir) if is_aux else log_dir) / f"v5_{key}_{slug}.jsonl"
-        lpath.parent.mkdir(parents=True, exist_ok=True)
+        for d in (tmp_dir, lpath.parent):
+            d.mkdir(parents=True, exist_ok=True)
         c_opts = {
             "read_only": True, "idle_timeout_s": args.idle_timeout,
             "max_budget_usd": getattr(args, "max_budget_usd", None),
@@ -146,7 +146,7 @@ def _make_sprint_evals(spec, state_dir, vault_dir, app_dir=None):
     from v3.host_runner import evaluate_stage2a_bundle
 
     s2a_base = getattr(spec, "stage2a_config", None)
-    if s2a_base is None or not dataclasses.is_dataclass(s2a_base):
+    if not dataclasses.is_dataclass(s2a_base):
         return None, None
     h_csv = getattr(getattr(spec, "holdout_config", None), "holdout_csv_path", None)
     base_forb, roll_forb = build_stage2a_forbidden_roots(
@@ -247,17 +247,19 @@ def make_cli_agents(
     builder_fn = _wrap_harness_builder(args, raw_b, par_n, state_dir, spec=spec, vault_dir=vault_dir, app_dir=app_dir)
 
     def critic_fn(prompt, work_dir, committed_digest):
-        return extract_critic_findings_json(str(ro_fn("critic", committed_digest, prompt, work_dir, "Critic").get("final_text", "")))
+        raw = ro_fn("critic", committed_digest, prompt, work_dir, "Critic").get("final_text", "")
+        return extract_critic_findings_json(str(raw))
 
     def critic_closure_fn(prompt, work_dir, committed_digest):
         raw = ro_fn("critic_closure", committed_digest, prompt, work_dir, "CriticClosure").get("final_text", "")
         return extract_critic_closure_json(str(raw))
 
     def publisher_fn(prompt, work_dir):
-        opts = {**b_base, "extra_env": branch_env(state_dir / "tmp", "publisher", parallel_branches=1)}
         return _run_cancellable_builder(
             args, f"{instruction}\n\n{prompt}", work_dir,
-            (state_dir / "cli_sessions" / "publisher", log_dir / "v5_publisher.jsonl"), opts, None, ("Publisher", RuntimeError),
+            (state_dir / "cli_sessions" / "publisher", log_dir / "v5_publisher.jsonl"),
+            {**b_base, "extra_env": branch_env(state_dir / "tmp", "publisher", parallel_branches=1)},
+            None, ("Publisher", RuntimeError),
         )
 
     return builder_fn, critic_fn, publisher_fn, critic_closure_fn
@@ -291,11 +293,12 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
     if not (1 <= int(args.v5_parallel_branches) <= 3):
         ap.error("--v5-parallel-branches must be in 1..3")
     instr = instruction if instruction is not None else Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
-    app_dir, log_dir, state_dir, vault_dir = resolve_v5_dirs(args)
+    all_dirs = resolve_v5_dirs(args)
+    app_dir, log_dir, state_dir, vault_dir = all_dirs
     dirs = (app_dir, state_dir, vault_dir)
     is_deep = str(getattr(args, "mode", "standard")).lower() == "deep"
     try:
-        spec_path = resolve_or_acquire_v5_spec(args, instr, (app_dir, log_dir, state_dir, vault_dir))
+        spec_path = resolve_or_acquire_v5_spec(args, instr, all_dirs)
         spec = load_v5_study_bundle(
             spec_path, app_dir=app_dir, state_dir=state_dir, is_deep=is_deep, timeout_s=int(getattr(args, "repro_timeout", 180)),
         )

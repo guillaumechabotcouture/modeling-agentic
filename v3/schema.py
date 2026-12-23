@@ -22,6 +22,7 @@ InferenceKind = Literal["mcmc", "smc", "abc_smc", "surrogate_smc"]
 EngineKind = Literal["deterministic_ode", "stochastic_compartmental", "stochastic_abm"]
 DiscretizationKind = Literal["fixed_dt", "exact_ssa", "adaptive_ode"]
 TargetKind = Literal["observable", "health_flow", "resource_flow", "cost_flow", "event_metric", "conservation"]
+SourceType = Literal["measured", "modelled"]
 FlowRole = Literal["treated", "billed", "wasted", "screened_negative"]
 ConservationRole = Literal["min_state", "total_mass", "ledger_residual"]
 CostRole = Literal["total", "component"]
@@ -38,6 +39,7 @@ _INFERENCE_KINDS = frozenset({"mcmc", "smc", "abc_smc", "surrogate_smc"})
 _ENGINE_KINDS = frozenset({"deterministic_ode", "stochastic_compartmental", "stochastic_abm"})
 _DISCRETIZATION_KINDS = frozenset({"fixed_dt", "exact_ssa", "adaptive_ode"})
 _TARGET_KINDS = frozenset({"observable", "health_flow", "resource_flow", "cost_flow", "event_metric", "conservation"})
+_SOURCE_TYPES = frozenset({"measured", "modelled"})
 _FLOW_ROLES = frozenset({"treated", "billed", "wasted", "screened_negative"})
 _CONSERVATION_ROLES = frozenset({"min_state", "total_mass", "ledger_residual"})
 _COST_ROLES = frozenset({"total", "component"})
@@ -377,8 +379,10 @@ class TargetSpec(_DictDC):
     cost_role: CostRole | None = None
     health_direction: HealthDirection | None = None
     aggregation: AggregationKind | None = None
+    unit: str | None = None
+    source_type: SourceType | None = None
     _CTX = "targets"
-    _OPT_KEYS = ("aggregation",)
+    _OPT_KEYS = ("aggregation", "unit", "source_type")
 
     def __post_init__(self) -> None:
         tid = _req_str(self.target_id, "TargetSpec.target_id")
@@ -389,13 +393,14 @@ class TargetSpec(_DictDC):
             ("cost_role", _COST_ROLES, ("cost_flow",)),
             ("health_direction", _HEALTH_DIRECTIONS, ("health_flow", "observable")),
             ("aggregation", _AGG_KINDS, None),
+            ("source_type", _SOURCE_TYPES, None),
         ):
             val = getattr(self, attr)
             if val is not None:
                 _req_choice(val, allowed, f"TargetSpec({tid}).{attr}")
                 if req_kinds is not None and self.kind not in req_kinds:
                     raise SchemaError(f"TargetSpec({tid}): {attr} only allowed on {'/'.join(req_kinds)} targets")
-        _check_attrs(self, f"TargetSpec({tid})", ("lever_id", "perspective", "cost_basis", "lever_priced_id"), opt=True)
+        _check_attrs(self, f"TargetSpec({tid})", ("lever_id", "perspective", "cost_basis", "lever_priced_id", "unit"), opt=True)
         if self.lever_id is not None and self.lever_priced_id is not None and self.lever_id != self.lever_priced_id:
             raise SchemaError(f"TargetSpec({tid}): conflicting lever_id and lever_priced_id")
         if self.kind == "resource_flow" and (self.lever_id is None or self.flow_role is None):

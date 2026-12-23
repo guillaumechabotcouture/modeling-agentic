@@ -337,15 +337,30 @@ def _parse_shared_cfg(doc, is_deep, drivers):
     return shared, _req_str_list(doc.get("scenarios"), "scenarios", default=(baseline,))
 
 
+def _compute_preview_horizon(s2a_orig, horizon, h_orig, h_horizon, ppy):
+    from v3.host_cea import period_step_delta
+
+    delta = 0 if h_orig is None else period_step_delta(s2a_orig, h_orig, periods_per_year=ppy)
+    if delta is None or delta < 0:
+        return None
+    total = delta + h_horizon
+    return total if total > horizon else None
+
+
 def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
     from v3.host_runner import Stage2aEvalConfig
 
-    obs_tr, obs_ro, *_ = frames
+    obs_tr, obs_ro, *_, h_orig = frames
     s2a_forb, roll_forb = roots
     raw_fk = doc.get("fold_key")
+    s2a_orig = _normalize_origin(doc["origin"], obs_tr if obs_tr is not None else obs_ro)
+    horizon = _req_pos_int(doc["horizon"], "horizon")
+    prev_h = _compute_preview_horizon(
+        s2a_orig, horizon, h_orig, _doc_pos_int(doc, "holdout_horizon", horizon), shared["periods_per_year"],
+    )
     return Stage2aEvalConfig(
-        origin=_normalize_origin(doc["origin"], obs_tr if obs_tr is not None else obs_ro),
-        horizon=_req_pos_int(doc["horizon"], "horizon"),
+        origin=s2a_orig,
+        horizon=horizon,
         active_scenario=str(doc["active_scenario"]) if doc.get("active_scenario") else None,
         obs_train_df=obs_tr, obs_rolling_df=obs_ro, probe_levers=parse_probe_levers(doc.get("probe_levers")),
         fold_key=None if raw_fk is None else _req_str(raw_fk, "fold_key"),
@@ -353,7 +368,8 @@ def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
         timeout_s=_doc_pos_int(doc, "stage2a_timeout_s", timeout_s),
         max_ppc_draws=_doc_pos_int(doc, "max_ppc_draws", 32),
         require_fold_posterior=_opt_bool(doc.get("require_fold_posterior"), "require_fold_posterior"),
-        preview_scenarios=tuple(s for s in scens if s != shared["baseline_scenario"]), **shared,
+        preview_scenarios=tuple(s for s in scens if s != shared["baseline_scenario"]),
+        preview_horizon=prev_h, **shared,
     )
 
 

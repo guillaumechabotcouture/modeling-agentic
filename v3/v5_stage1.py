@@ -74,13 +74,15 @@ STAGE1_ACQUISITION_PROMPT = """Collect empirical study data into `<staging_dir>/
 
 Write these files with verified empirical data (do not build models or split holdouts):
 1. `data_collected/observations.csv`: `period` (int year or ISO `YYYY`, `YYYY-MM`,
-   `YYYY-MM-DD`, `YYYY-Www`), optional `stratum`, and >=1 finite numeric target column;
+   `YYYY-MM-DD`, `YYYY-Www`), optional `stratum`, and >=1 finite numeric target column
+   (keep distinct-unit series as separate target columns; never mix units within a target);
    unique `(period, stratum)` keys and >=5 distinct periods.
 2. `data_collected/drivers/<name>.csv` (optional): `period`, optional `stratum`, finite numeric cols.
 3. `data_collected/sources.json`: `{"sources": [...]}` with non-empty `url` or `citation`,
    `retrieval_note` (sealed host-side), `"file"` (`observations.csv`, `drivers/<name>.csv`,
    or `literature_evidence.csv`) binding every staged CSV, and optional 4-digit `vintage_year`.
-4. `data_collected/study_proposal.yaml`: `targets`, `scenarios` (plain string IDs), `baseline_scenario`
+4. `data_collected/study_proposal.yaml`: `targets`, optional `target_units` / `target_source_types`
+   (`measured`|`modelled`), `scenarios` (plain string IDs), `baseline_scenario`
    (factual/historical series, not counterfactual), optional `active_scenario`, `claim_ids`,
    `policy_claim_ids`, `probe_levers` (1-2 active-scenario levers: `lever_id` or
    `[lever_id, unit_cost]`), `periods_per_year`, `discount_rate`, optional `holdout_periods`,
@@ -224,6 +226,17 @@ def _parse_proposal_scenarios(doc):
     return base, scens, act
 
 
+def _opt_target_map(doc, key, choices=None):
+    if (raw := doc.get(key)) is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise SchemaError(f"{key} must be a mapping")
+    out = {_req_str(tk, f"{key} key"): _req_str(tv, f"{key}[{tk!r}]") for tk, tv in raw.items()}
+    if choices and (bad := [v for v in out.values() if v not in choices]):
+        raise SchemaError(f"{key}: invalid values {bad}")
+    return out
+
+
 def _validate_proposal(prop_path):
     doc = read_unique_yaml(read_text_nofollow(_req_regular(prop_path, "study_proposal.yaml")))
     if not isinstance(doc, Mapping):
@@ -238,6 +251,8 @@ def _validate_proposal(prop_path):
         parse_period_key(cutoff)
     return {
         "targets": _req_str_list(doc["targets"], "targets", allow_empty=False) if "targets" in doc else None,
+        "target_units": _opt_target_map(doc, "target_units"),
+        "target_source_types": _opt_target_map(doc, "target_source_types", frozenset({"measured", "modelled"})),
         "scenarios": scens, "baseline_scenario": baseline, "active_scenario": active,
         **{k: _req_str_list(doc.get(k), k) for k in ("claim_ids", "policy_claim_ids")},
         **{
@@ -406,6 +421,12 @@ def _check_seal_dirs(stg, app, state, vault):
     _check_not_already_sealed(state, vault)
 
 
+def _assemble_stage1_docs(prop, targets, split, vault_csv, drivers, sources_doc):
+    docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), sanitize_visible_sources(sources_doc))
+    docs["sanitized_proposal"].update({k: dict(prop[k]) for k in ("target_units", "target_source_types") if prop.get(k) is not None})
+    return docs
+
+
 def seal_stage1_acquisition(
     staging_dir: Path,
     app_dir: Path,
@@ -434,7 +455,7 @@ def seal_stage1_acquisition(
         data_root / "sources.json", valid_files=valid_files, data_root=data_root, require_file_bindings=require_evidence
     )
     vault_csv = (vault / "holdout.csv").resolve()
-    docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), sanitize_visible_sources(sources_doc))
+    docs = _assemble_stage1_docs(prop, targets, split, vault_csv, drivers, sources_doc)
     vis_files, vis_texts = _build_visible_stage1_files(frames["visible"], drivers, docs, ev_df)
     scan_visible_for_holdout_leak(frames["holdout"], frames["visible"], targets, vis_texts, drivers, h_cmp, evidence_df=ev_df)
     spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"], host_sources=sources_doc)

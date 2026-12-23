@@ -58,6 +58,7 @@ from v3.host_ledger import (
 from v3.host_scoring import (
     PPCReplayConfig,
     check_training_ppc_replay,
+    estimand_horizon,
     resolve_obs_target_cols,
     resolve_train_ppc_window,
     score_predictions,
@@ -115,6 +116,7 @@ class Stage2aEvalConfig:
     preview_scenarios: tuple[str, ...] = ()
     discount_rate: float = 0.03
     periods_per_year: float = 1.0
+    preview_horizon: int | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +172,7 @@ class HoldoutEvalConfig:
     max_eval_draws: int = 64
     discount_rate: float = 0.03
     periods_per_year: float = 1.0
+    preview_horizon: int | None = None
     policy_information_cutoff: Any = None
 
 
@@ -283,7 +286,7 @@ def _run_rolling(proxy, manifest, sub_draws, sliced, cfg, pol, fold_meta=(None, 
     orig_obs = sliced.observations if cfg.obs_train_df is not None else None
     rep = score_predictions(
         pred, cfg.obs_rolling_df, split="rolling", target_cols=t_cols, policy=pol,
-        independent_oos=is_oos, origin_obs_df=orig_obs, origin=cfg.origin,
+        independent_oos=is_oos, origin_obs_df=orig_obs, origin=cfg.origin, manifest=manifest,
     )
     r_dict = {**rep.to_dict(), **fit_meta}
     prov_v = apply_rolling_provenance(
@@ -333,10 +336,14 @@ def _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg):
     scens = tuple(dict.fromkeys((cfg.baseline_scenario, *(s for s in extra if s))))
     if not extra:
         return None, []
+    prev_hor = max(
+        int(cfg.horizon), int(cfg.preview_horizon or 0),
+        estimand_horizon(manifest, cfg.origin, periods_per_year=cfg.periods_per_year),
+    )
     try:
         prev_df = proxy.forecast_batch(
             pick_evenly_spaced_draws(draws, min(16, cfg.max_ppc_draws)), sliced,
-            origin=cfg.origin, horizon=int(cfg.horizon), scenarios=scens, seeds=(0,), overrides=None,
+            origin=cfg.origin, horizon=prev_hor, scenarios=scens, seeds=(0,), overrides=None,
         )
     except CleanroomPermissionError as exc:
         return {"available": False, "error": str(exc)}, [fail_v(exc.failure_code, "stage2a:cea_preview", str(exc))]
@@ -465,14 +472,7 @@ def evaluate_stage2a_bundle(
 # ---------------------------------------------------------------------------
 
 
-def _decide_holdout(
-    cfg: HoldoutEvalConfig,
-    pol: PolicyThresholds,
-    digest: str,
-    viols: Sequence[Violation],
-    ist: Mapping[FailureCode, CheckState],
-    req_inv: Sequence[FailureCode] = DEFAULT_REQUIRED_INVARIANTS,
-) -> StudyDecision:
+def _decide_holdout(cfg, pol, digest, viols, ist, req_inv=DEFAULT_REQUIRED_INVARIANTS):
     ev = ExperimentEvidence(
         cfg.claim_ids, cfg.policy_claim_ids, digest, cfg.is_deep,
         required_invariants=tuple(req_inv), invariant_states=dict(ist),
@@ -481,16 +481,7 @@ def _decide_holdout(
     return decide(pol, ev, viols, review_ledger=cfg.review_ledger)
 
 
-def _empty_holdout_receipt(
-    cfg: HoldoutEvalConfig,
-    pol: PolicyThresholds,
-    digest: str,
-    viols: Sequence[Violation],
-    ist: Mapping[FailureCode, CheckState],
-    *,
-    looks: int = 0,
-    dec: StudyDecision | None = None,
-) -> HostEvalReceipt:
+def _empty_holdout_receipt(cfg, pol, digest, viols, ist, *, looks=0, dec=None):
     return HostEvalReceipt(
         digest, False, looks, {}, "", {},
         dec if dec is not None else _decide_holdout(cfg, pol, digest, viols, ist),
@@ -518,7 +509,8 @@ def _score_holdout_obs(ctx: _HoldoutCtx, scen_df: pd.DataFrame, obs_h: pd.DataFr
     t_cols = resolve_obs_target_cols(ctx.manifest, obs_h, ctx.cfg.scored_targets)
     orig_obs = sliced.observations if ctx.cfg.obs_train_df is not None else None
     rep = score_predictions(
-        base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol, origin_obs_df=orig_obs, origin=ctx.cfg.origin
+        base_df, obs_h, split="holdout", target_cols=t_cols, policy=ctx.pol,
+        origin_obs_df=orig_obs, origin=ctx.cfg.origin, manifest=ctx.manifest,
     )
     return rep, list(rep.violations)
 
@@ -552,16 +544,12 @@ def _run_holdout_cr(ctx: _HoldoutCtx):
     return h_rep, s_df, cea, viols + hv + sv, True, v_dig
 
 
-def _write_receipt_final(
-    app_root: Path, draft: HostEvalReceipt, scen_df: pd.DataFrame | None, *, preserve_receipt: bool = False
-) -> HostEvalReceipt:
+def _write_receipt_final(app_root, draft, scen_df, *, preserve_receipt=False):
     scen_path, final_sha = write_holdout_outputs(app_root, draft, scen_df, preserve_receipt=preserve_receipt)
     return dataclasses.replace(draft, scenarios_csv_path=scen_path, scenarios_sha256=final_sha)
 
 
-def _recompute_cached(
-    ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: Mapping[str, Any], *, legacy_replay: bool = False
-) -> HostEvalReceipt:
+def _recompute_cached(ctx, facts, ledger, *, legacy_replay=False):
     base_v = list(deserialize_violations(facts.get("violations", ())))
     if legacy_replay:
         base_v.extend(legacy_holdout_cap_viols(facts, ctx.pol))
@@ -585,7 +573,7 @@ def _recompute_cached(
     return _write_receipt_final(ctx.app_root, draft, scen_df, preserve_receipt=breached)
 
 
-def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> HostEvalReceipt:
+def _tampered_holdout(ctx, ledger, reason):
     looks, _ = record_tamper_breach(ctx.ledger_file, ledger, digest=ctx.digest, reason=reason)
     viols = (
         fail_v(FailureCode.HOLDOUT_EXPOSURE_BREACH, "sealed_holdout:digest_change", reason, float(looks), 1.0),
@@ -598,13 +586,7 @@ def _tampered_holdout(ctx: _HoldoutCtx, ledger: dict[str, Any], reason: str) -> 
     return receipt
 
 
-def _build_holdout_facts(h_rep, cea, scen_info, merged_v, ist, cutoff) -> dict[str, Any]:
-    return build_holdout_facts_dict(
-        h_rep, cea, scen_info, serialize_violations(merged_v), serialize_invariant_states(ist), cutoff
-    )
-
-
-def _commit_scored_look(ctx: _HoldoutCtx, ledger: dict[str, Any], scored: tuple[Any, ...], dec: Any, merged_v, ist) -> HostEvalReceipt:
+def _commit_scored_look(ctx, ledger, scored, dec, merged_v, ist):
     h_rep, scen_df, cea, v_dig = scored
     final_fp = compute_eval_fingerprint({"cfg_fp": ctx.eval_fp}, v_dig)
     has_scen = scen_df is not None and not scen_df.empty
@@ -613,7 +595,9 @@ def _commit_scored_look(ctx: _HoldoutCtx, ledger: dict[str, Any], scored: tuple[
     scen_sha = hash_bytes(scen_df.to_csv(index=False).encode("utf-8")) if has_scen else ""
     out_csv = str(ctx.app_root / "output" / "scenarios.csv") if has_scen else ""
     cutoff = ctx.cfg.policy_information_cutoff
-    facts = _build_holdout_facts(h_rep, cea, (out_csv, scen_rows, scen_sha, scen_cols), merged_v, ist, cutoff)
+    facts = build_holdout_facts_dict(
+        h_rep, cea, (out_csv, scen_rows, scen_sha, scen_cols), serialize_violations(merged_v), serialize_invariant_states(ist), cutoff
+    )
     commit_holdout_facts(ctx.ledger_file, ledger, digest=ctx.digest, eval_fingerprint=final_fp, facts=facts)
     draft = HostEvalReceipt(
         ctx.digest, False, 1, facts["holdout_report"], out_csv, cea, dec, tuple(merged_v), scen_rows, scen_sha, cutoff
@@ -621,7 +605,7 @@ def _commit_scored_look(ctx: _HoldoutCtx, ledger: dict[str, Any], scored: tuple[
     return _write_receipt_final(ctx.app_root, draft, scen_df)
 
 
-def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalReceipt:
+def _execute_first_look(ctx, ledger):
     reserve_holdout_look(ctx.ledger_file, ledger, digest=ctx.digest, eval_fingerprint=ctx.eval_fp)
     h_rep, scen_df, cea, viols, ran_cr, v_dig = _run_holdout_cr(ctx)
     req_inv, has_custom = _req_codes(ctx.manifest)
@@ -635,7 +619,7 @@ def _execute_first_look(ctx: _HoldoutCtx, ledger: dict[str, Any]) -> HostEvalRec
     return _commit_scored_look(ctx, ledger, (h_rep, scen_df, cea, v_dig), dec, merged_v, ist)
 
 
-def _replay_committed(ctx: _HoldoutCtx, facts: Mapping[str, Any], ledger: dict[str, Any]) -> HostEvalReceipt:
+def _replay_committed(ctx, facts, ledger):
     v_dig = vault_data_digest(
         ctx.vault_root, obs_holdout_df=ctx.cfg.obs_holdout_df, holdout_csv_path=ctx.cfg.holdout_csv_path
     )

@@ -156,10 +156,10 @@ def critic_repair_regressed(prev_receipt: Any, next_receipt: Any) -> str | None:
     n_sc = _extract_finite(next_r, "equal_group_scaled_crps")
     if p_sc is not None and (n_sc is None or bool(next_r.get("scaled_crps_nonfinite"))):
         return "rolling_metric_dropped:scaled_crps"
-    if p_sc is not None and n_sc is not None:
-        p_crps, n_crps = p_sc, n_sc
-    else:
-        p_crps, n_crps = _extract_finite(prev_r, "mean_crps"), _extract_finite(next_r, "mean_crps")
+    using_scaled = p_sc is not None and n_sc is not None
+    p_crps, n_crps = (
+        (p_sc, n_sc) if using_scaled else (_extract_finite(prev_r, "mean_crps"), _extract_finite(next_r, "mean_crps"))
+    )
     p_cov, n_cov = _extract_finite(prev_r, "coverage_95"), _extract_finite(next_r, "coverage_95")
     for name, pv, nv in (("wape", p_wape, n_wape), ("crps", p_crps, n_crps), ("cov95", p_cov, n_cov)):
         if pv is not None and nv is None:
@@ -169,12 +169,18 @@ def critic_repair_regressed(prev_receipt: Any, next_receipt: Any) -> str | None:
         return f"rolling_coverage_collapse:{p_cov:.2f}->{n_cov:.2f}"
     if p_wape is not None and n_wape is not None and n_wape > max(1.25 * p_wape, p_wape + 0.05):
         return f"rolling_wape_regression:{p_wape:.3f}->{n_wape:.3f}"
-    if p_crps is not None and n_crps is not None and p_crps > 0.0:
-        ratio = n_crps / p_crps
-        wape_up = (p_wape is not None and n_wape is not None and n_wape > p_wape + 0.03)
-        cov_dn = (p_cov is not None and n_cov is not None and n_cov < p_cov - 0.10)
-        if ratio > 1.50 or (ratio > 1.25 and (wape_up or cov_dn)):
-            return f"rolling_crps_regression:{p_crps:.2f}->{n_crps:.2f}"
+    if p_crps is not None and n_crps is not None and (p_crps >= 0.0 if using_scaled else p_crps > 0.0):
+        wape_up = p_wape is not None and n_wape is not None and n_wape > p_wape + 0.03
+        cov_dn = p_cov is not None and n_cov is not None and n_cov < p_cov - 0.10
+        if using_scaled:
+            if n_crps > max(1.50 * p_crps, p_crps + 0.05) or (
+                (wape_up or cov_dn) and n_crps > max(1.25 * p_crps, p_crps + 0.05)
+            ):
+                return f"rolling_crps_regression:{p_crps:.3f}->{n_crps:.3f}"
+        else:
+            ratio = n_crps / p_crps
+            if ratio > 1.50 or (ratio > 1.25 and (wape_up or cov_dn)):
+                return f"rolling_crps_regression:{p_crps:.2f}->{n_crps:.2f}"
     return None
 
 
@@ -465,17 +471,27 @@ def quarantine_rolling_data(
     return receipt
 
 
+def _unlink_if_regular(path: Path) -> None:
+    if path.is_file() and not path.is_symlink():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _cleanup_tmp_dirs(*dirs: Path) -> None:
+    for tmp in dirs:
+        if tmp.exists() and not tmp.is_symlink():
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def restore_quarantined_data(work_dir: Path, stash_dir: Path, receipt: Mapping[str, Any]) -> bool:
     """Two-phase validated bit-for-bit restoration of stashed observation CSVs."""
     files = receipt.get("files") if isinstance(receipt, Mapping) else None
     st_dir = Path(stash_dir).resolve()
     journal_p = st_dir / _QUARANTINE_JOURNAL
     if not files:
-        if journal_p.is_file() and not journal_p.is_symlink():
-            try:
-                journal_p.unlink()
-            except OSError:
-                pass
+        _unlink_if_regular(journal_p)
         return True
     wd = Path(work_dir).resolve()
     data_dir = wd / "data_collected"
@@ -505,13 +521,8 @@ def restore_quarantined_data(work_dir: Path, stash_dir: Path, receipt: Mapping[s
             dst.unlink()
         _atomic_copy_regular(src, dst)
 
-    if journal_p.is_file() and not journal_p.is_symlink():
-        try:
-            journal_p.unlink()
-        except OSError:
-            pass
-    if stash_root.is_dir() and not stash_root.is_symlink():
-        shutil.rmtree(stash_root, ignore_errors=True)
+    _unlink_if_regular(journal_p)
+    _cleanup_tmp_dirs(stash_root)
     return True
 
 
@@ -609,9 +620,7 @@ def _snapshot_workspace(work_dir: Path, snap_dir: Path) -> None:
                 old.rename(snap_dir)
             raise
     finally:
-        for tmp in (stage, old):
-            if tmp.exists() and not tmp.is_symlink():
-                shutil.rmtree(tmp, ignore_errors=True)
+        _cleanup_tmp_dirs(stage, old)
 
 
 def _restore_workspace(work_dir: Path, snap_dir: Path) -> None:
@@ -640,9 +649,7 @@ def _restore_workspace(work_dir: Path, snap_dir: Path) -> None:
                         bak.rename(dst)
                     raise
             finally:
-                for tmp in (stage, bak):
-                    if tmp.exists() and not tmp.is_symlink():
-                        shutil.rmtree(tmp, ignore_errors=True)
+                _cleanup_tmp_dirs(stage, bak)
         else:
             if dst.is_symlink():
                 dst.unlink()
@@ -1154,12 +1161,13 @@ def wrap_sprint_builder(
         rem_s_fn = lambda: (abs_dl - time.monotonic()) if abs_dl is not None else None
         rem_usd_fn = lambda: (float(config.max_branch_usd) - cum_cost) if config.max_branch_usd is not None else None
         reserve_s = (
-            min(float(config.min_reserve_s), 0.35 * float(config.branch_deadline_s))
+            max(
+                min(float(config.min_reserve_s), 0.35 * float(config.branch_deadline_s)),
+                float(config.reserve_ratio) * float(config.branch_deadline_s),
+            )
             if config.branch_deadline_s is not None
             else 0.0
         )
-        if config.branch_deadline_s is not None:
-            reserve_s = max(reserve_s, float(config.reserve_ratio) * float(config.branch_deadline_s))
 
         q_receipt: dict[str, Any] = {"quarantined": False, "files": []}
         qs_rel, dossier_rel = "scratch/v5_quickstart.md", None

@@ -557,7 +557,7 @@ class V5Workflow:
     def _repair_fail(r_idx, reason, **extra):
         return None, None, None, {"round": r_idx, "promoted": False, "reason": reason, **extra}
 
-    def _run_critic_repair_build(self, r_idx, cur_digest, repairable):
+    def _run_critic_repair_build(self, r_idx, cur_digest, repairable, prior_rejection_reason=None):
         repair_dir = self._cfg.state_dir / f"critic_repair_{r_idx}"
         clone_for_branch(
             self._cfg.app_dir, repair_dir, self._cfg.state_dir, exclude_roots=("scripts", "calib", "analysis")
@@ -565,7 +565,11 @@ class V5Workflow:
         sup_dir = self._cfg.state_dir / "repair_support" / cur_digest.replace(":", "_")
         staged_sup = overlay_repair_support(sup_dir, repair_dir, anchor_dir=self._cfg.state_dir)
         dl_s = self._cfg.critic_repair_deadline_s
-        prompt = _compose_critic_repair_prompt(repair_dir, r_idx, repairable, dl_s, has_support=bool(staged_sup))
+        prompt = _compose_critic_repair_prompt(
+            repair_dir, r_idx, repairable, dl_s,
+            has_support=bool(staged_sup),
+            prior_rejection_reason=prior_rejection_reason,
+        )
         try:
             meta, timed_out, terminated = run_builder_with_deadline(
                 self._call_builder, prompt, repair_dir, f"critic_repair_{r_idx}", dl_s,
@@ -585,8 +589,12 @@ class V5Workflow:
         cur_digest: str,
         cur_ledger: ReviewLedger,
         repairable: Sequence[ReviewFinding],
+        *,
+        prior_rejection_reason: str | None = None,
     ) -> tuple[Any | None, str | None, ReviewLedger | None, dict[str, Any]]:
-        built = self._run_critic_repair_build(r_idx, cur_digest, repairable)
+        built = self._run_critic_repair_build(
+            r_idx, cur_digest, repairable, prior_rejection_reason=prior_rejection_reason
+        )
         if len(built) == 4:
             return built
         repair_dir, receipt_b = built
@@ -594,7 +602,7 @@ class V5Workflow:
         if not receipt_b.decision.stage2a_unlock_allowed or not digest_b or digest_b == cur_digest:
             return self._repair_fail(r_idx, "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged")
         if (reg_why := _critic_repair_regressed(cur_receipt, receipt_b)) is not None:
-            return self._repair_fail(r_idx, reg_why)
+            return self._repair_fail(r_idx, reg_why, rejected_on_regression=True)
         merged, err_reason = self._run_repair_closure(r_idx, repair_dir, (cur_digest, digest_b), cur_ledger, receipt_b)
         if merged is None:
             return self._repair_fail(r_idx, err_reason or "closure_error")
@@ -615,18 +623,25 @@ class V5Workflow:
         if self._cfg.max_critic_repair_rounds < 1 or self._critic_closure_fn is None or not has_cross_family:
             return s2a_receipt, committed_digest, ledger, info
         cur_r, cur_d, cur_l = s2a_receipt, committed_digest, ledger
+        prior_reg_reason: str | None = None
         for r_idx in range(1, self._cfg.max_critic_repair_rounds + 1):
             repairable = repairable_pivotal_findings(cur_l, cur_d)
             if not repairable:
                 break
             info["attempted"] = True
-            next_r, next_d, next_l, r_rec = self._run_one_critic_repair(r_idx, cur_r, cur_d, cur_l, repairable)
+            next_r, next_d, next_l, r_rec = self._run_one_critic_repair(
+                r_idx, cur_r, cur_d, cur_l, repairable, prior_rejection_reason=prior_reg_reason
+            )
             info["rounds"].append(r_rec)
             if r_rec.get("terminated") is False:
                 info["unterminated"] = True
             if next_r is None or next_d is None or next_l is None:
+                if r_rec.get("rejected_on_regression") is True and r_idx < self._cfg.max_critic_repair_rounds:
+                    prior_reg_reason = str(r_rec.get("reason") or "")
+                    continue
                 break
             cur_r, cur_d, cur_l = next_r, next_d, next_l
+            prior_reg_reason = None
             info["promoted"] = True
         return cur_r, cur_d, cur_l, info
 

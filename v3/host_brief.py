@@ -214,6 +214,13 @@ def _emit_table_tokens(rows: Any, id_key: str, prefix: str, fields: Sequence[tup
 def _populate_cea_tokens(cea: Any, tokens: dict[str, Any], *, withheld: bool = False) -> None:
     if not isinstance(cea, Mapping):
         return
+    if withheld:
+        est_rows = cea.get("estimands")
+        if isinstance(est_rows, Sequence) and not isinstance(est_rows, (str, bytes)):
+            for row in est_rows:
+                if isinstance(row, Mapping) and isinstance(rid := row.get("estimand_id"), str) and rid:
+                    tokens[f"R:est:{rid}:status"] = "withheld"
+        return
     f_cols = tuple((k, k) for k in ("cost", "effect", "inc_cost", "inc_effect", "icer", "comparator", "status"))
     e_cols = (("point", "point"), ("ci_low", "lo"), ("ci_high", "hi"), ("status", "status"), ("reason", "reason"))
     for key, val in sorted(cea.items()):
@@ -223,12 +230,7 @@ def _populate_cea_tokens(cea: Any, tokens: dict[str, Any], *, withheld: bool = F
         elif key == "frontier":
             _emit_table_tokens(val, "strategy", "R:cea:frontier", f_cols, tokens)
         elif key == "estimands":
-            if withheld and isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
-                for row in val:
-                    if isinstance(row, Mapping) and isinstance(rid := row.get("estimand_id"), str) and rid:
-                        tokens[f"R:est:{rid}:status"] = "withheld"
-            else:
-                _emit_table_tokens(val, "estimand_id", "R:est", e_cols, tokens)
+            _emit_table_tokens(val, "estimand_id", "R:est", e_cols, tokens)
         else:
             _set_scalar_token(tokens, f"R:cea:{key}", val)
 
@@ -249,14 +251,9 @@ def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
             cutoff if isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool) else str(cutoff)
         )
     cea = _get_field(holdout_receipt, "cea_summary")
-    est_rows = cea.get("estimands") if isinstance(cea, Mapping) else None
-    skip_est = (
-        frozenset(str(r["estimand_id"]) for r in est_rows if isinstance(r, Mapping) and r.get("estimand_id"))
-        if (withheld and isinstance(est_rows, Sequence) and not isinstance(est_rows, (str, bytes)))
-        else frozenset()
-    )
     _populate_holdout_tokens(_get_field(holdout_receipt, "holdout_report"), tokens)
-    _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir), skip_est)
+    if not withheld:
+        _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir))
     _populate_cea_tokens(cea, tokens, withheld=withheld)
     return write_json_nofollow(Path(app_dir) / "output" / "host_numbers.json", tokens)
 
@@ -403,12 +400,19 @@ def compose_critic_repair_prompt(
     deadline_s: float | None = None,
     *,
     has_support: bool = False,
+    prior_rejection_reason: str | None = None,
 ) -> str:
     """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
     payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
     sup = "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n" if has_support else ""
     dl = _deadline_note(deadline_s)
-    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{sup}{dl}```json\n{payload}\n```\n"
+    rej = (
+        f"Prior repair round rejected on rolling OOS regression ({prior_rejection_reason}); "
+        "resolve findings without degrading rolling OOS fit.\n"
+        if prior_rejection_reason
+        else ""
+    )
+    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{sup}{dl}{rej}```json\n{payload}\n```\n"
 
 
 def compose_critic_closure_prompt(
