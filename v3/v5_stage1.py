@@ -29,12 +29,15 @@ from v3.host_ledger import hash_bytes, verify_dir_isolation
 from v3.lib.dmb_format import build_stage1_data_manifest
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
 from v3.lib.v5_audit_helpers import (
+    STAGE1_VISIBLE_SOURCE_KEYS,
     check_driver_no_target_cols,
     check_stage1_cli_result as _check_stage1_cli_result,
+    parse_vintage_year,
     sanitize_visible_sources,
     scan_visible_for_holdout_leak,
     strip_proposal_config_for_leak_scan,
     validate_literature_evidence,
+    validate_source_file_bindings,
 )
 from v3.schema import SchemaError
 from v3.v5_spec import (
@@ -60,7 +63,9 @@ __all__ = [
 _KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
-_ALLOWED_SOURCE_KEYS = ("url", "citation", "title", "publisher", "retrieved_at", "retrieval_note", "sha256")
+_HOST_ONLY_SOURCE_KEYS = ("title", "publisher", "retrieved_at", "retrieval_note")
+_ALLOWED_SOURCE_KEYS = (*STAGE1_VISIBLE_SOURCE_KEYS, *_HOST_ONLY_SOURCE_KEYS)
+_TEXT_SOURCE_KEYS = tuple(k for k in _ALLOWED_SOURCE_KEYS if k not in ("file", "vintage_year"))
 _CLI_PROVIDERS = {
     "claude": ("v3.adapters.claude_cli", "run_claude", "cfg_dir", ("max_budget_usd",)),
     "codex": ("v3.adapters.codex_cli", "run_codex", "codex_home", ("fallback_model",)),
@@ -69,31 +74,26 @@ _CLI_PROVIDERS = {
 
 STAGE1_ACQUISITION_PROMPT = """Collect empirical study data into `<staging_dir>/data_collected/` only.
 
-Write these files with verified empirical observations (do not build models or split holdouts):
-1. `data_collected/observations.csv`: columns `period` (integer year or strict ISO
-   `YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-Www`), optional `stratum`, and >=1 finite
-   numeric target column. Rows must have unique `(period, stratum)` keys and at least
-   5 distinct ordered periods.
-2. `data_collected/drivers/<name>.csv` (optional): exogenous driver series with `period`,
-   optional `stratum`, and finite numeric columns.
-3. `data_collected/sources.json`: JSON object `{"sources": [...]}` (or array) with
-   non-empty entries, each containing non-empty `url` or `citation` and `retrieval_note`.
-4. `data_collected/study_proposal.yaml`: YAML mapping declaring `targets`, `scenarios`,
-   `baseline_scenario` (factual/historical scenario matched to observed series, not an
-   unimplemented counterfactual), optional `active_scenario` (incremental intervention
-   above `baseline_scenario`), `claim_ids`, `policy_claim_ids`, `probe_levers` (ONLY the
-   1-2 billable contract lever ID(s) deployed in `active_scenario`, as `lever_id` or
-   `[lever_id, unit_cost]`; never sensitivity parameters or levers from other scenarios),
-   `periods_per_year`, `discount_rate`, optional `holdout_periods`, `rolling_periods`,
-   optional `policy_horizon` (>= `holdout_periods`, total periods from `holdout_origin`
-   covering holdout + prospective policy window), optional `probe_horizon`
-   (>= `rolling_periods`, periods from rolling `origin` covering active-lever launch),
-   `driver_mode` (`frozen_at_origin` or `realized_exogenous`), and
+Write these files with verified empirical data (do not build models or split holdouts):
+1. `data_collected/observations.csv`: `period` (int year or ISO `YYYY`, `YYYY-MM`,
+   `YYYY-MM-DD`, `YYYY-Www`), optional `stratum`, and >=1 finite numeric target column;
+   unique `(period, stratum)` keys and >=5 distinct periods.
+2. `data_collected/drivers/<name>.csv` (optional): `period`, optional `stratum`, finite numeric cols.
+3. `data_collected/sources.json`: `{"sources": [...]}` with non-empty `url` or `citation`,
+   `retrieval_note` (sealed host-side), `"file"` (`observations.csv`, `drivers/<name>.csv`,
+   or `literature_evidence.csv`) binding every staged CSV, and optional 4-digit `vintage_year`.
+4. `data_collected/study_proposal.yaml`: `targets`, `scenarios`, `baseline_scenario`
+   (factual/historical series, not counterfactual), optional `active_scenario`, `claim_ids`,
+   `policy_claim_ids`, `probe_levers` (1-2 active-scenario levers: `lever_id` or
+   `[lever_id, unit_cost]`), `periods_per_year`, `discount_rate`, optional `holdout_periods`,
+   `rolling_periods`, `policy_horizon` (>= `holdout_periods`), `probe_horizon`
+   (>= `rolling_periods`), `driver_mode` (`frozen_at_origin` or `realized_exogenous`),
    `policy_information_cutoff`.
-5. `data_collected/literature_evidence.csv` (optional structured priors table;
-   `retrieval_note` is sealed host-side): exact columns
+5. `data_collected/literature_evidence.csv` (REQUIRED, >=1 row): exact columns
    `parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi`
-   (effect sizes, natural history, unit costs).
+   covering intervention effects & comparators (with `follow_up_window`), natural history/baseline
+   coverage, and decision-relevant unit costs. Extract published `low`/`high` (leave blank if
+   unreported; never invent bounds) and provide a valid URL/DOI/PMID in `source_url_or_doi`.
 
 Host code deterministically seals temporal splits and scrubs post-origin rows afterward.
 """
@@ -187,10 +187,6 @@ def _write_hashed(path, text):
     return hash_bytes(text.encode("utf-8"))
 
 
-def _write_csv_hashed(path, df):
-    return _write_hashed(path, df.to_csv(index=False))
-
-
 def _reap_ok(token, grace_s=2.0):
     from v3.adapters._proc import reap_tagged_processes_detailed
 
@@ -198,7 +194,7 @@ def _reap_ok(token, grace_s=2.0):
     return bool(rr.get("quiesced")) and bool(rr.get("inspection_ok"))
 
 
-def _validate_sources(sources_path):
+def _validate_sources(sources_path, *, valid_files=None, data_root=None, require_file_bindings=False):
     _req_regular(sources_path, "sources.json")
     try:
         parsed = json.loads(read_text_nofollow(sources_path), object_pairs_hook=_no_dup_pairs)
@@ -213,10 +209,15 @@ def _validate_sources(sources_path):
     for idx, item in enumerate(entries):
         if not isinstance(item, Mapping):
             raise SchemaError(f"sources.json entry[{idx}] must be a JSON object")
-        clean = {k: v.strip() for k in _ALLOWED_SOURCE_KEYS if isinstance((v := item.get(k)), str) and v.strip()}
+        clean = {k: v.strip() for k in _TEXT_SOURCE_KEYS if isinstance((v := item.get(k)), str) and v.strip()}
+        if (raw_f := item.get("file")) is not None:
+            clean["file"] = raw_f.strip() if isinstance(raw_f, str) else raw_f
+        if (yr := parse_vintage_year(item.get("vintage_year"), strict=True, ctx=f"sources.json entry[{idx}].vintage_year")) is not None:
+            clean["vintage_year"] = yr
         if not ("url" in clean or "citation" in clean):
             raise SchemaError(f"sources.json entry[{idx}] requires non-empty 'url' or 'citation'")
         clean_entries.append(clean)
+    validate_source_file_bindings(clean_entries, valid_files=valid_files, base_dir=data_root, require_bindings=require_file_bindings)
     return {"sources": clean_entries}, len(clean_entries)
 
 
@@ -329,7 +330,7 @@ def _scrub_driver_frame(csv_p, h_kind, h_cmp, allow_future):
 def _load_and_scrub_drivers(drivers_dir, h_kind, h_cmp, driver_mode, allowed_drv, targets=()):
     if not drivers_dir.exists():
         return {}
-    if drivers_dir.is_symlink() or not drivers_dir.is_dir():
+    if not drivers_dir.is_dir():
         raise SchemaError(f"drivers path must be a non-symlink directory: {drivers_dir}")
     _assert_no_symlinks_tree(drivers_dir, "staging drivers")
     allowed_set = set(allowed_drv) if allowed_drv is not None else None
@@ -349,41 +350,51 @@ def _write_vault_and_host_spec(state_dir, vault_dir, frames, drivers, spec_doc, 
     hs = state_dir / "host_spec"
     _clear_dir_contents_nofollow(hs)
     hs.mkdir(parents=True, exist_ok=True)
+    sp = hs / "v5_spec.yaml"
     items = [
         ("vault_holdout_csv", vault_dir / "holdout.csv", frames["holdout"].to_csv(index=False)),
         ("host_obs_train_csv", hs / "obs_train.csv", frames["train"].to_csv(index=False)),
         ("host_obs_rolling_csv", hs / "obs_rolling.csv", frames["rolling"].to_csv(index=False)),
         *((f"driver_{n}_csv", hs / "drivers" / f"{n}.csv", ddf.to_csv(index=False)) for n, ddf in sorted(drivers.items())),
+        *((("host_sources_json", vault_dir / "sources_host.json", _dump_json(host_sources)),) if host_sources is not None else ()),
+        ("v5_spec_yaml", sp, yaml.safe_dump(dict(spec_doc), sort_keys=False)),
     ]
-    if host_sources is not None:
-        items.append(("host_sources_json", vault_dir / "sources_host.json", _dump_json(host_sources)))
-    sp = hs / "v5_spec.yaml"
-    items.append(("v5_spec_yaml", sp, yaml.safe_dump(dict(spec_doc), sort_keys=False)))
     return sp, {k: _write_hashed(p, txt) for k, p, txt in items}
 
 
-def _replace_app_data_atomic(app_dir, vis_df, drivers, docs, ev_df=None):
+def _build_visible_stage1_files(vis_df, drivers, docs, ev_df=None):
+    csvs = [
+        ("observations.csv", "app_observations_csv", vis_df.to_csv(index=False), "Visible empirical observations series"),
+        *((f"drivers/{n}.csv", None, ddf.to_csv(index=False), f"Exogenous driver series ({n})") for n, ddf in sorted(drivers.items())),
+        *(
+            (("literature_evidence.csv", "literature_evidence_csv", ev_df.to_csv(index=False), "Structured literature evidence"),)
+            if ev_df is not None else ()
+        ),
+    ]
+    m_recs = [(fn, hash_bytes(txt.encode("utf-8")), desc) for fn, _, txt, desc in csvs]
+    src_txt = _dump_json(docs["sources"])
+    man_txt = _dump_json(build_stage1_data_manifest(m_recs, docs["sources"], ev_df=ev_df))
+    files = [
+        *((fn, dk, txt) for fn, dk, txt, _ in csvs),
+        ("manifest.json", "data_manifest_json", man_txt),
+        ("sources.json", "sources_json", src_txt),
+        ("study_proposal.yaml", "study_proposal_yaml", yaml.safe_dump(docs["sanitized_proposal"], sort_keys=False)),
+    ]
+    vis_texts = {
+        "sources.json": src_txt,
+        "manifest.json": man_txt,
+        "study_proposal.yaml": strip_proposal_config_for_leak_scan(docs["sanitized_proposal"]),
+    }
+    return files, vis_texts
+
+
+def _replace_app_data_atomic(app_dir, vis_files):
     app_dir.mkdir(parents=True, exist_ok=True)
     dst, tok = app_dir / "data_collected", secrets.token_hex(4)
     stage, bak = app_dir / f".data_collected_stage_{tok}", app_dir / f".data_collected_bak_{tok}"
     stage.mkdir(parents=True, exist_ok=True)
     try:
-        digs = {"app_observations_csv": _write_csv_hashed(stage / "observations.csv", vis_df)}
-        m_recs = [("observations.csv", digs["app_observations_csv"], "Visible empirical observations series")]
-        for name, ddf in sorted(drivers.items()):
-            d_sha = _write_csv_hashed(stage / "drivers" / f"{name}.csv", ddf)
-            m_recs.append((f"drivers/{name}.csv", d_sha, f"Exogenous driver series ({name})"))
-        if ev_df is not None:
-            digs["literature_evidence_csv"] = _write_csv_hashed(stage / "literature_evidence.csv", ev_df)
-            m_recs.append(("literature_evidence.csv", digs["literature_evidence_csv"], "Structured literature evidence"))
-        digs.update({
-            key: _write_hashed(stage / fn, txt)
-            for key, fn, txt in (
-                ("data_manifest_json", "manifest.json", _dump_json(build_stage1_data_manifest(m_recs, docs["sources"], ev_df=ev_df))),
-                ("sources_json", "sources.json", _dump_json(docs["sources"])),
-                ("study_proposal_yaml", "study_proposal.yaml", yaml.safe_dump(docs["sanitized_proposal"], sort_keys=False)),
-            )
-        })
+        digs = {dk: h for fn, dk, txt in vis_files if (h := _write_hashed(stage / fn, txt)) and dk}
         if dst.exists():
             dst.rename(bak)
         try:
@@ -415,12 +426,12 @@ def seal_stage1_acquisition(
     *,
     holdout_periods: int | None = None,
     rolling_periods: int | None = None,
+    require_evidence: bool = False,
 ) -> Path:
     """Deterministically validate, split, seal holdout to vault, scrub visible data, and emit v5_spec.yaml."""
     stg, app, state, vault = Path(staging_dir), Path(app_dir), Path(state_dir), Path(vault_dir)
     _check_seal_dirs(stg, app, state, vault)
     data_root = stg / "data_collected"
-    sources_doc, n_sources = _validate_sources(data_root / "sources.json")
     prop = _validate_proposal(data_root / "study_proposal.yaml")
     obs_df, targets, p_kind, row_cmps, ord_cmps, p_map = _validate_observations(data_root / "observations.csv", prop["targets"])
     frames, split, h_cmp, meta = prepare_stage1_splits(
@@ -429,17 +440,18 @@ def seal_stage1_acquisition(
     drivers = _load_and_scrub_drivers(
         data_root / "drivers", p_kind, h_cmp, prop["driver_mode"], prop["allowed_realized_drivers"], targets
     )
-    ev_df = validate_literature_evidence(data_root / "literature_evidence.csv")
+    ev_df = validate_literature_evidence(data_root / "literature_evidence.csv", required=require_evidence)
+    valid_files = {"observations.csv", *(f"drivers/{n}.csv" for n in drivers), *(["literature_evidence.csv"] if ev_df is not None else [])}
+    sources_doc, n_sources = _validate_sources(
+        data_root / "sources.json", valid_files=valid_files, data_root=data_root, require_file_bindings=require_evidence
+    )
     vault_csv = (vault / "holdout.csv").resolve()
     docs = build_stage1_docs(prop, targets, split, vault_csv, list(drivers), sanitize_visible_sources(sources_doc))
-    vis_texts = {
-        "sources.json": _dump_json(docs["sources"]),
-        "study_proposal.yaml": strip_proposal_config_for_leak_scan(docs["sanitized_proposal"]),
-    }
+    vis_files, vis_texts = _build_visible_stage1_files(frames["visible"], drivers, docs, ev_df)
     scan_visible_for_holdout_leak(frames["holdout"], frames["visible"], targets, vis_texts, drivers, h_cmp, evidence_df=ev_df)
     spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"], host_sources=sources_doc)
     load_v5_study_bundle(spec_path, app_dir=app, state_dir=state)
-    digests.update(_replace_app_data_atomic(app, frames["visible"], drivers, docs, ev_df=ev_df))
+    digests.update(_replace_app_data_atomic(app, vis_files))
     write_json_atomic(state / "stage1_seal_receipt.json", {
         "schema_version": 1, "spec_path": str(spec_path.resolve()), "holdout_vault_path": str(vault_csv),
         **split, **meta, "targets": list(targets), "n_sources": n_sources, "sha256": digests,
@@ -447,13 +459,13 @@ def seal_stage1_acquisition(
     return spec_path
 
 
-def _run_stage1_attempts(instruction, acquire_fn, dirs):
+def _run_stage1_attempts(instruction, acquire_fn, dirs, require_evidence: bool = True):
     staging_dir, app, state, vault = dirs
     prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
     for attempt in range(2):
         acquire_fn(prompt, staging_dir)
         try:
-            return seal_stage1_acquisition(staging_dir, app, state, vault)
+            return seal_stage1_acquisition(staging_dir, app, state, vault, require_evidence=require_evidence)
         except SchemaError as exc:
             msg = str(exc)
             if attempt or (vault / "holdout.csv").exists() or any(
@@ -486,7 +498,7 @@ def run_stage1_and_seal(
         _assert_no_symlinks_tree(app / "data_collected", "prepared_intake data_collected")
         with tempfile.TemporaryDirectory(dir=str(state), prefix=".stage1_intake_") as td:
             shutil.copytree(app / "data_collected", Path(td) / "data_collected", symlinks=False)
-            return seal_stage1_acquisition(Path(td), app, state, vault)
+            return seal_stage1_acquisition(Path(td), app, state, vault, require_evidence=False)
     if acquire_fn is None:
         raise SchemaError("acquire_fn is required when prepared_intake=False")
     staging_dir = state / "stage1_staging"
@@ -494,7 +506,7 @@ def run_stage1_and_seal(
     (staging_dir / "data_collected").mkdir(parents=True, exist_ok=True)
     sealed_ok = purge_on_security = False
     try:
-        spec_path = _run_stage1_attempts(instruction, acquire_fn, (staging_dir, app, state, vault))
+        spec_path = _run_stage1_attempts(instruction, acquire_fn, (staging_dir, app, state, vault), require_evidence=True)
         sealed_ok = True
     except SchemaError as exc:
         if any(k in str(exc).lower() for k in ("symlink", "sealed", "outside")):
@@ -565,5 +577,8 @@ def resolve_or_acquire_v5_spec(args: Any, instruction: str, dirs: tuple[Path, Pa
     if spec is not None:
         return Path(spec)
     app_dir, _log_dir, state_dir, vault_dir = dirs
-    acq_fn = None if prep else make_stage1_acquire_fn(args, vault_dir, state_dir)
-    return run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, acquire_fn=acq_fn, prepared_intake=prep)
+    return run_stage1_and_seal(
+        instruction, app_dir, state_dir, vault_dir,
+        acquire_fn=None if prep else make_stage1_acquire_fn(args, vault_dir, state_dir),
+        prepared_intake=prep,
+    )

@@ -7,24 +7,25 @@
 2. **Scientific Rigor Panel:** Calibrated probabilistic skill (beating persistence with 80–95% coverage), honest verdicts, and real pivotal closures across our 5–7 disease panel.
 
 ## Measured `$0` Offline DMB Scorecard (Section-6 Controls)
-Baseline = true `v5.3.3` (`fit_rows` restored); M1 = `v5.3.4` (`feat/v534-policy-estimands`, `#611`, `falsify_m1_dmb.py` `OVERALL PASS`).
+Baseline = true `v5.3.3`; M1 = `v5.3.4` (`#611`, `falsify_m1_dmb.py`); **M2 = `v5.3.5` (`#606`, `falsify_m2_dmb.py`, `$0` offline)** — Mode A (archive-only backfill) and Mode B (M2-complete Stage-1 provenance).
 
-| Control Run | `v5.3.3` Reward | **M1 Reward** | `v5.3.3` CF | **M1 CF** | `v5.3.3` NumC | **M1 NumC** | Primary Remaining Bottleneck |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `v531-hiv-sa-pl-01` | `0.7002` | **`0.8729`** (`+0.1727`) | `0.181` | **`0.915`** | `0.56` | **`1.00`** | Cleared `>= 0.85` |
-| `v531-hiv-sa-sl-01` | `0.4403` | `0.4403` | `0.181` | **`0.976`** | `0.58` | **`1.00`** | `retrieval=0.645 < 0.65` gate cliff (**M2**) |
-| `v531-malaria-tz-pl-01` | `0.4298` | `0.4298` | `0.181` | **`0.675`** | `0.43` | **`1.00`** | `retrieval=0.48 < 0.65` gate cliff (**M2**) |
-| `v531-pertussis-se-sd-01` | `0.6178` | `0.6178` | `0.631` | `0.631` | `0.54` | **`1.00`** | `calibration=0.26` (**M3**); `Syn 0.64 -> 0.78` |
-| `v531-s4-canary-sl-01` | `0.4286` (WITHHELD) | `0.4286` (WITHHELD) | — | — | — | — | Honest abstention / mechanism (**M3**); 0 leaks |
+| Control Run | `v5.3.3` | M1 Reward | **M2 Mode A** | **M2 Mode B** | **Retr (M1 -> A / B)** | Primary Remaining Bottleneck |
+|---|---:|---:|---:|---:|---|---|
+| `v531-hiv-sa-pl-01` | `0.7002` | `0.8729` | **`0.8876`** (`excellent`) | **`0.9170`** | `0.685 -> 0.790 / 1.000` | Cleared `>= 0.85` |
+| `v531-hiv-sa-sl-01` | `0.4403` | `0.4403` | **`0.8821`** (`excellent`) | **`0.9171`** | `0.645 -> 0.750 / 1.000` | Cleared `>= 0.85` (`retrieval` cliff solved) |
+| `v531-malaria-tz-pl-01` | `0.4298` | `0.4298` | **`0.4445`** | **`0.6983`** (`acceptable`) | `0.478 -> 0.583 / 1.000` | Calibration / model-quality headroom (**M3**) |
+| `v531-pertussis-se-sd-01` | `0.6178` | `0.6178` | **`0.6325`** (`acceptable`) | **`0.6652`** | `0.662 -> 0.767 / 1.000` | `calibration=0.26` (**M3**) |
+| `v531-s4-canary-sl-01` | `0.4286` (WITHHELD) | `0.4286` (WITHHELD) | **`WITHHELD`** (`0` leaks) | **`WITHHELD`** (`0` leaks) | — | Honest abstention / trial confrontation (**M3**) |
 
 ## Milestone Roadmap & Deletion / GC Ledger
 - **M1 (`v5.3.4`, PR #616, closes `#611`) — DONE:**
   - *Delivered:* `TargetSpec.aggregation` (`sum|mean|last`) + `EstimandSpec` in `v3/schema.py`; target-additivity `stratum_agg` & draw-paired contrasts/estimands in `v3/host_cea.py`; verdict-aware `R:est:*` tokens in `v3/host_brief.py`; diagnostic scalar filtering, comma-grouped prose decimals, full `WITHHELD` redaction, and standalone `reproduce.py` parity in `v3/lib/dmb_format.py` & `v3/lib/v5_audit_helpers.py`.
   - *Deletion / GC delta:* Zone-A AST **`-473`** (`340,313 -> 339,840`); Control Helpers AST **`-56`** (`52,893 -> 52,837`); auto-tightened `v3/lib/dmb_format.py` (`mod_branches 650->616`, `max_fn_cc 52->36`, `max_fn_ast 1057->872`); parallelized CI into 2 jobs.
-- **M2 (`#606` / `#608`) — NEXT:**
-  - *Target:* Clear the `retrieval >= 0.65` gate cliff (`hiv-sa-sl`, `malaria-tz-pl`) by fixing Stage-1 dataset/parameter provenance (`source_url`, `literature_evidence.csv`, `bibliography.json`) via structural contracts — never hardcoded benchmark aliases.
-- **M3 (`#609` / `#610` / `#607`) — QUEUED:**
-  - *Target:* Calibration fit robustness (`pertussis-se-sd` `0.26 -> >= 0.65`) and S4 canary honest abstention / mechanism confrontation without adding prose regex kill-switches.
+- **M2 (`v5.3.5`, closes `#606`) — DONE:**
+  - *Delivered:* Strict Stage-1 `"file"`/`"vintage_year"` bindings & URL conflict guards, mandatory non-empty `literature_evidence.csv` on live Stage-1 (`require_evidence=not prepared_intake` with 1-shot retry; optional for `prepared_intake=True`), structural URL/DOI/PMID + independent bound + exact-float duplicate validation, pre-seal `#597` leak scan across `manifest.json` & `literature_evidence.csv`, optional `ParameterSpec(unit, evidence_ref)` (`None` omitted for backward compat), canonical `build_stage1_data_manifest` + export-time `data_collected/manifest.json` backfill (digest-invariant), and `build_dmb_bibliography` (`follow_up_window`, 6-tuple dedup, matched ref vs `assumption: True`).
+  - *Deletion / GC delta:* Zone-A AST **`-139`** (`339,840 -> 339,701`, ratchet `340,324`); Control Helpers AST **`-222`** (`52,858 -> 52,636`, ratchet `52,893`); auto-tightened `v3/lib/dmb_format.py` (`mod_branches 616->585`, `max_fn_ast 872->728`).
+- **M3 (`#608` / `#609` / `#610` / `#607`) — NEXT:**
+  - *Target:* Published trial replay & host-sealed held-out trial confrontation (`#608`, deferred from M2), calibration fit robustness (`#609`, `pertussis-se-sd` `0.26 -> >= 0.65`), and S4 canary honest abstention / mechanism confrontation (`#610` / `#607`) without adding prose regex kill-switches.
 - **M4 (Retirement Gate) — DEFERRED UNTIL `v5 >= 0.85` LIVE E2E:**
   - *Target:* Delete legacy `v4` control plane + ~54 legacy test modules and merge `feat/v501-phase2-host-eval-runner` to `main`.
 

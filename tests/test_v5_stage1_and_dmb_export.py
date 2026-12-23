@@ -47,6 +47,12 @@ from v3.v5_stage1 import (
 from v3.v5_workflow import V5Workflow, V5WorkflowConfig, WorkflowState
 
 
+_LIVE_EV_CSV = (
+    "parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi\n"
+    "eff_live,0.40,0.30,0.50,proportion,general_cohort,primary_event,2_years,https://doi.org/10.1000/live.01\n"
+)
+
+
 def _write_stage1_staging(
     staging_dir: Path,
     *,
@@ -55,16 +61,22 @@ def _write_stage1_staging(
     sources: Any = None,
     drivers: Mapping[str, pd.DataFrame] | None = None,
     extra_files: Mapping[str, str] | None = None,
+    live_defaults: bool = False,
 ) -> Path:
     data_dir = staging_dir / "data_collected"
     data_dir.mkdir(parents=True, exist_ok=True)
     obs_df.to_csv(data_dir / "observations.csv", index=False)
-    src_doc = sources if sources is not None else {
+    default_srcs = {
         "sources": [
-            {"url": "https://example.org/registry/v1", "retrieval_note": "Downloaded table A1"},
+            {
+                "url": "https://example.org/registry/v1",
+                "retrieval_note": "Downloaded table A1",
+                **({"file": "observations.csv"} if live_defaults else {}),
+            },
             {"citation": "Registry Statistical Annual 2025", "retrieval_note": "Extracted series"},
         ]
     }
+    src_doc = sources if sources is not None else default_srcs
     (data_dir / "sources.json").write_text(json.dumps(src_doc, indent=2), encoding="utf-8")
     prop_doc = dict(proposal) if proposal is not None else {
         "targets": [c for c in obs_df.columns if c not in ("period", "stratum")],
@@ -84,6 +96,10 @@ def _write_stage1_staging(
         drv_dir.mkdir(exist_ok=True)
         for name, df in drivers.items():
             df.to_csv(drv_dir / f"{name}.csv", index=False)
+    if live_defaults:
+        ev_p = data_dir / "literature_evidence.csv"
+        if not ev_p.exists():
+            ev_p.write_text(_LIVE_EV_CSV, encoding="utf-8")
     if extra_files:
         for rel, content in extra_files.items():
             ep = data_dir / rel
@@ -306,6 +322,7 @@ def test_run_stage1_and_seal_purges_staging_and_supports_prepared_intake(tmp_pat
             staging_dir,
             obs_df=obs_df,
             extra_files={"secret_post_holdout.txt": "period 10 value = 200.0\n"},
+            live_defaults=True,
         )
         return {"rc": 0}
 
@@ -333,6 +350,7 @@ def test_run_stage1_and_seal_purges_staging_and_supports_prepared_intake(tmp_pat
                 "claim_ids": ["c1"], "policy_claim_ids": [], "probe_levers": [],
                 "periods_per_year": 1.0, "discount_rate": 0.03, "driver_mode": mode,
             },
+            live_defaults=True,
         )
         return {"rc": 0}
 
@@ -346,7 +364,7 @@ def test_run_stage1_and_seal_purges_staging_and_supports_prepared_intake(tmp_pat
     def plant_sym(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
         nonlocal sym_calls
         sym_calls += 1
-        _write_stage1_staging(staging_dir, obs_df=obs_df)
+        _write_stage1_staging(staging_dir, obs_df=obs_df, live_defaults=True)
         decoy = tmp_path / "s1_decoy.txt"
         decoy.write_text("x", encoding="utf-8")
         (staging_dir / "data_collected" / "bad_link").symlink_to(decoy)
@@ -441,7 +459,7 @@ def test_stage1_to_real_v5_workflow_and_dmb_export_published(tmp_path: Path) -> 
     })
 
     def acquire_fn(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
-        _write_stage1_staging(staging_dir, obs_df=obs_df)
+        _write_stage1_staging(staging_dir, obs_df=obs_df, live_defaults=True)
         return {"rc": 0}
 
     spec_path = run_stage1_and_seal("E2E synthetic study.", app_dir, state_dir, vault_dir, acquire_fn=acquire_fn)
@@ -549,7 +567,7 @@ def test_dmb_export_blocked_run_and_symlink_refusal(tmp_path: Path) -> None:
     obs_df = pd.DataFrame({"period": list(range(1, 11)), "cases": [100.0 + 10.0 * t for t in range(1, 11)]})
     spec_path = run_stage1_and_seal(
         "Blocked test.", app_dir, state_dir, vault_dir,
-        acquire_fn=lambda p, d: (_write_stage1_staging(d, obs_df=obs_df), {"rc": 0})[1],
+        acquire_fn=lambda p, d: (_write_stage1_staging(d, obs_df=obs_df, live_defaults=True), {"rc": 0})[1],
     )
     bundle = load_v5_study_bundle(spec_path, app_dir=app_dir, state_dir=state_dir, is_deep=True, timeout_s=60)
     wf_cfg = V5WorkflowConfig(
@@ -620,7 +638,7 @@ def test_v5_cli_without_spec_runs_stage1_and_dmb_export(tmp_path: Path, monkeypa
         dbg_file = dbg_dir / "session.txt"
         dbg_file.write_text("debug session\n", encoding="utf-8")
         (dbg_dir / "latest").symlink_to(dbg_file)
-        _write_stage1_staging(cwd, obs_df=obs_df)
+        _write_stage1_staging(cwd, obs_df=obs_df, live_defaults=True)
         return {"rc": 0, "timed_out": False}
 
     def fake_make_agents(args: Any, instruction: str, log_dir: Path, s_dir: Path):

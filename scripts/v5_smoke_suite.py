@@ -867,7 +867,15 @@ def run_tier_replay(corpus_dir: Path | None = None) -> dict[str, Any]:
             dc = cwd / "data_collected"
             dc.mkdir(parents=True, exist_ok=True)
             pd.DataFrame({"period": list(range(2015, 2025)), "cases": [100.0 + 5.0 * i for i in range(10)]}).to_csv(dc / "observations.csv", index=False)
-            (dc / "sources.json").write_text(json.dumps({"sources": [{"url": "https://example.org/data", "retrieval_note": "smoke"}]}), encoding="utf-8")
+            (dc / "sources.json").write_text(
+                json.dumps({"sources": [{"url": "https://example.org/data", "file": "observations.csv", "retrieval_note": "smoke"}]}),
+                encoding="utf-8",
+            )
+            (dc / "literature_evidence.csv").write_text(
+                "parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi\n"
+                "eff_smoke,0.4,0.3,0.5,proportion,all_ages,cases,1_year,https://doi.org/10.1000/smoke.1\n",
+                encoding="utf-8",
+            )
             (dc / "study_proposal.yaml").write_text(
                 yaml.safe_dump({"targets": ["cases"], "scenarios": ["baseline"], "baseline_scenario": "baseline", "claim_ids": ["c1"], "policy_claim_ids": [], "probe_levers": [], "periods_per_year": 1.0, "discount_rate": 0.03}),
                 encoding="utf-8",
@@ -1142,12 +1150,17 @@ def run_tier_providers(
             s1_app, s1_state, s1_vault = s1_root / "app", s1_root / "state", s1_root / "vault"
             s1_brief = (
                 "Stage-1 local smoke: do NOT browse the web. Run one quick shell command via bash "
-                "(`echo stage1_bg_ok`) and write the three required files under `data_collected/`: "
+                "(`echo stage1_bg_ok`) and write the four required files under `data_collected/`: "
                 "`observations.csv` with columns `period,cases` for periods 2015..2024 (10 rows: "
-                "100,110,120,130,140,150,160,170,180,190), `sources.json` (`{\"sources\":[{\"url\":\"https://example.org/smoke\",\"retrieval_note\":\"inline\"}]}`), "
-                "and `study_proposal.yaml` (`targets: [cases]`, `scenarios: [baseline]`, "
-                "`baseline_scenario: baseline`, `claim_ids: [c1]`, `policy_claim_ids: []`, `probe_levers: []`, "
-                "`periods_per_year: 1.0`, `discount_rate: 0.03`)."
+                "100,110,120,130,140,150,160,170,180,190), `sources.json` "
+                "(`{\"sources\":[{\"url\":\"https://example.org/smoke\",\"file\":\"observations.csv\","
+                "\"retrieval_note\":\"inline\"}]}`), `literature_evidence.csv` with 1 row "
+                "(`parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi` "
+                "-> `eff_smoke,0.4,0.3,0.5,proportion,all_ages,cases,1_year,"
+                "https://doi.org/10.1000/smoke.1`), and `study_proposal.yaml` (`targets: [cases]`, "
+                "`scenarios: [baseline]`, `baseline_scenario: baseline`, `claim_ids: [c1]`, "
+                "`policy_claim_ids: []`, `probe_levers: []`, `periods_per_year: 1.0`, "
+                "`discount_rate: 0.03`)."
             )
             try:
                 s1_deadline = time.monotonic() + 90.0

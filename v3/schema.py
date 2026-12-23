@@ -8,7 +8,7 @@ import calendar
 import datetime as dt
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -83,7 +83,8 @@ def _req_mapping(raw: Any, ctx: str) -> Mapping[str, Any]:
     return raw
 
 
-def _deny_unknown(mapping: Mapping[str, Any], allowed: frozenset[str], ctx: str) -> None:
+def _deny_unknown(mapping: Mapping[str, Any], dc_cls: type[Any], ctx: str) -> None:
+    allowed = {f.name for f in fields(dc_cls)}
     unknown = sorted(str(k) for k in mapping if k not in allowed)
     if unknown:
         raise SchemaError(f"{ctx}: unknown keys {unknown}")
@@ -199,12 +200,12 @@ def _bound_cmp_key(value: Any, ctx: str) -> tuple[str, Any] | None:
     text = _req_str(value, ctx)
     try:
         if m := _ISO_YMD_RE.match(text):
-            return ("iso:D", dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            return ("iso:D", dt.date(*map(int, m.groups())))
         if m := _ISO_YM_RE.match(text):
-            y, mo = int(m.group(1)), int(m.group(2))
+            y, mo = map(int, m.groups())
             return ("iso:M", dt.date(y, mo, calendar.monthrange(y, mo)[1]))
         if m := _ISO_W_RE.match(text):
-            return ("iso:W", dt.date.fromisocalendar(int(m.group(1)), int(m.group(2)), 7))
+            return ("iso:W", dt.date.fromisocalendar(*map(int, m.groups()), 7))
         if m := _ISO_Y_RE.match(text):
             return ("iso:Y", dt.date(int(m.group(1)), 12, 31))
     except ValueError as exc:
@@ -236,7 +237,7 @@ def _validate_estimands(estimands: Sequence[EstimandSpec], targets: Sequence[Tar
 
 def _from_mapping(cls: type[Any], raw: Any, ctx: str, tuple_fields: tuple[str, ...] = ()) -> Any:
     data = dict(_req_mapping(raw, ctx))
-    _deny_unknown(data, cls._KEYS, ctx)
+    _deny_unknown(data, cls, ctx)
     for fname in tuple_fields:
         if fname in data and data[fname] is not None:
             data[fname] = _req_str_tuple(data[fname], f"{ctx}.{fname}")
@@ -254,8 +255,34 @@ def _to_plain(obj: Any) -> Any:
     return obj
 
 
+def _strip_none(d: dict[str, Any], *keys: str) -> dict[str, Any]:
+    for k in keys:
+        if d.get(k) is None:
+            d.pop(k, None)
+    return d
+
+
+def _check_attrs(obj: Any, ctx: str, attrs: tuple[str, ...], *, opt: bool = False) -> None:
+    fn = _opt_str if opt else _req_str
+    for attr in attrs:
+        fn(getattr(obj, attr), f"{ctx}.{attr}")
+
+
+class _DictDC:
+    _CTX = ""
+    _TUPLE_FIELDS: tuple[str, ...] = ()
+    _OPT_KEYS: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, raw: Any, ctx: str | None = None) -> Any:
+        return _from_mapping(cls, raw, cls._CTX if ctx is None else ctx, cls._TUPLE_FIELDS)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _strip_none(_to_plain(asdict(self)), *self._OPT_KEYS)  # type: ignore[call-overload]
+
+
 @dataclass(frozen=True)
-class HypothesisRef:
+class HypothesisRef(_DictDC):
     """Active hypothesis included in ensemble calibration and auditing."""
 
     id: str
@@ -264,7 +291,7 @@ class HypothesisRef:
     fold_posteriors: dict[str, str] = field(default_factory=dict)
     inference_kind: InferenceKind = "mcmc"
     uses_surrogate: bool = False
-    _KEYS = frozenset({"id", "weight", "posterior_path", "fold_posteriors", "inference_kind", "uses_surrogate"})
+    _CTX = "active_hypotheses"
 
     def __post_init__(self) -> None:
         _req_str(self.id, "HypothesisRef.id")
@@ -281,36 +308,22 @@ class HypothesisRef:
         """True when uses_surrogate is set or inference_kind is surrogate_smc."""
         return self.uses_surrogate or self.inference_kind == "surrogate_smc"
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "active_hypotheses") -> HypothesisRef:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_plain(asdict(self))
-
 
 @dataclass(frozen=True)
-class RejectedHypothesisRef:
+class RejectedHypothesisRef(_DictDC):
     """Explicitly rejected hypothesis; disjoint from active_hypotheses and never audited."""
 
     id: str
     reason: str
-    _KEYS = frozenset({"id", "reason"})
+    _CTX = "rejected_hypotheses"
 
     def __post_init__(self) -> None:
         _req_str(self.id, "RejectedHypothesisRef.id")
         _req_str(self.reason, f"RejectedHypothesisRef({self.id}).reason")
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "rejected_hypotheses") -> RejectedHypothesisRef:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
-class EngineSpec:
+class EngineSpec(_DictDC):
     """Simulator engine class and numerical discretization contract."""
 
     kind: EngineKind
@@ -318,7 +331,7 @@ class EngineSpec:
     crn_in_place_efficacy: bool = True
     crn_zero_coverage: bool = True
     probe_replicates: int = 8
-    _KEYS = frozenset({"kind", "discretization", "crn_in_place_efficacy", "crn_zero_coverage", "probe_replicates"})
+    _CTX = "engine"
 
     def __post_init__(self) -> None:
         _req_choice(self.kind, _ENGINE_KINDS, "EngineSpec.kind")
@@ -331,16 +344,9 @@ class EngineSpec:
         if self.kind != "deterministic_ode" and self.probe_replicates < 2:
             raise SchemaError("EngineSpec: stochastic engines require probe_replicates >= 2")
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "engine") -> EngineSpec:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 @dataclass(frozen=True)
-class TargetSpec:
+class TargetSpec(_DictDC):
     """Typed declaration of an output column evaluated by host probes and audits."""
 
     target_id: str
@@ -354,10 +360,8 @@ class TargetSpec:
     cost_role: CostRole | None = None
     health_direction: HealthDirection | None = None
     aggregation: AggregationKind | None = None
-    _KEYS = frozenset({
-        "target_id", "kind", "lever_id", "flow_role", "conservation_role",
-        "perspective", "cost_basis", "lever_priced_id", "cost_role", "health_direction", "aggregation",
-    })
+    _CTX = "targets"
+    _OPT_KEYS = ("aggregation",)
 
     def __post_init__(self) -> None:
         tid = _req_str(self.target_id, "TargetSpec.target_id")
@@ -374,8 +378,7 @@ class TargetSpec:
                 _req_choice(val, allowed, f"TargetSpec({tid}).{attr}")
                 if req_kinds is not None and self.kind not in req_kinds:
                     raise SchemaError(f"TargetSpec({tid}): {attr} only allowed on {'/'.join(req_kinds)} targets")
-        for attr in ("lever_id", "perspective", "cost_basis", "lever_priced_id"):
-            _opt_str(getattr(self, attr), f"TargetSpec({tid}).{attr}")
+        _check_attrs(self, f"TargetSpec({tid})", ("lever_id", "perspective", "cost_basis", "lever_priced_id"), opt=True)
         if self.lever_id is not None and self.lever_priced_id is not None and self.lever_id != self.lever_priced_id:
             raise SchemaError(f"TargetSpec({tid}): conflicting lever_id and lever_priced_id")
         if self.kind == "resource_flow" and (self.lever_id is None or self.flow_role is None):
@@ -383,19 +386,9 @@ class TargetSpec:
         if self.kind == "cost_flow" and self.perspective is None:
             raise SchemaError(f"TargetSpec({tid}): cost_flow requires perspective")
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "targets") -> TargetSpec:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        out = asdict(self)
-        if out.get("aggregation") is None:
-            out.pop("aggregation", None)
-        return out
-
 
 @dataclass(frozen=True)
-class EstimandSpec:
+class EstimandSpec(_DictDC):
     """Typed host-computed policy estimand evaluated on matched posterior draws."""
 
     estimand_id: str
@@ -409,19 +402,14 @@ class EstimandSpec:
     period_end: int | float | str | None = None
     unit: str | None = None
     direction: HealthDirection | None = None
-    _KEYS = frozenset({
-        "estimand_id", "target_id", "scenario", "reducer", "contrast",
-        "comparator", "stratum", "period_start", "period_end", "unit", "direction",
-    })
+    _CTX = "estimands"
 
     def __post_init__(self) -> None:
-        for attr in ("estimand_id", "target_id", "scenario"):
-            _req_str(getattr(self, attr), f"EstimandSpec.{attr}")
+        _check_attrs(self, "EstimandSpec", ("estimand_id", "target_id", "scenario"))
         eid = self.estimand_id
         _req_choice(self.reducer, _ESTIMAND_REDUCERS, f"EstimandSpec({eid}).reducer")
         _req_choice(self.contrast, _ESTIMAND_CONTRASTS, f"EstimandSpec({eid}).contrast")
-        for attr in ("comparator", "stratum", "unit"):
-            _opt_str(getattr(self, attr), f"EstimandSpec({eid}).{attr}")
+        _check_attrs(self, f"EstimandSpec({eid})", ("comparator", "stratum", "unit"), opt=True)
         if self.contrast == "level" and self.comparator is not None:
             raise SchemaError(f"EstimandSpec({eid}): comparator forbidden when contrast='level'")
         if self.direction is not None:
@@ -431,16 +419,9 @@ class EstimandSpec:
         if lo_k is not None and hi_k is not None and lo_k[0] == hi_k[0] and lo_k[1] > hi_k[1]:
             raise SchemaError(f"EstimandSpec({eid}): period_start ({self.period_start!r}) > period_end ({self.period_end!r})")
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "estimands") -> EstimandSpec:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_plain(asdict(self))
-
 
 @dataclass(frozen=True)
-class ParameterSpec:
+class ParameterSpec(_DictDC):
     """Typed parameter role separating calibrated parameters from PSA/marginalized inputs."""
 
     name: str
@@ -448,7 +429,11 @@ class ParameterSpec:
     lower: float | None = None
     upper: float | None = None
     hypothesis_ids: tuple[str, ...] | None = None
-    _KEYS = frozenset({"name", "role", "lower", "upper", "hypothesis_ids"})
+    unit: str | None = None
+    evidence_ref: str | None = None
+    _CTX = "parameters"
+    _TUPLE_FIELDS = ("hypothesis_ids",)
+    _OPT_KEYS = ("unit", "evidence_ref")
 
     def __post_init__(self) -> None:
         _req_str(self.name, "ParameterSpec.name")
@@ -462,13 +447,7 @@ class ParameterSpec:
             if not hids:
                 raise SchemaError(f"ParameterSpec({self.name}).hypothesis_ids must be non-empty when set")
             _check_unique(hids, f"ParameterSpec({self.name}).hypothesis_ids")
-
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "parameters") -> ParameterSpec:
-        return _from_mapping(cls, raw, ctx, ("hypothesis_ids",))
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_plain(asdict(self))
+        _check_attrs(self, f"ParameterSpec({self.name})", ("unit", "evidence_ref"), opt=True)
 
 
 @dataclass(frozen=True)
@@ -485,10 +464,6 @@ class ManifestV2:
     invariants: tuple[str, ...] = ()
     estimands: tuple[EstimandSpec, ...] = ()
     notes: str = ""
-    _KEYS = frozenset({
-        "schema_version", "active_hypotheses", "rejected_hypotheses", "engine",
-        "targets", "parameters", "contract_levers", "invariants", "estimands", "notes",
-    })
 
     def __post_init__(self) -> None:
         ver = _req_int(self.schema_version, "ManifestV2.schema_version")
@@ -516,7 +491,7 @@ class ManifestV2:
     @classmethod
     def from_dict(cls, raw: Any) -> ManifestV2:
         data = _req_mapping(raw, "ManifestV2")
-        _deny_unknown(data, cls._KEYS, "ManifestV2")
+        _deny_unknown(data, cls, "ManifestV2")
         def _seq(key: str, item_cls: type[Any], default: Any = ()) -> tuple[Any, ...]:
             items = _req_seq(data.get(key, default) if default is not None else data.get(key), f"ManifestV2.{key}")
             return tuple(item_cls.from_dict(x, f"{key}[{i}]") for i, x in enumerate(items))
@@ -548,14 +523,15 @@ class ManifestV2:
         out = _to_plain(asdict(self))
         if not self.estimands:
             out.pop("estimands", None)
-        for t in out.get("targets", ()):
-            if isinstance(t, dict) and t.get("aggregation") is None:
-                t.pop("aggregation", None)
+        for k, keys in (("targets", ("aggregation",)), ("parameters", ("unit", "evidence_ref"))):
+            for item in out.get(k, ()):
+                if isinstance(item, dict):
+                    _strip_none(item, *keys)
         return out
 
 
 @dataclass(frozen=True)
-class ReviewFinding:
+class ReviewFinding(_DictDC):
     """Structured cross-family critique finding keyed to an exact artifact digest."""
 
     finding_id: str
@@ -569,30 +545,23 @@ class ReviewFinding:
     explanation: str
     requested_evidence: str
     remediation: RemediationKind = "model"
-    _KEYS = frozenset({
-        "finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity",
-        "check", "impact", "affected_claims", "explanation", "requested_evidence", "remediation",
-    })
+    _CTX = "ReviewFinding"
+    _TUPLE_FIELDS = ("affected_claims",)
 
     def __post_init__(self) -> None:
-        for attr in ("finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity", "check", "explanation"):
-            _req_str(getattr(self, attr), f"ReviewFinding.{attr}")
+        _check_attrs(
+            self, "ReviewFinding",
+            ("finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity", "check", "explanation"),
+        )
         object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
         _req_choice(self.impact, _IMPACTS, "ReviewFinding.impact")
         _req_str_tuple(self.affected_claims, "ReviewFinding.affected_claims")
         _req_str(self.requested_evidence, "ReviewFinding.requested_evidence", allow_empty=True)
         _req_choice(self.remediation, _REMEDIATIONS, "ReviewFinding.remediation")
 
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "ReviewFinding") -> ReviewFinding:
-        return _from_mapping(cls, raw, ctx, ("affected_claims",))
-
-    def to_dict(self) -> dict[str, Any]:
-        return _to_plain(asdict(self))
-
 
 @dataclass(frozen=True)
-class ClosureEvent:
+class ClosureEvent(_DictDC):
     """Append-only resolution record scoped to a single reviewed artifact digest."""
 
     finding_id: str
@@ -601,24 +570,14 @@ class ClosureEvent:
     reviewed_artifact_digest: str
     resolution: ClosureResolution
     evidence_note: str
-    _KEYS = frozenset({
-        "finding_id", "reviewer", "reviewer_family", "reviewed_artifact_digest", "resolution", "evidence_note",
-    })
+    _CTX = "ClosureEvent"
 
     def __post_init__(self) -> None:
-        for attr in ("finding_id", "reviewer", "reviewer_family", "reviewed_artifact_digest", "evidence_note"):
-            _req_str(getattr(self, attr), f"ClosureEvent.{attr}")
+        _check_attrs(self, "ClosureEvent", ("finding_id", "reviewer", "reviewer_family", "reviewed_artifact_digest", "evidence_note"))
         object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
         if self.reviewer.strip().lower() == "builder" or self.reviewer_family.lower() == "builder":
             raise SchemaError("ClosureEvent: builder cannot self-close review findings")
         _req_choice(self.resolution, _RESOLUTIONS, "ClosureEvent.resolution")
-
-    @classmethod
-    def from_dict(cls, raw: Any, ctx: str = "ClosureEvent") -> ClosureEvent:
-        return _from_mapping(cls, raw, ctx)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -627,7 +586,6 @@ class ReviewLedger:
 
     findings: tuple[ReviewFinding, ...] = ()
     closures: tuple[ClosureEvent, ...] = ()
-    _KEYS = frozenset({"findings", "closures"})
 
     def __post_init__(self) -> None:
         _check_unique([f.finding_id for f in self.findings], "ReviewLedger.findings")
@@ -653,7 +611,7 @@ class ReviewLedger:
     @classmethod
     def from_dict(cls, raw: Any) -> ReviewLedger:
         data = _req_mapping(raw, "ReviewLedger")
-        _deny_unknown(data, cls._KEYS, "ReviewLedger")
+        _deny_unknown(data, cls, "ReviewLedger")
         return cls(
             findings=tuple(
                 ReviewFinding.from_dict(x, f"findings[{i}]")

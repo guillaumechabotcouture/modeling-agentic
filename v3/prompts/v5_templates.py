@@ -4,25 +4,26 @@ Zero numeric gate thresholds, zero v3.lib.* enumerations, zero domain literals.
 """
 from __future__ import annotations
 
-V5_STAGE2A_BUILD_PROMPT = """Build and calibrate the mechanistic model on visible pre-holdout data only.
+V5_STAGE2A_BUILD_PROMPT = """Calibrate the model on visible pre-holdout data only.
 
-Use suitable tooling (Numba, SciPy, JAX, ABC-SMC, Starsim, CamDL, or `v3.lib`). Defer reports
-to Stage-5; emit ONLY:
+Use SciPy/Numba/JAX/ABC-SMC/Starsim/CamDL or `v3.lib`. Defer reports to Stage-5; emit ONLY:
 
 1. `model/interface.py`: implement
    `forecast_batch(draws, data, *, origin, horizon, scenarios, seeds, overrides=None) -> pd.DataFrame`.
    Support `ProbeOverrides` (`lever_scale`, `effect_scale`, `unit_price_mult`, `dt_scale`),
-   separate baseline/incremental lever efficacy, gate post-origin shocks by `origin`, align billed
-   denominators/estimands to named targets, and emit declared targets plus `min_state`/`ledger_residual`.
+   separate baseline/incremental efficacy, gate post-origin shocks by `origin`, align billed
+   denominators/estimands, and emit declared targets + `min_state`/`ledger_residual`.
 2. `output/posterior_{hyp_id}.nc`: save `(chain, draw)` arrays via
    `v3.posterior_io.save_posterior_netcdf(...)` (`sample_stats`, `surrogate_audit`,
    `fold_posteriors` keyed as `rolling`). Never split one run into fake chains.
-3. `output/manifest.yaml`: strict `ManifestV2` (`schema_version: 2`) with hypotheses, engine,
-   typed targets (`aggregation: sum|mean|last` for non-additive rates/stocks), `estimands`
-   matching brief outputs/comparators/horizons, parameters, contract levers, and invariants.
+3. `output/manifest.yaml`: `ManifestV2` (`schema_version: 2`) with hypotheses, engine, targets
+   (`aggregation: sum|mean|last` for non-additive), `estimands` matching brief
+   outputs/comparators, `parameters` (ground priors in `data_collected/literature_evidence.csv`;
+   set `unit` and `evidence_ref` to an evidence ref, URL/DOI/PMID, or `"assumption"`),
+   contract levers, and invariants.
 
-Run `python -m v3.host_runner preflight <app_dir> --smoke` before finishing. Write notes to
-`output/notes.md`. Use `$TMPDIR` for scratch; never `pkill -f` or touch sealed holdout.
+Run `python -m v3.host_runner preflight <app_dir> --smoke`. Write notes to `output/notes.md`.
+Use `$TMPDIR` for scratch; never `pkill -f` or touch sealed holdout.
 """
 
 V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below (`code`, `subject`, `observed`,

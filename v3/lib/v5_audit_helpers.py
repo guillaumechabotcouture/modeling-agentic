@@ -20,6 +20,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
@@ -49,6 +50,7 @@ __all__ = [
     "has_valid_holdout_receipt_on_disk",
     "holdout_coverage_viol",
     "is_host_authored_reproduce_py",
+    "is_valid_evidence_ref",
     "ks_2samp_stat",
     "legacy_holdout_cap_viols",
     "lines_have_successful_result",
@@ -58,6 +60,7 @@ __all__ = [
     "parse_cleanroom_response_json",
     "parse_codex_stream_usage",
     "parse_host_runner_argv",
+    "parse_vintage_year",
     "period_exceeds_origin",
     "persistence_skill_viol",
     "posteriors_distributionally_duplicate",
@@ -74,6 +77,8 @@ __all__ = [
     "summarize_review_closures",
     "validate_literature_evidence",
     "validate_openai_model_name",
+    "validate_source_file_bindings",
+    "validate_source_file_path",
     "worst_skill_failure",
 ]
 
@@ -81,7 +86,7 @@ __all__ = [
 # #597: Stage-1 Visible Sources Sanitization, Driver Target Guard, & Leak Scan
 # ---------------------------------------------------------------------------
 
-STAGE1_VISIBLE_SOURCE_KEYS: tuple[str, ...] = ("url", "citation", "sha256")
+STAGE1_VISIBLE_SOURCE_KEYS: tuple[str, ...] = ("url", "citation", "sha256", "file", "vintage_year")
 LITERATURE_EVIDENCE_COLUMNS: tuple[str, ...] = (
     "parameter",
     "value",
@@ -95,16 +100,124 @@ LITERATURE_EVIDENCE_COLUMNS: tuple[str, ...] = (
 )
 _EVIDENCE_TEXT_COLS: tuple[str, ...] = ("parameter", "unit", "population", "endpoint", "follow_up_window", "source_url_or_doi")
 _EVIDENCE_NUM_COLS: tuple[str, ...] = ("value", "low", "high")
-_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.])(-?\d{1,3}(?:,\d{3})+|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_])")
+_NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9.])(-?\d{1,3}(?:,\d{3})+|-?\d+(?:\.\d+)?)(?![A-Za-z0-9])")
 _KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
+_EV_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", re.I | re.A)
+_EV_DOI_RE = re.compile(
+    r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?"
+    r"(10\.\d{4,9}/(?:[^\s\"'<>\]\[,;()]+|\([^\s\"'<>\]\[,;()]+\))+)$",
+    re.I | re.A,
+)
+_EV_PMID_RE = re.compile(r"^(?:pmid[:\s#]*|https?://pubmed\.ncbi\.nlm\.nih\.gov/)(\d{5,10})/?$", re.I | re.A)
+_YEAR4_RE = re.compile(r"^[0-9]{4}$", re.A)
+_SRC_FILE_RE = re.compile(r"^(?:observations|literature_evidence|drivers/[^/\\:\x00]+)\.csv$")
 
 
-def validate_literature_evidence(csv_path: Path) -> pd.DataFrame | None:
-    """Validate optional structured Stage-1 literature_evidence.csv (no free-text columns allowed)."""
+def _is_valid_http_url(s: str) -> bool:
+    if re.search(r"\s", s):
+        return False
+    u = urlsplit(s)
+    try:
+        port = u.port
+    except ValueError:
+        return False
+    return (
+        u.scheme.lower() in ("http", "https")
+        and bool(_EV_HOST_RE.fullmatch(str(u.hostname)))
+        and (port is None or 1 <= port <= 65535)
+    )
+
+
+def is_valid_evidence_ref(raw: str) -> bool:
+    """Return True iff raw is a structurally valid HTTP(S) URL, DOI, or PMID (rejecting bare prose)."""
+    s = raw.strip() if isinstance(raw, str) else ""
+    return bool(s and (_is_valid_http_url(s) or _EV_DOI_RE.match(s) or _EV_PMID_RE.match(s)))
+
+
+def parse_vintage_year(raw: Any, *, strict: bool = False, ctx: str = "vintage_year") -> int | None:
+    """Parse a 4-digit year in 1900..2100 from int or ASCII string, rejecting bools and floats."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    yr = raw if type(raw) is int else (int(s) if isinstance(raw, str) and _YEAR4_RE.match(s := raw.strip()) else None)
+    if yr is not None and 1900 <= yr <= 2100:
+        return yr
+    if strict:
+        raise SchemaError(f"{ctx}: invalid vintage_year {raw!r}")
+    return None
+
+
+def validate_source_file_path(
+    raw_file: Any,
+    valid_files: set[str] | frozenset[str] | None = None,
+    *,
+    base_dir: Path | None = None,
+    ctx: str = "file",
+) -> str:
+    """Validate a strict relative Stage-1 CSV path without traversal or symlinks."""
+    f = raw_file.strip() if isinstance(raw_file, str) else ""
+    if not _SRC_FILE_RE.fullmatch(f) or f in ("drivers/.csv", "drivers/..csv"):
+        raise SchemaError(f"{ctx}: invalid relative file path {raw_file!r}")
+    if base_dir is not None:
+        bd = Path(base_dir)
+        tgt = bd / f
+        if any(p.is_symlink() for p in (bd, tgt.parent, tgt)):
+            raise SchemaError(f"Symlink forbidden for staged file {f!r}: {tgt}")
+        if not tgt.resolve().is_relative_to(bd.resolve()):
+            raise SchemaError(f"{ctx}: staged file outside base_dir: {f!r}")
+        if not tgt.is_file():
+            raise SchemaError(f"{ctx}: staged file missing: {f!r}")
+    if valid_files is not None and f not in valid_files:
+        raise SchemaError(f"{ctx}: unknown staged file {f!r}")
+    return f
+
+
+def validate_source_file_bindings(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    valid_files: set[str] | frozenset[str] | None = None,
+    base_dir: Path | None = None,
+    require_bindings: bool = False,
+) -> None:
+    """Validate source `file` bindings, reject conflicting URLs per file, and require coverage when enabled."""
+    url_by_file: dict[str, str] = {}
+    bound: set[str] = set()
+    for idx, item in enumerate(entries):
+        if item.get("file") is None:
+            continue
+        f = validate_source_file_path(item["file"], valid_files, base_dir=base_dir, ctx=f"sources.json entry[{idx}].file")
+        bound.add(f)
+        if isinstance((u := item.get("url")), str) and (u_s := u.strip()):
+            if (prev := url_by_file.get(f)) is not None and prev != u_s:
+                raise SchemaError(f"Conflicting URLs for file {f!r}: {prev!r} vs {u_s!r}")
+            url_by_file[f] = u_s
+    if require_bindings and valid_files:
+        missing = sorted({p for p in valid_files if p == "observations.csv" or p.startswith("drivers/")} - bound)
+        if missing:
+            raise SchemaError(f"sources.json missing explicit 'file' binding(s): {missing}")
+
+
+def _le(a: float | None, b: float | None) -> bool:
+    return a is None or b is None or a <= b + 1e-12 * max(abs(a), abs(b))
+
+
+def _parse_ev_bound(raw: Any, idx: int, col: str) -> float | None:
+    s = str(raw).strip()
+    if not s:
+        return None
+    bv = _try_parse_cell_float(s)
+    if bv is None:
+        raise SchemaError(f"literature_evidence.csv row {idx}: {col!r} must be finite numeric, got {s!r}")
+    return bv
+
+
+def validate_literature_evidence(csv_path: Path, *, required: bool = False) -> pd.DataFrame | None:
+    """Validate structured Stage-1 literature_evidence.csv (no free-text columns allowed)."""
     p = Path(csv_path)
     if p.is_symlink():
         raise SchemaError(f"Symlink forbidden for literature_evidence.csv: {p}")
     if not p.exists():
+        if required:
+            raise SchemaError(f"Mandatory literature_evidence.csv missing: {p}")
         return None
     if not p.is_file():
         raise SchemaError(f"literature_evidence.csv must be a regular file: {p}")
@@ -112,62 +225,53 @@ def validate_literature_evidence(csv_path: Path) -> pd.DataFrame | None:
         df = pd.read_csv(p, dtype=str, keep_default_na=False)
     except Exception as exc:
         raise SchemaError(f"Failed reading literature_evidence.csv: {exc}") from exc
-    cols = [str(c).strip() for c in df.columns]
-    req = set(LITERATURE_EVIDENCE_COLUMNS)
-    missing = sorted(req - set(cols))
-    extra = sorted(set(cols) - req)
-    if missing or extra or len(cols) != len(req):
-        raise SchemaError(
-            f"literature_evidence.csv must have exact columns {list(LITERATURE_EVIDENCE_COLUMNS)} "
-            f"(missing={missing}, extra={extra})"
-        )
-    df.columns = cols
+    df.columns = [str(c).strip() for c in df.columns]
+    if set(df.columns) != set(LITERATURE_EVIDENCE_COLUMNS) or len(df.columns) != len(LITERATURE_EVIDENCE_COLUMNS):
+        raise SchemaError(f"literature_evidence.csv must have exact columns {list(LITERATURE_EVIDENCE_COLUMNS)} (got {list(df.columns)})")
+    if required and df.empty:
+        raise SchemaError("literature_evidence.csv must contain at least 1 row")
     clean_rows: list[dict[str, Any]] = []
+    seen_rows: set[tuple[Any, ...]] = set()
     for idx, row in df.iterrows():
-        rec: dict[str, Any] = {}
-        for c in _EVIDENCE_TEXT_COLS:
-            rec[c] = str(row[c]).strip()
-        for req_s in ("parameter", "unit", "source_url_or_doi"):
-            if not rec[req_s]:
-                raise SchemaError(f"literature_evidence.csv row {idx}: missing required {req_s!r}")
+        rec: dict[str, Any] = {c: str(row[c]).strip() for c in _EVIDENCE_TEXT_COLS}
+        if "" in (rec["parameter"], rec["unit"], rec["source_url_or_doi"]):
+            raise SchemaError(f"literature_evidence.csv row {idx}: missing required parameter/unit/source_url_or_doi")
+        if not is_valid_evidence_ref(rec["source_url_or_doi"]):
+            raise SchemaError(f"literature_evidence.csv row {idx}: invalid source_url_or_doi {rec['source_url_or_doi']!r}")
         val = _try_parse_cell_float(row["value"])
         if val is None:
             raise SchemaError(f"literature_evidence.csv row {idx}: 'value' must be finite numeric, got {row['value']!r}")
-        rec["value"] = val
-        for bound_c in ("low", "high"):
-            raw_b = str(row[bound_c]).strip()
-            if not raw_b:
-                rec[bound_c] = ""
-            else:
-                bv = _try_parse_cell_float(raw_b)
-                if bv is None:
-                    raise SchemaError(f"literature_evidence.csv row {idx}: {bound_c!r} must be finite numeric, got {raw_b!r}")
-                rec[bound_c] = bv
-        if rec["low"] != "" and rec["high"] != "":
-            if float(rec["low"]) > float(rec["high"]) + 1e-9:
-                raise SchemaError(f"literature_evidence.csv row {idx}: low ({rec['low']}) > high ({rec['high']})")
-            if not (float(rec["low"]) - 1e-9 <= val <= float(rec["high"]) + 1e-9):
-                raise SchemaError(f"literature_evidence.csv row {idx}: value ({val}) outside [low, high]")
+        lo, hi = _parse_ev_bound(row["low"], idx, "low"), _parse_ev_bound(row["high"], idx, "high")
+        if not (_le(lo, val) and _le(val, hi) and _le(lo, hi)):
+            raise SchemaError(f"literature_evidence.csv row {idx}: value {val} outside bounds ({lo}, {hi})")
+        lo_out, hi_out = ("" if lo is None else lo), ("" if hi is None else hi)
+        sig = (val, lo_out, hi_out, *(rec[c].lower() for c in _EVIDENCE_TEXT_COLS))
+        if sig in seen_rows:
+            raise SchemaError(f"literature_evidence.csv row {idx}: duplicate evidence row for {rec['parameter']!r}")
+        seen_rows.add(sig)
+        rec.update({"value": val, "low": lo_out, "high": hi_out})
         clean_rows.append(rec)
     return pd.DataFrame(clean_rows, columns=list(LITERATURE_EVIDENCE_COLUMNS))
 
 
-def sanitize_visible_sources(sources_doc: Mapping[str, Any]) -> dict[str, list[dict[str, str]]]:
+def _clean_source_val(k: str, raw: Any) -> Any:
+    if k == "vintage_year":
+        return parse_vintage_year(raw, strict=False)
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def sanitize_visible_sources(sources_doc: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Strip free-text retrieval notes and ancillary metadata from builder-visible sources.json."""
     entries = sources_doc.get("sources") if isinstance(sources_doc, Mapping) else None
     if not isinstance(entries, list):
         return {"sources": []}
-    out: list[dict[str, str]] = []
-    for item in entries:
-        if not isinstance(item, Mapping):
-            continue
-        clean = {
-            k: str(item[k]).strip()
-            for k in STAGE1_VISIBLE_SOURCE_KEYS
-            if isinstance(item.get(k), str) and str(item[k]).strip()
-        }
-        out.append(clean)
-    return {"sources": out}
+    return {
+        "sources": [
+            {k: cv for k in STAGE1_VISIBLE_SOURCE_KEYS if (cv := _clean_source_val(k, item.get(k))) is not None}
+            for item in entries
+            if isinstance(item, Mapping)
+        ]
+    }
 
 
 def check_driver_no_target_cols(driver_name: str, columns: Sequence[str], targets: Sequence[str]) -> None:
@@ -189,15 +293,9 @@ def _is_distinctive_holdout_val(val: float, period_ints: set[int]) -> bool:
     if not math.isfinite(val):
         return False
     av = abs(val)
-    is_int = abs(val - round(val)) < 1e-9
-    if is_int:
+    if abs(val - round(val)) < 1e-9:
         iv = int(round(av))
-        if iv < 100:
-            return False
-        if iv in period_ints:
-            return False
-        return True
-    # Decimal value (e.g., rates/proportions or precise counts): require >=2 decimal digits or >=10
+        return iv >= 100 and iv not in period_ints
     frac = f"{av:.8f}".rstrip("0").split(".", 1)[-1]
     return len(frac) >= 2 or av >= 10.0
 
@@ -209,28 +307,25 @@ def _collect_distinctive_holdout_values(
 ) -> tuple[list[tuple[str, float]], set[int]]:
     period_ints: set[int] = set()
     for df in (visible_df, holdout_df):
-        if "period" not in df.columns:
-            continue
-        for raw_p in df["period"].tolist():
-            s = str(raw_p).strip()
-            if s.isdigit():
-                period_ints.add(int(s))
-            elif len(s) >= 4 and s[:4].isdigit():
-                period_ints.add(int(s[:4]))
+        if "period" in df.columns:
+            for raw_p in df["period"].tolist():
+                s = str(raw_p).strip()
+                if s.isdigit() or (len(s) >= 4 and s[:4].isdigit()):
+                    period_ints.add(int(s if s.isdigit() else s[:4]))
 
-    vis_vals: list[float] = []
-    for col in targets:
-        if col in visible_df.columns:
-            arr = pd.to_numeric(visible_df[col], errors="coerce").to_numpy(dtype=float)
-            vis_vals.extend(float(x) for x in arr if math.isfinite(float(x)))
+    vis_vals = [
+        float(x)
+        for col in targets if col in visible_df.columns
+        for x in pd.to_numeric(visible_df[col], errors="coerce").to_numpy(dtype=float)
+        if math.isfinite(float(x))
+    ]
 
     distinctive: list[tuple[str, float]] = []
     seen_pairs: set[tuple[str, float]] = set()
     for col in targets:
         if col not in holdout_df.columns:
             continue
-        arr = pd.to_numeric(holdout_df[col], errors="coerce").to_numpy(dtype=float)
-        for raw_v in arr:
+        for raw_v in pd.to_numeric(holdout_df[col], errors="coerce").to_numpy(dtype=float):
             v = float(raw_v)
             if not _is_distinctive_holdout_val(v, period_ints):
                 continue
@@ -450,32 +545,22 @@ def _fail_v(code: FailureCode, subject: str, detail: str, observed: float | None
 def resolve_health_direction(target: TargetSpec) -> bool | None:
     """Return True if higher is better (benefit), False if lower is better (burden), None if ambiguous."""
     explicit = getattr(target, "health_direction", None)
-    if explicit == "benefit":
-        return True
-    if explicit == "burden":
-        return False
+    if explicit in ("benefit", "burden"):
+        return explicit == "benefit"
     low = re.sub(r"[^a-z0-9]+", "_", target.target_id.strip().lower()).strip("_")
     toks = set(low.split("_")) if low else set()
     has_inv = bool(toks & _BENEFIT_INV_TOKS)
     if any(p in low for p in _BURDEN_PHRASES) or bool(toks & {"daly", "dalys", "yll", "yld"}):
-        return True if has_inv else False
+        return has_inv
     if any(p in low for p in _BENEFIT_PHRASES):
-        if toks & {"lost", "loss", "burden"}:
-            return None
+        return None if (toks & {"lost", "loss", "burden"}) else True
+    has_ben_base = "life_year" in low or "life_years" in low or bool(toks & {"qaly", "qalys", "lyg"})
+    has_burden, has_gain = bool(toks & _BURDEN_TOKS), bool(toks & _BENEFIT_GAIN_TOKS)
+    if has_inv and (has_burden or has_ben_base or not (toks & {"lost", "loss"})):
         return True
-    has_ben_base = ("life_year" in low or "life_years" in low or bool(toks & {"qaly", "qalys", "lyg"}))
-    has_burden = bool(toks & _BURDEN_TOKS)
-    has_gain = bool(toks & _BENEFIT_GAIN_TOKS)
-    if has_inv:
-        if has_burden or has_ben_base or not (toks & {"lost", "loss"}):
-            return True
-    if has_ben_base and not has_burden:
+    if not has_burden and (has_ben_base or has_gain):
         return True
-    if has_burden and not has_ben_base and not has_gain:
-        return False
-    if has_gain and not has_burden:
-        return True
-    return None
+    return False if (has_burden and not has_ben_base and not has_gain) else None
 
 
 def _cost_tokens(text: str | None) -> set[str]:
@@ -488,22 +573,20 @@ def _is_unambiguous_total_cost(target: TargetSpec) -> bool:
     id_toks = _cost_tokens(target.target_id)
     if not (id_toks & _TOTAL_ID_CORE_TOKS) or not (id_toks & _TOTAL_ID_COST_TOKS):
         return False
-    for tok in id_toks:
-        if tok in _TOTAL_ID_MOD_TOKS:
-            continue
-        if re.fullmatch(r"(?:usd)?\d{4}", tok):
-            continue
-        return False
-    return True
+    return all(tok in _TOTAL_ID_MOD_TOKS or re.fullmatch(r"(?:usd)?\d{4}", tok) for tok in id_toks)
 
 
 def _cost_stem(target: TargetSpec) -> tuple[str, ...]:
-    raw = [t for t in re.split(r"[^a-z0-9]+", target.target_id.strip().lower()) if t]
-    return tuple(t for t in raw if t not in _DISC_STEM_TOKS)
+    return tuple(t for t in re.split(r"[^a-z0-9]+", target.target_id.strip().lower()) if t and t not in _DISC_STEM_TOKS)
 
 
 def _is_discounted_cost(target: TargetSpec) -> bool:
     return "discounted" in _cost_tokens(target.cost_basis)
+
+
+def _cea_fail(msg: str, lkey: str = "") -> list[Violation]:
+    subj = f"cea:cost_selection:{lkey}" if lkey else "cea:cost_selection"
+    return [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, msg)]
 
 
 def _select_lever_cost_cols(lkey: str, cands: Sequence[TargetSpec]) -> tuple[list[str], list[Violation]]:
@@ -511,35 +594,27 @@ def _select_lever_cost_cols(lkey: str, cands: Sequence[TargetSpec]) -> tuple[lis
     unroled = [t for t in cands if getattr(t, "cost_role", None) is None]
     if explicit_comps:
         if any("net" in _cost_tokens(t.cost_basis) for t in unroled):
-            ids = [t.target_id for t in cands]
-            return [], [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:cost_selection:{lkey}", f"ambiguous mix of explicit component and net cost for lever {lkey}: {ids}")]
+            return [], _cea_fail(f"ambiguous mix of explicit component and net cost for lever {lkey}: {[t.target_id for t in cands]}", lkey)
         comp_stems = {_cost_stem(t) for t in explicit_comps}
-        extra = [t for t in unroled if _cost_stem(t) not in comp_stems]
-        if extra:
-            ids = [t.target_id for t in extra]
-            return [], [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:cost_selection:{lkey}", f"unroled lever cost(s) {ids} alongside explicit cost_role='component'; declare cost_role on all components")]
+        if extra := [t for t in unroled if _cost_stem(t) not in comp_stems]:
+            msg = f"unroled lever cost(s) {[t.target_id for t in extra]} alongside explicit cost_role='component'; declare cost_role on all"
+            return [], _cea_fail(msg, lkey)
         return [t.target_id for t in explicit_comps], []
     net_c = [t for t in unroled if "net" in _cost_tokens(t.cost_basis)]
     if net_c:
-        undisc_n = [t for t in net_c if not _is_discounted_cost(t)]
-        use_n = undisc_n or net_c
+        use_n = [t for t in net_c if not _is_discounted_cost(t)] or net_c
         if len(use_n) > 1:
-            ids = [t.target_id for t in use_n]
-            return [], [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:cost_selection:{lkey}", f"multiple net costs for lever {lkey}: {ids}")]
+            return [], _cea_fail(f"multiple net costs for lever {lkey}: {[t.target_id for t in use_n]}", lkey)
         return [use_n[0].target_id], []
     by_stem: dict[tuple[str, ...], list[TargetSpec]] = {}
     for t in unroled:
         by_stem.setdefault(_cost_stem(t), []).append(t)
-    has_undisc_any = any(not _is_discounted_cost(t) for t in unroled)
-    has_disc_only_stem = any(all(_is_discounted_cost(t) for t in grp) for grp in by_stem.values())
-    if has_undisc_any and has_disc_only_stem:
-        ids = [t.target_id for t in unroled]
-        return [], [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"cea:cost_selection:{lkey}", f"mixed undiscounted/discounted gross costs {ids} for lever {lkey}; declare cost_role='component' explicitly")]
+    if any(not _is_discounted_cost(t) for t in unroled) and any(all(_is_discounted_cost(t) for t in grp) for grp in by_stem.values()):
+        msg = f"mixed undiscounted/discounted gross costs {[t.target_id for t in unroled]} for lever {lkey}; declare cost_role='component'"
+        return [], _cea_fail(msg, lkey)
     chosen: list[str] = []
     for grp in by_stem.values():
-        undisc_g = [t for t in grp if not _is_discounted_cost(t)]
-        for t in (undisc_g if undisc_g else grp):
-            chosen.append(t.target_id)
+        chosen.extend(t.target_id for t in ([x for x in grp if not _is_discounted_cost(x)] or grp))
     return chosen, []
 
 
@@ -561,8 +636,7 @@ def select_cea_cost_cols(
     explicit_totals = [t for t in scoped if getattr(t, "cost_role", None) == "total"]
     if explicit_totals:
         if len(explicit_totals) > 1:
-            ids = [t.target_id for t in explicit_totals]
-            return [], "", [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:cost_selection", f"multiple cost_role='total' targets: {ids}")]
+            return [], "", _cea_fail(f"multiple cost_role='total' targets: {[t.target_id for t in explicit_totals]}")
         return [explicit_totals[0].target_id], explicit_totals[0].target_id, []
 
     # 2. Check unattached columns when no explicit total is declared
@@ -570,8 +644,7 @@ def select_cea_cost_cols(
     inferred_totals: list[TargetSpec] = []
     ambiguous_unattached: list[TargetSpec] = []
     for t in unattached:
-        role = getattr(t, "cost_role", None)
-        if role == "component":
+        if getattr(t, "cost_role", None) == "component":
             comp_unattached.append(t)
         elif _is_unambiguous_total_cost(t):
             inferred_totals.append(t)
@@ -581,33 +654,27 @@ def select_cea_cost_cols(
     if inferred_totals:
         if len(inferred_totals) > 1:
             undisc = [t for t in inferred_totals if not _is_discounted_cost(t)]
-            net_only = [t for t in (undisc or inferred_totals) if "net" in _cost_tokens(t.cost_basis) or "net" in _cost_tokens(t.target_id)]
+            net_only = [t for t in (undisc or inferred_totals) if "net" in _cost_tokens(f"{t.cost_basis or ''} {t.target_id}")]
             picked = net_only if len(net_only) == 1 else (undisc if len(undisc) == 1 else [])
             if len(picked) == 1:
                 return [picked[0].target_id], picked[0].target_id, []
-            ids = [t.target_id for t in inferred_totals]
-            return [], "", [_fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "cea:cost_selection", f"ambiguous total cost targets {ids}; declare cost_role='total'")]
+            return [], "", _cea_fail(f"ambiguous total cost targets {[t.target_id for t in inferred_totals]}; declare cost_role='total'")
         return [inferred_totals[0].target_id], inferred_totals[0].target_id, []
 
     if ambiguous_unattached:
         if not attached and not comp_unattached and len(ambiguous_unattached) == 1:
             return [ambiguous_unattached[0].target_id], ambiguous_unattached[0].target_id, []
         ids = [t.target_id for t in ambiguous_unattached]
-        return [], "", [
-            _fail_v(
-                FailureCode.SCHEMA_VALIDATION_ERROR,
-                "cea:cost_selection",
-                f"ambiguous unattached cost target(s) {ids} alongside other cost_flow targets; "
-                "declare cost_role='total' or cost_role='component' in manifest",
-            )
-        ]
+        return [], "", _cea_fail(
+            f"ambiguous unattached cost target(s) {ids} alongside other cost_flow targets; "
+            "declare cost_role='total' or cost_role='component' in manifest"
+        )
 
     # 3. Sum unattached component costs + ALL non-redundant per-lever costs
     chosen_ids: list[str] = [t.target_id for t in comp_unattached]
     by_lever: dict[str, list[TargetSpec]] = {}
     for t in attached:
-        lkey = str(t.lever_id or t.lever_priced_id)
-        by_lever.setdefault(lkey, []).append(t)
+        by_lever.setdefault(str(t.lever_id or t.lever_priced_id), []).append(t)
     for lkey in sorted(by_lever):
         l_ids, l_viols = _select_lever_cost_cols(lkey, by_lever[lkey])
         if l_viols:
@@ -1403,6 +1470,10 @@ def sanitize_public_holdout_receipt(
     return out
 
 
+def _is_reg(p: Path) -> bool:
+    return p.is_file() and not p.is_symlink()
+
+
 def make_fit_row(
     split: str,
     key: tuple[Any, ...],
@@ -1417,19 +1488,13 @@ def make_fit_row(
         p0 = p0.isoformat()
     elif isinstance(p0, pd.Period):
         p0 = str(p0)
-    elif isinstance(p0, np.integer):
-        p0 = int(p0)
-    elif isinstance(p0, np.floating):
-        p0 = float(p0)
+    elif isinstance(p0, (np.integer, np.floating)):
+        p0 = p0.item()
     return {
-        "split": str(split),
-        "period": p0,
+        "split": str(split), "period": p0,
         "stratum": str(key[1]) if (has_stratum and len(key) > 1) else "",
-        "metric": str(metric),
-        "observed": float(observed),
-        "modeled": float(cell[3]),
-        "ci_low": float(cell[4]),
-        "ci_high": float(cell[5]),
+        "metric": str(metric), "observed": float(observed),
+        "modeled": float(cell[3]), "ci_low": float(cell[4]), "ci_high": float(cell[5]),
     }
 
 
@@ -1460,14 +1525,11 @@ def merge_target_acc(
     """Merge per-target accumulator slices into split-level lists and return (abs_err, obs_abs)."""
     all_k, all_cov, all_crps, all_sr, all_fit, wapes, sc_crps = dest
     all_k.update(acc[0])
-    all_cov.extend(acc[3])
-    all_crps.extend(acc[4])
-    all_sr.extend(acc[5])
-    all_fit.extend(acc[7])
-    if t_sum["wape"] is not None:
-        wapes.append(float(t_sum["wape"]))
-    if t_sum["scaled_crps"] is not None:
-        sc_crps.append(float(t_sum["scaled_crps"]))
+    for dst, idx in ((all_cov, 3), (all_crps, 4), (all_sr, 5), (all_fit, 7)):
+        dst.extend(acc[idx])
+    for src_k, dst_l in (("wape", wapes), ("scaled_crps", sc_crps)):
+        if t_sum[src_k] is not None:
+            dst_l.append(float(t_sum[src_k]))
     return float(acc[1]), float(acc[2])
 
 
@@ -1489,7 +1551,7 @@ _CANONICAL_REPRODUCE_SHA256S: frozenset[str] = frozenset({
 def is_host_authored_reproduce_py(path: Path, model_dir: Path) -> bool:
     """Return True ONLY when path is model/reproduce.py matching an exact canonical host export template."""
     try:
-        if path.name != "reproduce.py" or path.parent.resolve() != model_dir.resolve() or path.is_symlink() or not path.is_file():
+        if path.name != "reproduce.py" or path.parent.resolve() != model_dir.resolve() or not _is_reg(path):
             return False
         return hashlib.sha256(path.read_bytes()).hexdigest() in _CANONICAL_REPRODUCE_SHA256S
     except OSError:
@@ -1499,7 +1561,7 @@ def is_host_authored_reproduce_py(path: Path, model_dir: Path) -> bool:
 def has_valid_holdout_receipt_on_disk(app_root: Path) -> bool:
     """Return True if output/host_holdout_receipt.json already holds a non-INVALID committed receipt."""
     rp = Path(app_root) / "output" / "host_holdout_receipt.json"
-    if rp.is_symlink() or not rp.is_file():
+    if not _is_reg(rp):
         return False
     try:
         raw = json.loads(rp.read_text(encoding="utf-8"))
@@ -1526,17 +1588,15 @@ def check_ledger_fields_unopened(raw: Mapping[str, Any]) -> tuple[bool, str | No
         return False, f"holdout_ledger_status_{raw.get('status')}"
     if raw.get("holdout_looks") != 0:
         return False, "holdout_ledger_holdout_looks_nonzero"
-    for key in _LOOK_KEYS_L:
-        if key in raw:
-            val = raw[key]
-            if isinstance(val, bool) or not isinstance(val, int) or val != 0:
-                return False, f"holdout_ledger_{key}_nonzero"
-    for key in _NONEMPTY_LEDGER_KEYS_L:
-        if key in raw and (not isinstance(raw[key], (list, dict)) or len(raw[key]) != 0):
-            return False, f"holdout_ledger_{key}_nonempty"
-    for key in _ACTIVE_RES_KEYS_L:
-        if raw.get(key) is not None:
-            return False, f"holdout_ledger_{key}_active"
+    for k in _LOOK_KEYS_L:
+        if k in raw and (type(raw[k]) is not int or raw[k] != 0):
+            return False, f"holdout_ledger_{k}_nonzero"
+    for k in _NONEMPTY_LEDGER_KEYS_L:
+        if k in raw and (not isinstance(raw[k], (list, dict)) or len(raw[k]) != 0):
+            return False, f"holdout_ledger_{k}_nonempty"
+    for k in _ACTIVE_RES_KEYS_L:
+        if raw.get(k) is not None:
+            return False, f"holdout_ledger_{k}_active"
     return True, None
 
 
@@ -1546,26 +1606,20 @@ def collect_fit_provenance(app_root: Path, manifest: Any, eff_key: str, origin: 
     by_hyp: dict[str, dict[str, Any]] = {}
     exceeds = False
     for hyp in manifest.active_hypotheses:
-        m_fp = read_posterior_fit_max_period(app_root / hyp.posterior_path)
         h_rec: dict[str, Any] = {}
-        if m_fp is not None:
+        if (m_fp := read_posterior_fit_max_period(app_root / hyp.posterior_path)) is not None:
             m_lbl = str(m_fp[-1] if isinstance(m_fp, tuple) else m_fp)
             h_rec["main_fit_max_period"] = m_lbl
             meta.setdefault("main_fit_max_period", m_lbl)
-        f_rel = hyp.fold_posteriors.get(eff_key)
-        if f_rel:
-            f_fp = read_posterior_fit_max_period(app_root / f_rel)
-            if f_fp is not None:
-                f_lbl = str(f_fp[-1] if isinstance(f_fp, tuple) else f_fp)
-                h_exc = period_exceeds_origin(f_fp, origin)
-                h_rec["fold_fit_max_period"] = f_lbl
-                h_rec["exceeds_origin"] = h_exc
-                if h_exc:
-                    exceeds = True
-                    meta["fold_fit_max_period"] = f_lbl
-                    meta["fold_fit_period_exceeds_origin"] = True
-                else:
-                    meta.setdefault("fold_fit_max_period", f_lbl)
+        if (f_rel := hyp.fold_posteriors.get(eff_key)) and (f_fp := read_posterior_fit_max_period(app_root / f_rel)) is not None:
+            f_lbl = str(f_fp[-1] if isinstance(f_fp, tuple) else f_fp)
+            h_exc = period_exceeds_origin(f_fp, origin)
+            h_rec.update({"fold_fit_max_period": f_lbl, "exceeds_origin": h_exc})
+            if h_exc:
+                exceeds = True
+                meta.update({"fold_fit_max_period": f_lbl, "fold_fit_period_exceeds_origin": True})
+            else:
+                meta.setdefault("fold_fit_max_period", f_lbl)
         if h_rec:
             by_hyp[hyp.id] = h_rec
     if by_hyp:
@@ -1575,7 +1629,7 @@ def collect_fit_provenance(app_root: Path, manifest: Any, eff_key: str, origin: 
 
 def openai_retry_delay(attempt: int, schedule: tuple[float, ...], headers: Any = None) -> float:
     """Compute bounded retry backoff honoring numeric Retry-After headers when present."""
-    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
     if raw is not None:
         try:
             val = float(str(raw).strip())
@@ -1588,13 +1642,7 @@ def openai_retry_delay(attempt: int, schedule: tuple[float, ...], headers: Any =
 
 def openai_parse_usage(usage: Any) -> tuple[int, int, int]:
     """Extract (input_tokens, cached_tokens, output_tokens) from OpenAI Chat or Responses usage dicts."""
-    if not isinstance(usage, dict):
-        return 0, 0, 0
-    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-    cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
-    return in_tok, cached or int(usage.get("cached_input_tokens") or 0), out_tok
+    return _extract_usage_dict(usage) if isinstance(usage, dict) else (0, 0, 0)
 
 
 def resolve_codex_fallback_usage(
@@ -1648,10 +1696,11 @@ def digest_mismatch_reason(digest: str, cfg: Any) -> str | None:
     """Check whether bundle digest matches expected_digest and unlocked stage2a_receipt."""
     if cfg.expected_digest is not None and digest != cfg.expected_digest:
         return f"digest {digest} != expected_digest {cfg.expected_digest}"
-    if cfg.stage2a_receipt is not None and digest != cfg.stage2a_receipt.committed_digest:
-        return f"digest {digest} != stage2a_receipt.committed_digest {cfg.stage2a_receipt.committed_digest}"
-    if cfg.stage2a_receipt is not None and not cfg.stage2a_receipt.decision.stage2a_unlock_allowed:
-        return "stage2a_receipt did not allow Stage-2b unlock"
+    if (s2a := cfg.stage2a_receipt) is not None:
+        if digest != s2a.committed_digest:
+            return f"digest {digest} != stage2a_receipt.committed_digest {s2a.committed_digest}"
+        if not s2a.decision.stage2a_unlock_allowed:
+            return "stage2a_receipt did not allow Stage-2b unlock"
     return None
 
 
@@ -1688,25 +1737,24 @@ def release_unscored_look(
 # ---------------------------------------------------------------------------
 
 
+def _iter_json_dicts(lines: Sequence[str]):
+    for raw in lines:
+        if (s := raw.strip()).startswith("{"):
+            try:
+                ev = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(ev, dict):
+                yield ev
+
+
 def lines_have_successful_result(lines: Sequence[str]) -> bool:
     """Return True when streamed CLI JSONL lines end in a clean non-error final result."""
     saw_ok = False
-    for raw in lines:
-        s = raw.strip()
-        if not s.startswith("{"):
-            continue
-        try:
-            ev = json.loads(s)
-        except ValueError:
-            continue
-        if not isinstance(ev, dict):
-            continue
+    for ev in _iter_json_dicts(lines):
         etype = ev.get("type")
         if etype == "result":
-            if bool(ev.get("is_error")) or str(ev.get("subtype") or "").startswith("error"):
-                saw_ok = False
-            else:
-                saw_ok = True
+            saw_ok = not (bool(ev.get("is_error")) or str(ev.get("subtype") or "").startswith("error"))
         elif etype == "turn.completed":
             saw_ok = True
         elif etype in ("turn.failed", "error"):
@@ -1716,16 +1764,12 @@ def lines_have_successful_result(lines: Sequence[str]) -> bool:
 
 def log_has_successful_result(log_path: Path | None) -> bool:
     """Return True when a CLI JSONL log recorded a clean non-error final result line before slow exit."""
-    if log_path is None:
-        return False
-    p = Path(log_path)
-    if p.is_symlink() or not p.is_file():
+    if log_path is None or not _is_reg(p := Path(log_path)):
         return False
     try:
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines_have_successful_result(p.read_text(encoding="utf-8", errors="replace").splitlines())
     except OSError:
         return False
-    return lines_have_successful_result(lines)
 
 
 def resolve_attempt_log_path(log_path: Path | None, res: Mapping[str, Any]) -> Path | None:
@@ -1735,15 +1779,14 @@ def resolve_attempt_log_path(log_path: Path | None, res: Mapping[str, Any]) -> P
     if log_path is None:
         return None
     p = Path(log_path)
-    if bool(res.get("fallback_triggered")):
-        fb = p.with_name(f"{p.stem}_fallback{p.suffix}")
-        if fb.is_file() and not fb.is_symlink():
-            return fb
     n_ret = res.get("n_retries")
-    if isinstance(n_ret, int) and not isinstance(n_ret, bool) and n_ret > 0:
-        rp = p.with_name(f"{p.stem}_retry{n_ret}{p.suffix}")
-        if rp.is_file() and not rp.is_symlink():
-            return rp
+    sfxs = ["_fallback"] * bool(res.get("fallback_triggered"))
+    if type(n_ret) is int and n_ret > 0:
+        sfxs.append(f"_retry{n_ret}")
+    for sfx in sfxs:
+        cand = p.with_name(f"{p.stem}{sfx}{p.suffix}")
+        if _is_reg(cand):
+            return cand
     return p
 
 
@@ -1753,20 +1796,15 @@ def check_stage1_cli_result(
     """Validate Stage-1 CLI result requiring confirmed process quiescence and rejecting timed-out partial output."""
     if not ok_q:
         raise SchemaError("Stage-1 process quiescence verification failed before sealing")
-    if int(res.get("rc", 1)) == 0 and not bool(res.get("timed_out", False)):
-        return res
     if bool(res.get("timed_out", False)):
         raise RuntimeError(f"Stage-1 acquisition CLI timed out (rc={res.get('rc')})")
-    eff_log = resolve_attempt_log_path(log_path, res)
-    if "result_received" in res:
-        ok_res = bool(res.get("result_received"))
-    else:
-        ok_res = log_has_successful_result(eff_log)
-    req_files = ("observations.csv", "sources.json", "study_proposal.yaml")
-    has_complete = all(
-        (staging_dir / "data_collected" / fn).is_file() and not (staging_dir / "data_collected" / fn).is_symlink()
-        for fn in req_files
+    if int(res.get("rc", 1)) == 0:
+        return res
+    ok_res = (
+        bool(res["result_received"]) if "result_received" in res
+        else log_has_successful_result(resolve_attempt_log_path(log_path, res))
     )
+    has_complete = all(_is_reg(staging_dir / "data_collected" / fn) for fn in ("observations.csv", "sources.json", "study_proposal.yaml"))
     if ok_res or (has_complete and res.get("result_received") is not False):
         return {**res, "acquire_warning": f"rc={res.get('rc')}, timed_out=False"}
     raise RuntimeError(f"Stage-1 acquisition CLI failed (rc={res.get('rc')}, timed_out={res.get('timed_out')})")
@@ -1792,34 +1830,28 @@ def parse_cleanroom_response_json(
 
 def summarize_review_closures(review_ledger: Any, committed_digest: str) -> list[dict[str, Any]]:
     """Summarize finding closure statuses and evidence notes so Stage-5 reports reflect completed repairs (#611)."""
-    if review_ledger is None:
-        return []
-    findings = getattr(review_ledger, "findings", ()) or ()
-    closures = getattr(review_ledger, "closures", ()) or ()
+    findings = (getattr(review_ledger, "findings", None) or ()) if review_ledger is not None else ()
     if not findings:
         return []
-    open_ids = {f.finding_id for f in review_ledger.open_findings(committed_digest)} if hasattr(review_ledger, "open_findings") else set()
-    latest_by_id: dict[str, Any] = {}
-    for ev in closures:
-        fid = getattr(ev, "finding_id", None)
-        if fid:
-            latest_by_id[str(fid)] = ev
+    closures = getattr(review_ledger, "closures", None) or ()
+    open_ids = (
+        {f.finding_id for f in review_ledger.open_findings(committed_digest)}
+        if hasattr(review_ledger, "open_findings")
+        else set()
+    )
+    latest = {str(ev.finding_id): ev for ev in closures if getattr(ev, "finding_id", None)}
     out: list[dict[str, Any]] = []
     for f in findings:
         fid = str(f.finding_id)
-        cl = latest_by_id.get(fid)
-        status = "open" if fid in open_ids else (str(getattr(cl, "resolution", "resolved")) if cl is not None else "resolved")
-        rec: dict[str, Any] = {
-            "finding_id": fid,
-            "check": str(f.check),
-            "impact": str(f.impact),
-            "remediation": str(f.remediation),
-            "status": status,
-        }
+        cl = latest.get(fid)
+        status = "open" if fid in open_ids else (str(getattr(cl, "resolution", "resolved")) if cl else "resolved")
+        rec = {"finding_id": fid, "check": str(f.check), "impact": str(f.impact), "remediation": str(f.remediation), "status": status}
         if cl is not None:
-            rec["closure_resolution"] = str(getattr(cl, "resolution", ""))
-            rec["evidence_note"] = str(getattr(cl, "evidence_note", ""))
-            rec["reviewed_artifact_digest"] = str(getattr(cl, "reviewed_artifact_digest", ""))
+            rec.update({
+                "closure_resolution": str(getattr(cl, "resolution", "")),
+                "evidence_note": str(getattr(cl, "evidence_note", "")),
+                "reviewed_artifact_digest": str(getattr(cl, "reviewed_artifact_digest", "")),
+            })
         out.append(rec)
     return out
 
@@ -1869,31 +1901,18 @@ def build_stage2a_forbidden_roots(
     rolling_csv: Path | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Build deduplicated (forbidden_roots, rolling_forbidden_roots) isolating vault, private notes, and all rolling copies."""
-    extra_f: list[str] = []
-    extra_r: list[str] = []
-    if vault_dir is not None:
-        extra_f.append(str(Path(vault_dir).resolve()))
+    forb_p = [p for p in (vault_dir, rolling_csv, holdout_csv) if p is not None]
+    roll_p = [Path(app_dir) / "data_collected"] if app_dir is not None else []
+    if base_dir is not None:
+        forb_p.append(Path(base_dir) / "sources_host.json")
     if state_dir is not None:
         st = Path(state_dir)
-        extra_f.extend([
-            str((st / "holdout_ledger.json").resolve()),
-            str((st / "host_spec" / "obs_rolling.csv").resolve()),
-            str((st / "host_spec" / "sources_host.json").resolve()),
-        ])
-        extra_r.extend([
-            str((st / "branches").resolve()),
-            str((st / "salvage").resolve()),
-            str((st / "sprints").resolve()),
-        ])
-    if base_dir is not None:
-        extra_f.append(str((Path(base_dir) / "sources_host.json").resolve()))
-    if rolling_csv is not None:
-        extra_f.append(str(Path(rolling_csv).resolve()))
-    if holdout_csv is not None:
-        extra_f.append(str(Path(holdout_csv).resolve()))
-    if app_dir is not None:
-        extra_r.append(str((Path(app_dir) / "data_collected").resolve()))
-    return tuple(dict.fromkeys((*existing_forb, *extra_f))), tuple(dict.fromkeys((*existing_roll, *extra_r)))
+        forb_p.extend((st / "holdout_ledger.json", st / "host_spec" / "obs_rolling.csv", st / "host_spec" / "sources_host.json"))
+        roll_p.extend((st / "branches", st / "salvage", st / "sprints"))
+    return (
+        tuple(dict.fromkeys((*existing_forb, *(str(Path(p).resolve()) for p in forb_p)))),
+        tuple(dict.fromkeys((*existing_roll, *(str(p.resolve()) for p in roll_p)))),
+    )
 
 
 _V531_POLICY_DEFAULTS: dict[str, Any] = {
@@ -1944,26 +1963,22 @@ def apply_rolling_provenance_impl(
     """Stamp honest rolling_mode/independent_out_of_sample provenance and return any fold-provenance violation."""
     fold_audited, draws_distinct = fold_info
     if fold_key is None:
-        r_dict["rolling_mode"] = "retrospective_replay"
-        r_dict["independent_out_of_sample"] = False
+        r_dict.update({"rolling_mode": "retrospective_replay", "independent_out_of_sample": False})
         return []
     r_dict["fold_key"] = fold_key
-    if fit_exceeds:
-        r_dict["rolling_mode"] = "unverified_future_fit_fold"
+    if fit_exceeds or not draws_distinct:
+        r_dict["rolling_mode"] = "unverified_future_fit_fold" if fit_exceeds else "unverified_duplicate_fold"
         r_dict["independent_out_of_sample"] = False
-        r_dict["fold_fit_period_exceeds_origin"] = True
+        if fit_exceeds:
+            r_dict["fold_fit_period_exceeds_origin"] = True
         if not draws_distinct:
             r_dict["fold_identical_to_full"] = True
         if require_fold:
-            msg = "fold posterior fit_max_period exceeds rolling origin or is malformed"
-            return [Violation(FailureCode.UNVERIFIED_REQUIRED_INVARIANT, CheckState.FAIL, "rolling:fold_provenance", detail=msg)]
-        return []
-    if not draws_distinct:
-        r_dict["rolling_mode"] = "unverified_duplicate_fold"
-        r_dict["independent_out_of_sample"] = False
-        r_dict["fold_identical_to_full"] = True
-        if require_fold:
-            msg = "fold posterior draws are identical to full posterior"
+            msg = (
+                "fold posterior fit_max_period exceeds rolling origin or is malformed"
+                if fit_exceeds
+                else "fold posterior draws are identical to full posterior"
+            )
             return [Violation(FailureCode.UNVERIFIED_REQUIRED_INVARIANT, CheckState.FAIL, "rolling:fold_provenance", detail=msg)]
         return []
     r_dict["rolling_mode"] = "out_of_sample" if fold_audited else "unverified_fold_audit"
@@ -2005,12 +2020,8 @@ def worst_skill_failure(
     tol = float(policy.persistence_skill_tol if tol_override is None else tol_override)
     worst = None
     for label, mod_w, pers_w in pairs:
-        if mod_w is None or isinstance(mod_w, bool) or not math.isfinite(mod_w):
-            continue
-        if pers_w is None or isinstance(pers_w, bool) or not math.isfinite(pers_w):
-            continue
-        mv, pv = float(mod_w), float(pers_w)
-        if pv < policy.persistence_skill_min_wape:
+        mv, pv = _fin_opt(mod_w), _fin_opt(pers_w)
+        if mv is None or pv is None or pv < policy.persistence_skill_min_wape:
             continue
         lim = pv * (1.0 + tol)
         if not math.isfinite(lim) or mv <= lim:
@@ -2021,6 +2032,14 @@ def worst_skill_failure(
     return worst
 
 
+_PERS_SPECS = {
+    ("train", False): (FailureCode.TRAIN_FIT_FAIL, "train:persistence_skill", "limit"),
+    ("holdout", False): (FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:persistence_skill", "cap"),
+    ("rolling", True): (FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:persistence_skill", "limit"),
+    ("rolling", False): (FailureCode.ROLLING_FIT_FAIL, "rolling:persistence_skill", "limit"),
+}
+
+
 def persistence_skill_viol(
     split: str,
     pairs: Sequence[tuple[str, float | None, float | None]],
@@ -2029,25 +2048,20 @@ def persistence_skill_viol(
     independent_oos: bool = False,
 ) -> list[Violation]:
     """Emit persistence-skill violation for train, rolling, or holdout (Option B: cap holdout at SCOPED)."""
-    if split not in ("train", "rolling", "holdout"):
+    spec = _PERS_SPECS.get((split, bool(independent_oos and split == "rolling")))
+    if spec is None:
         return []
     tol_ovr = policy.holdout_persistence_tol if split == "holdout" else None
     worst = worst_skill_failure(pairs, policy, tol_override=tol_ovr)
     if worst is None:
         return []
     _, label, mv, pv, lim = worst
+    code, subj, kind_lbl = spec
+    pfx = "independent OOS rolling" if (split == "rolling" and independent_oos) else split
     tag = f" {label}" if label else ""
-    if split == "train":
-        msg = f"train{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-        return [_fail_v(FailureCode.TRAIN_FIT_FAIL, "train:persistence_skill", msg, _fin_opt(mv), _fin_opt(lim))]
-    if split == "holdout":
-        msg = f"holdout{tag} WAPE {mv:.4f} > persistence cap {lim:.4f} (persistence WAPE {pv:.4f}); capping verdict at SCOPED"
-        return [_fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:persistence_skill", msg, _fin_opt(mv), _fin_opt(lim))]
-    if independent_oos:
-        msg = f"independent OOS rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-        return [_fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "rolling:persistence_skill", msg, _fin_opt(mv), _fin_opt(lim))]
-    msg = f"rolling{tag} WAPE {mv:.4f} > persistence skill limit {lim:.4f} (persistence WAPE {pv:.4f})"
-    return [_fail_v(FailureCode.ROLLING_FIT_FAIL, "rolling:persistence_skill", msg, _fin_opt(mv), _fin_opt(lim))]
+    sfx = "; capping verdict at SCOPED" if split == "holdout" else ""
+    msg = f"{pfx}{tag} WAPE {mv:.4f} > persistence {kind_lbl} {lim:.4f} (persistence WAPE {pv:.4f}){sfx}"
+    return [_fail_v(code, subj, msg, _fin_opt(mv), _fin_opt(lim))]
 
 
 def holdout_coverage_viol(
@@ -2059,14 +2073,11 @@ def holdout_coverage_viol(
     """Emit RESTRICT_CLAIMS violation capping verdict at SCOPED when holdout 95% coverage collapses."""
     if split != "holdout" or n_rows < int(policy.holdout_min_rows):
         return []
-    if coverage_95 is None or isinstance(coverage_95, bool) or not math.isfinite(float(coverage_95)):
-        return []
-    cov = float(coverage_95)
-    lim = float(policy.holdout_coverage_min)
-    if cov >= lim:
+    cov, lim = _fin_opt(coverage_95), float(policy.holdout_coverage_min)
+    if cov is None or cov >= lim:
         return []
     msg = f"holdout 95% coverage {cov:.4f} < {lim:.2f} across n_rows={n_rows}; capping verdict at SCOPED"
-    return [_fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:coverage", msg, _fin_opt(cov), _fin_opt(lim))]
+    return [_fail_v(FailureCode.OOS_ROLLING_FIT_RESTRICT, "holdout:coverage", msg, cov, lim)]
 
 
 def legacy_holdout_cap_viols(facts: Mapping[str, Any], policy: PolicyThresholds) -> list[Violation]:
@@ -2119,12 +2130,14 @@ def canonical_cols_equal(cols_a: Mapping[str, np.ndarray], cols_b: Mapping[str, 
     return True
 
 
+def _fin_sorted(arr: Any) -> np.ndarray:
+    xa = np.asarray(arr, dtype=float).ravel()
+    return np.sort(xa[np.isfinite(xa)])
+
+
 def ks_2samp_stat(a: np.ndarray, b: np.ndarray) -> float:
     """Exact pure-NumPy two-sample Kolmogorov-Smirnov statistic D = sup_x |F_a(x) - F_b(x)|."""
-    xa = np.sort(np.asarray(a, dtype=float).ravel())
-    xb = np.sort(np.asarray(b, dtype=float).ravel())
-    xa = xa[np.isfinite(xa)]
-    xb = xb[np.isfinite(xb)]
+    xa, xb = _fin_sorted(a), _fin_sorted(b)
     if xa.size == 0 or xb.size == 0:
         return 0.0
     all_v = np.concatenate((xa, xb))
@@ -2141,77 +2154,55 @@ def posteriors_distributionally_duplicate(
     shared = sorted(k for k in full_cols if k in fold_cols)
     if not shared:
         return False
-    near_draw_all = True
-    dist_dup_all = True
+    near_draw_all = dist_dup_all = True
     for k in shared:
-        va = np.asarray(full_cols[k], dtype=float).ravel()
-        vb = np.asarray(fold_cols[k], dtype=float).ravel()
-        va = va[np.isfinite(va)]
-        vb = vb[np.isfinite(vb)]
-        if va.size == 0 or vb.size == 0:
+        sa, sb = _fin_sorted(full_cols[k]), _fin_sorted(fold_cols[k])
+        if sa.size == 0 or sb.size == 0:
             return False
-        sa, sb = np.sort(va), np.sort(vb)
-        sd_a = float(np.std(sa))
-        sd_b = float(np.std(sb))
+        sd_a, sd_b = float(np.std(sa)), float(np.std(sb))
         sd_pool = max(sd_a, sd_b)
         mag = max(float(np.max(np.abs(sa))), float(np.max(np.abs(sb))), 1e-30)
         scale = sd_pool if sd_pool > 0.0 else mag
-        draw_tol = max(1e-3 * sd_pool, 1e-7 * mag)
         ks = ks_2samp_stat(sa, sb)
-        if sa.size != sb.size or float(np.max(np.abs(sa - sb))) > draw_tol or (sd_pool > 0.0 and ks > 0.05):
+        if sa.size != sb.size or float(np.max(np.abs(sa - sb))) > max(1e-3 * sd_pool, 1e-7 * mag) or (sd_pool > 0.0 and ks > 0.05):
             near_draw_all = False
-        mean_diff = abs(float(np.mean(sa)) - float(np.mean(sb)))
-        sd_diff = abs(sd_a - sd_b)
-        if not (mean_diff <= 0.01 * scale and sd_diff <= 0.01 * scale and ks <= 0.025):
+        if not (abs(float(np.mean(sa)) - float(np.mean(sb))) <= 0.01 * scale and abs(sd_a - sd_b) <= 0.01 * scale and ks <= 0.025):
             dist_dup_all = False
     return near_draw_all or dist_dup_all
 
 
 def _decode_prov_items(raw: Any) -> tuple[Any, ...]:
-    arr = np.asarray(raw).ravel()
-    out: list[Any] = []
-    for item in arr.tolist():
-        val = item.decode("utf-8", errors="replace") if isinstance(item, (bytes, bytearray)) else item
-        out.append(val)
-    return tuple(out)
+    return tuple(x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else x for x in np.asarray(raw).ravel().tolist())
+
+
+def _prov_scalar(raw: Any) -> Any:
+    items = _decode_prov_items(raw)
+    return items if len(items) > 1 else (items[0] if items else "")
 
 
 def read_posterior_fit_max_period(artifact_path: Path) -> Any:
     """Read optional fit_max_period provenance values from .npz or .nc (sample_stats var or attrs)."""
-    p = Path(artifact_path)
-    if p.is_symlink() or not p.is_file():
+    if not _is_reg(p := Path(artifact_path)):
         return None
     try:
         if p.suffix == ".npz":
             with np.load(p, allow_pickle=False) as z:
                 for key in ("sample_stats/fit_max_period", "fit_max_period"):
                     if key in z.files:
-                        items = _decode_prov_items(z[key])
-                        return items if len(items) > 1 else (items[0] if items else "")
+                        return _prov_scalar(z[key])
         elif p.suffix == ".nc":
             import xarray as xr
 
             with xr.open_datatree(p, engine="h5netcdf") as tree:
                 if "sample_stats" in tree.children:
                     ss = tree["sample_stats"]
-                    ds = getattr(ss, "dataset", None)
-                    if ds is None:
-                        ds = getattr(ss, "ds", None)
+                    ds = getattr(ss, "dataset", None) or getattr(ss, "ds", None)
                     if ds is not None and "fit_max_period" in ds.data_vars:
-                        items = _decode_prov_items(ds["fit_max_period"].values)
-                        return items if len(items) > 1 else (items[0] if items else "")
-                nodes = [
-                    tree,
-                    tree["sample_stats"] if "sample_stats" in tree.children else None,
-                    tree["posterior"] if "posterior" in tree.children else None,
-                ]
-                for node in nodes:
-                    if node is None:
-                        continue
+                        return _prov_scalar(ds["fit_max_period"].values)
+                for node in (tree, *(tree[k] for k in ("sample_stats", "posterior") if k in tree.children)):
                     attrs = getattr(node, "attrs", None) or {}
-                    if "fit_max_period" in attrs and attrs["fit_max_period"] is not None:
-                        items = _decode_prov_items(attrs["fit_max_period"])
-                        return items if len(items) > 1 else (items[0] if items else "")
+                    if attrs.get("fit_max_period") is not None:
+                        return _prov_scalar(attrs["fit_max_period"])
     except Exception:
         return None
     return None
@@ -2250,10 +2241,7 @@ def period_exceeds_origin(fit_period: Any, origin: Any) -> bool:
             fk, fv = parse_period_key(norm_v)
         except Exception:
             return True
-        cross_iso = fk.startswith("iso:") and ok.startswith("iso:")
-        if not cross_iso and fk != ok:
-            return True
-        if _cmp_key_local(fk, fv) > o_cmp:
+        if (not (fk.startswith("iso:") and ok.startswith("iso:")) and fk != ok) or _cmp_key_local(fk, fv) > o_cmp:
             return True
     return False
 
@@ -2280,28 +2268,22 @@ _BRIEF_TYPED_NUM_RE = re.compile(
 )
 
 
+_BRIEF_STRIP_RES = (
+    _BRIEF_CODE_BLOCK_RE, _BRIEF_INLINE_CODE_RE, _BRIEF_REF_RE, _BRIEF_URL_RE,
+    _BRIEF_ISO_DATE_RE, _BRIEF_LIST_NUM_RE, _BRIEF_VERSION_RE, _BRIEF_CI_RANGE_RE, _BRIEF_CI_LABEL_RE,
+)
+
+
 def audit_untokenized_brief_numbers(raw_brief: str) -> list[str]:
     """Advisory audit: flag numeric literals in publication_brief.md outside {{R:...}} tokens (non-blocking)."""
-    text = _BRIEF_CODE_BLOCK_RE.sub(" ", raw_brief)
-    text = _BRIEF_INLINE_CODE_RE.sub(" ", text)
-    text = _BRIEF_REF_RE.sub(" ", text)
-    text = _BRIEF_URL_RE.sub(" ", text)
-    text = _BRIEF_ISO_DATE_RE.sub(" ", text)
-    text = _BRIEF_LIST_NUM_RE.sub(" ", text)
-    text = _BRIEF_VERSION_RE.sub(" ", text)
-    text = _BRIEF_CI_RANGE_RE.sub(" ", text)
-    text = _BRIEF_CI_LABEL_RE.sub(" ", text)
-    flagged: list[str] = []
-    seen: set[str] = set()
-    for m in _BRIEF_TYPED_NUM_RE.finditer(text):
-        tok = m.group(0)
-        # Allow standalone unsigned 4-digit calendar years (1900-2100) without $, %, +/-, comma, or decimals
-        if len(tok) == 4 and tok.isdigit() and 1900 <= int(tok) <= 2100:
-            continue
-        if tok not in seen:
-            seen.add(tok)
-            flagged.append(tok)
-    return flagged
+    text = raw_brief
+    for rx in _BRIEF_STRIP_RES:
+        text = rx.sub(" ", text)
+    flagged = [
+        tok for m in _BRIEF_TYPED_NUM_RE.finditer(text)
+        if not (len(tok := m.group(0)) == 4 and tok.isdigit() and 1900 <= int(tok) <= 2100)
+    ]
+    return list(dict.fromkeys(flagged))
 
 
 def _extract_usage_dict(obj: Any) -> tuple[int, int, int]:
@@ -2309,12 +2291,21 @@ def _extract_usage_dict(obj: Any) -> tuple[int, int, int]:
         return 0, 0, 0
     inp = int(obj.get("input_tokens") or obj.get("prompt_tokens") or 0)
     out = int(obj.get("output_tokens") or obj.get("completion_tokens") or 0)
-    cached = int(obj.get("cached_input_tokens") or obj.get("cached_tokens") or 0)
-    if cached == 0:
-        det = obj.get("input_tokens_details") or obj.get("prompt_tokens_details")
-        if isinstance(det, Mapping):
-            cached = int(det.get("cached_tokens") or 0)
-    return inp, cached, out
+    det = obj.get("input_tokens_details") or obj.get("prompt_tokens_details")
+    c_det = int(det.get("cached_tokens") or 0) if isinstance(det, Mapping) else 0
+    return inp, c_det or int(obj.get("cached_input_tokens") or obj.get("cached_tokens") or 0), out
+
+
+def _max_usage(best: tuple[int, int, int], ev: Mapping[str, Any], *sub_keys: str) -> tuple[int, int, int]:
+    cands = [ev.get("usage")]
+    for sk in sub_keys:
+        if isinstance((sub := ev.get(sk)), Mapping):
+            cands.append(sub.get("usage") or sub.get("total_token_usage"))
+    for cand in cands:
+        ci, cc, co = _extract_usage_dict(cand)
+        if ci + co > best[0] + best[2]:
+            best = (ci, cc, co)
+    return best
 
 
 def _scan_codex_session_usage(
@@ -2329,7 +2320,7 @@ def _scan_codex_session_usage(
     cand_files: list[tuple[float, Path]] = []
     for fp in sess_root.rglob("*.jsonl"):
         try:
-            if not fp.is_file() or fp.is_symlink():
+            if not _is_reg(fp):
                 continue
             mt = fp.stat().st_mtime
         except OSError:
@@ -2340,33 +2331,23 @@ def _scan_codex_session_usage(
             cand_files.append((mt, fp))
     cand_files.sort(key=lambda pair: pair[0], reverse=True)
     for _, fp in cand_files[:3]:
-        best_in = best_cache = best_out = 0
+        best = (0, 0, 0)
         matched_sid = not bool(session_id) or (session_id in fp.name)
         try:
             raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-        for raw in raw_lines:
-            s = raw.strip()
-            if not s.startswith("{"):
-                continue
-            try:
-                ev = json.loads(s)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            if session_id and not matched_sid:
-                if session_id in (str(ev.get("session_id") or ""), str(ev.get("thread_id") or ""), str((ev.get("payload") or {}).get("id") if isinstance(ev.get("payload"), dict) else "")):
-                    matched_sid = True
-            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
-            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-            for cand in (info.get("total_token_usage"), payload.get("usage"), ev.get("usage")):
-                ci, cc, co = _extract_usage_dict(cand)
-                if ci + co > best_in + best_out:
-                    best_in, best_cache, best_out = ci, cc, co
-        if matched_sid and best_in + best_out > 0:
-            return best_in, best_cache, best_out
+        for ev in _iter_json_dicts(raw_lines):
+            pl = ev.get("payload")
+            pl_id = str(pl.get("id") if isinstance(pl, dict) else "")
+            if session_id and not matched_sid and session_id in (str(ev.get("session_id") or ""), str(ev.get("thread_id") or ""), pl_id):
+                matched_sid = True
+            payload = pl if isinstance(pl, dict) else ev
+            best = _max_usage(best, ev, "payload")
+            if isinstance((info := payload.get("info")), dict):
+                best = _max_usage(best, {"usage": info.get("total_token_usage")})
+        if matched_sid and best[0] + best[2] > 0:
+            return best
     return 0, 0, 0
 
 
@@ -2381,91 +2362,56 @@ def parse_codex_stream_usage(
     min_mtime: float | None = None,
 ) -> dict[str, Any]:
     """Parse Codex CLI JSONL output with invocation-bound fallback usage recovery."""
-    in_tok = cache_tok = out_tok = 0
-    fb_in = fb_cache = fb_out = 0
-    tool_rejections = commands_executed = commands_failed = 0
+    in_tok = cache_tok = out_tok = tool_rejections = commands_executed = commands_failed = out_chars = 0
+    fb = (0, 0, 0)
     final_text = ""
-    out_chars = 0
     session_id: str | None = None
     for line in lines:
-        s = line.strip()
-        if (
-            "approval request failed" in s
-            or "bwrap: No permissions" in s
-            or "No permissions to create a new namespace" in s
-        ):
+        if "approval request failed" in line or "bwrap: No permissions" in line or "No permissions to create a new namespace" in line:
             tool_rejections += 1
-        if not s.startswith("{"):
-            continue
-        try:
-            ev = json.loads(s)
-        except ValueError:
-            continue
-        if not isinstance(ev, dict):
-            continue
+    for ev in _iter_json_dicts(lines):
         etype = ev.get("type")
-        if session_id is None:
-            sid = ev.get("thread_id") or ev.get("session_id")
-            if isinstance(sid, str) and sid.strip():
-                session_id = sid.strip()
+        if session_id is None and isinstance((sid := ev.get("thread_id") or ev.get("session_id")), str) and sid.strip():
+            session_id = sid.strip()
         if etype == "turn.completed" and isinstance(ev.get("usage"), dict):
             ci, cc, co = _extract_usage_dict(ev["usage"])
-            in_tok += ci
-            cache_tok += cc
-            out_tok += co
+            in_tok, cache_tok, out_tok = in_tok + ci, cache_tok + cc, out_tok + co
         else:
-            for cand in (
-                ev.get("usage"),
-                (ev.get("response") or {}).get("usage") if isinstance(ev.get("response"), dict) else None,
-                (ev.get("payload") or {}).get("usage") if isinstance(ev.get("payload"), dict) else None,
-            ):
-                ci, cc, co = _extract_usage_dict(cand)
-                if ci + co > fb_in + fb_out:
-                    fb_in, fb_cache, fb_out = ci, cc, co
-            if etype == "item.completed" and isinstance(ev.get("item"), dict):
-                it = ev["item"]
-                if it.get("type") == "agent_message" and isinstance(it.get("text"), str):
-                    final_text = it["text"]
-                    out_chars += len(final_text)
-                elif it.get("type") == "reasoning" and isinstance(it.get("text"), str):
-                    out_chars += len(it["text"])
-                elif it.get("type") == "command_execution":
+            fb = _max_usage(fb, ev, "response", "payload")
+            if etype == "item.completed" and isinstance((it := ev.get("item")), dict):
+                itype = it.get("type")
+                if itype in ("agent_message", "reasoning") and isinstance((txt := it.get("text")), str):
+                    out_chars += len(txt)
+                    if itype == "agent_message":
+                        final_text = txt
+                elif itype == "command_execution":
                     commands_executed += 1
                     out_chars += len(str(it.get("command") or "")) + len(str(it.get("aggregated_output") or "")) // 4
-                    ec = it.get("exit_code")
-                    if ec is not None and ec != 0:
+                    if (ec := it.get("exit_code")) is not None and ec != 0:
                         commands_failed += 1
-    if in_tok == 0 and out_tok == 0:
-        if fb_in > 0 or fb_out > 0:
-            in_tok, cache_tok, out_tok = fb_in, fb_cache, fb_out
+    if not (in_tok + out_tok):
+        if fb[0] + fb[2] > 0:
+            in_tok, cache_tok, out_tok = fb
         elif timed_out or commands_executed > 0 or out_chars > 0:
             si, sc, so = _scan_codex_session_usage(codex_home, session_id=session_id, min_mtime=min_mtime)
-            if si > 0 or so > 0:
+            if si + so > 0:
                 in_tok, cache_tok, out_tok = si, sc, so
             else:
                 in_tok = max(1, len(prompt) // 4) * max(1, commands_executed + 1)
                 out_tok = max(1, max(out_chars // 4, 64 * max(1, commands_executed)))
     cost_usd = estimate_cost_fn(model, in_tok, cache_tok, out_tok)
-    if cost_usd == 0.0 and (in_tok > 0 or out_tok > 0):
+    if cost_usd == 0.0 and in_tok + out_tok > 0:
         cost_usd = 0.0001
     return {
-        "in_tok": in_tok,
-        "cache_tok": cache_tok,
-        "out_tok": out_tok,
-        "cost_usd": cost_usd,
-        "tool_rejections": tool_rejections,
-        "commands_executed": commands_executed,
-        "commands_failed": commands_failed,
-        "final_text": final_text,
+        "in_tok": in_tok, "cache_tok": cache_tok, "out_tok": out_tok, "cost_usd": cost_usd,
+        "tool_rejections": tool_rejections, "commands_executed": commands_executed,
+        "commands_failed": commands_failed, "final_text": final_text,
     }
 
 
 def validate_openai_model_name(model: str | None, label: str = "model") -> None:
     """Reject non-OpenAI (e.g. Claude/Anthropic) model names at startup before any OpenAI API request."""
-    if model is None:
-        return
-    low = str(model).strip().lower()
-    if not low:
+    if not model or not (low := str(model).strip().lower()):
         return
     if low.startswith(("claude", "anthropic/", "anthropic:")) or "claude-" in low:
         raise ValueError(f"OpenAI adapter received incompatible Anthropic/Claude {label}: {model!r}")
@@ -2505,6 +2451,11 @@ def _darwin_pid_exec_path(lib: Any, pid: int, raw: bytes) -> str:
     return ""
 
 
+def _darwin_alive(bsdinfo_fn: Callable[..., Any], lib: Any, pid: int) -> bool:
+    st = bsdinfo_fn(pid, lib=lib)
+    return st is not None and int(st.pbi_status) != 5
+
+
 def darwin_find_pids_with_env_tokens(
     lib: Any,
     prot_pids: set[int],
@@ -2515,44 +2466,32 @@ def darwin_find_pids_with_env_tokens(
     """macOS KERN_PROCARGS2 token scan; flags inspection_ok=False for uninspectable child or recent orphan processes."""
     hits: set[int] = set()
     try:
-        my_pid = os.getpid()
-        my_uid = os.getuid()
+        my_pid, my_uid = os.getpid(), os.getuid()
         my_info = bsdinfo_fn(my_pid, lib=lib)
         my_start = int(my_info.pbi_start_tvsec) if my_info is not None else 0
         argmax = 1024 * 1024
-        mib_am = (ctypes.c_int * 2)(1, 8)
         am_val = ctypes.c_int(0)
         am_sz = ctypes.c_size_t(ctypes.sizeof(am_val))
-        if lib.sysctl(mib_am, 2, ctypes.byref(am_val), ctypes.byref(am_sz), None, 0) == 0 and am_val.value > 0:
+        if lib.sysctl((ctypes.c_int * 2)(1, 8), 2, ctypes.byref(am_val), ctypes.byref(am_sz), None, 0) == 0 and am_val.value > 0:
             argmax = min(max(int(am_val.value), 262144), 2 * 1024 * 1024)
-        nbytes_est = lib.proc_listpids(1, 0, None, 0)
-        if nbytes_est <= 0:
+        if (nbytes_est := lib.proc_listpids(1, 0, None, 0)) <= 0:
             return set(), False
         pbuf = (ctypes.c_int32 * (nbytes_est // 4 + 64))()
-        nbytes = lib.proc_listpids(1, 0, pbuf, ctypes.sizeof(pbuf))
-        if nbytes < 0:
+        if (nbytes := lib.proc_listpids(1, 0, pbuf, ctypes.sizeof(pbuf))) < 0:
             return set(), False
-        infos: dict[int, Any] = {}
-        ppid_map: dict[int, int] = {}
+        infos, ppid_map = {}, {}
         for i in range(max(0, nbytes // 4)):
             pid = int(pbuf[i])
-            if pid <= 1:
-                continue
-            inf = bsdinfo_fn(pid, lib=lib)
-            if inf is not None:
-                infos[pid] = inf
-                ppid_map[pid] = int(inf.pbi_ppid)
-        argbuf = ctypes.create_string_buffer(argmax)
-        uninspectable = False
+            if pid > 1 and (inf := bsdinfo_fn(pid, lib=lib)) is not None:
+                infos[pid], ppid_map[pid] = inf, int(inf.pbi_ppid)
+        argbuf, uninspectable = ctypes.create_string_buffer(argmax), False
         for pid, info in infos.items():
             if pid in prot_pids or int(info.pbi_status) == 5:
                 continue
-            mib = (ctypes.c_int * 3)(1, 49, pid)
             sz = ctypes.c_size_t(len(argbuf))
-            ok_sys = lib.sysctl(mib, 3, argbuf, ctypes.byref(sz), None, 0) == 0 and sz.value >= 4
+            ok_sys = lib.sysctl((ctypes.c_int * 3)(1, 49, pid), 3, argbuf, ctypes.byref(sz), None, 0) == 0 and sz.value >= 4
             raw = argbuf.raw[: sz.value] if ok_sys else b""
-            env_items = parse_env_fn(raw) if raw else []
-            if env_items:
+            if env_items := (parse_env_fn(raw) if raw else []):
                 if any(nb in env_items for nb in needles_b):
                     hits.add(pid)
                 continue
@@ -2561,20 +2500,15 @@ def darwin_find_pids_with_env_tokens(
             is_desc = _is_descendant_pid(pid, my_pid, ppid_map)
             exec_p = _darwin_pid_exec_path(lib, pid, raw)
             is_recent_orphan = (
-                int(info.pbi_ppid) == 1
-                and my_start > 0
-                and int(info.pbi_start_tvsec) >= my_start
+                int(info.pbi_ppid) == 1 and my_start > 0 and int(info.pbi_start_tvsec) >= my_start
                 and (not exec_p or exec_p.startswith(_DARWIN_CLI_PREFIXES))
             )
-            if is_desc or is_recent_orphan:
-                still = bsdinfo_fn(pid, lib=lib)
-                if still is not None and int(still.pbi_status) != 5:
-                    import time as _t
+            if (is_desc or is_recent_orphan) and _darwin_alive(bsdinfo_fn, lib, pid):
+                import time as _t
 
-                    _t.sleep(0.05)
-                    still2 = bsdinfo_fn(pid, lib=lib)
-                    if still2 is not None and int(still2.pbi_status) != 5:
-                        uninspectable = True
+                _t.sleep(0.05)
+                if _darwin_alive(bsdinfo_fn, lib, pid):
+                    uninspectable = True
         return hits, not uninspectable
     except Exception:
         return set(), False
