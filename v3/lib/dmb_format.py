@@ -256,8 +256,9 @@ def extract_export_spec_config(spec: Any) -> dict[str, Any]:
         if src is not None:
             for out_k, attr, fn in items:
                 v = getattr(src, attr, None)
-                cfg[out_k] = fn(v) if fn else v
-    return {k: v for k, v in cfg.items() if v is not None}
+                if (out_v := fn(v) if fn else v) is not None:
+                    cfg[out_k] = out_v
+    return cfg
 
 
 def cal_fit_row(split: str, target: str, metrics: Mapping[str, Any]) -> dict[str, Any]:
@@ -393,11 +394,14 @@ def build_calibration_json(
         )
     holdout_val = {
         sk: {
-            "wape": sp.get("equal_group_wape") if sp.get("pooled_wape") is None else sp.get("pooled_wape"),
-            **{k: sp.get(k) for k in ("coverage_95", "mean_crps", "persistence_wape")},
+            "wape": (
+                splits[sk].get("equal_group_wape")
+                if splits[sk].get("pooled_wape") is None
+                else splits[sk].get("pooled_wape")
+            ),
+            **{k: splits[sk].get(k) for k in ("coverage_95", "mean_crps", "persistence_wape")},
         }
         for sk in ("holdout", "rolling") if sk in splits
-        for sp in (splits[sk],)
     }
     return {"schema_version": 2, "splits": splits, "empirical_benchmarks": emp_bench, "holdout_validation": holdout_val}
 
@@ -470,6 +474,68 @@ def build_dmb_scalar_outputs(
     return scalars
 
 
+_TRIAL_KEEP_KEYS = (
+    "trial_id", "estimand_id", "endpoint", "is_heldout", "status", "reason", "source_ref",
+    "observed_point", "observed_ci_low", "observed_ci_high", "ci_overlap", "sign_inverted",
+)
+_TRIAL_MOD_KEYS = ("modeled_point", "modeled_ci_low", "modeled_ci_high", "standardized_gap", "post_hoc_achievability")
+_FA_KEEP_KEYS = (
+    "name", "value", "lower", "upper", "evidence_ref", "grounded",
+    "swept", "reason", "frontier_flipped", "contrast_sign_flipped",
+)
+
+
+def _proj_rec(rec, keys):
+    return dict(zip(keys, map(rec.get, keys)))
+
+
+def _project_trial_confrontation(cea_summary, *, hide):
+    raw = _map(cea_summary).get("trial_confrontation")
+    rows = _seq_maps(raw.get("trials") if isinstance(raw, Mapping) else raw)
+    if not rows:
+        return None
+    keys = _TRIAL_KEEP_KEYS if hide else (*_TRIAL_KEEP_KEYS, *_TRIAL_MOD_KEYS)
+    proj = [_proj_rec(r, keys) for r in rows]
+    base = {k: v for k, v in raw.items() if k != "trials"} if isinstance(raw, Mapping) else {"n_trials": len(proj)}
+    return {**base, "trials": proj}
+
+
+def _project_fixed_assumptions(cea_summary, *, hide):
+    fa_m = _map(_map(cea_summary).get("fixed_assumption_sensitivity"))
+    rows = _seq_maps(fa_m.get("assumptions"))
+    if not rows:
+        return None
+    return {
+        "name": "fixed_assumption_boundary_sweep", "type": "fixed_assumption_sensitivity",
+        "n_assumptions": int_or_none(fa_m.get("n_assumptions")) or len(rows),
+        "swept": int_or_none(fa_m.get("swept")) if not isinstance(fa_m.get("swept"), bool) else bool(fa_m.get("swept")),
+        "truncated_at_8": bool(fa_m.get("truncated_at_8", False)),
+        "assumptions": [_proj_rec(r, _FA_KEEP_KEYS) if hide else dict(r) for r in rows],
+    }
+
+
+def _decision_flips(host_dec, cea_m):
+    m3b = []
+    for a in _seq_maps(_map(cea_m.get("fixed_assumption_sensitivity")).get("assumptions")):
+        if tags := [k for k in ("frontier_flipped", "contrast_sign_flipped") if a.get(k)]:
+            lbl = "grounded" if a.get("grounded") else "ungrounded"
+            m3b.append(f"fixed_assumption:{_s(a, 'name')} ({lbl}): {', '.join(tags)}")
+    for tr in _seq_maps(_map(_project_trial_confrontation(cea_m, hide=True)).get("trials")):
+        if tr.get("status") == "contradicted":
+            inv = ", sign_inverted" if tr.get("sign_inverted") else ""
+            m3b.append(f"trial:{tr['trial_id']} contradicted ({tr['estimand_id']}{inv})")
+    flips = [
+        *(f"{f.get('finding_id') or ''}: {_s(f, 'explanation') or _s(f, 'check')}".strip(": ")
+          for f in _seq_maps(host_dec.get("open_pivotal_findings"))),
+        *(f"{v.get('code', 'VIOLATION')}: {v.get('detail', '')}".strip(": ")
+          for v in _seq_maps(host_dec.get("blocking_violations"))),
+        *m3b,
+    ]
+    if not flips:
+        flips = ["Material shifts in key calibrated parameters, intervention unit costs, or willingness-to-pay thresholds."]
+    return flips, m3b
+
+
 def build_dmb_decisions(
     host_dec: Mapping[str, Any],
     scenarios_map: Mapping[str, Mapping[str, Any]],
@@ -496,13 +562,7 @@ def build_dmb_decisions(
             (True, f"Study completed with host verdict {verdict}."),
         ) if cond
     )
-    flips = [
-        *(
-            f"{f.get('finding_id') or ''}: {_s(f, 'explanation') or _s(f, 'check')}".strip(": ")
-            for f in _seq_maps(host_dec.get("open_pivotal_findings"))
-        ),
-        *(f"{v.get('code', 'VIOLATION')}: {v.get('detail', '')}".strip(": ") for v in _seq_maps(host_dec.get("blocking_violations"))),
-    ] or ["Material shifts in key calibrated parameters, intervention unit costs, or willingness-to-pay thresholds."]
+    flips, m3b_flips = _decision_flips(host_dec, cea_m)
     spec_m = _map(spec_doc)
     scope_decls = [f"Host study verdict: {verdict}."]
     if tiers:
@@ -510,7 +570,9 @@ def build_dmb_decisions(
     for k, lbl in (("policy_information_cutoff", "Policy information cutoff"), ("driver_mode", "Exogenous driver mode")):
         if spec_m.get(k) not in (None, ""):
             scope_decls.append(f"{lbl}: {spec_m[k]}.")
-    scope_decls.extend(f"Limitation / decision-flip condition: {t}" for t in flips[:5] if t not in scope_decls)
+    scope_decls.extend(
+        f"Limitation / decision-flip condition: {t}" for t in dict.fromkeys((*flips[:5], *m3b_flips)) if t not in scope_decls
+    )
     return {
         "primary_recommendation": primary, "strategy_ranking": ranking,
         "conditions_that_flip_decision": flips, "verdict": verdict, "claim_tiers": tiers,
@@ -544,7 +606,7 @@ def _classify_ref_str(raw, *, strict=False):
 
 
 def _parse_paper_entry(raw):
-    url, cit, title, pmid_raw = (_s(raw, k) for k in ("url", "citation", "title", "pmid"))
+    url, cit, title, pmid_raw = _s(raw, "url"), _s(raw, "citation"), _s(raw, "title"), _s(raw, "pmid")
     pm_m = re.fullmatch(r"(?:pmid[:\s#]*)?(\d{5,10})", pmid_raw, re.I)
     blob = f"{url} {cit} {title}"
     doi = _clean_doi(_s(raw, "doi")) or _clean_doi(blob)
@@ -771,6 +833,9 @@ def build_dmb_sensitivity_json(
         }
         for sk, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published)
     }
+    tc_proj = _project_trial_confrontation(cea_m, hide=hide)
+    trials_list = tc_proj["trials"] if tc_proj else []
+    fa_entry = _project_fixed_assumptions(cea_m, hide=hide)
     cands = (
         (draws_summary, {"name": "posterior_parameter_uncertainty", "type": "probabilistic_posterior_quantiles",
                          "n_parameters": len(draws_summary), "parameters": dict(draws_summary)}),
@@ -783,6 +848,11 @@ def build_dmb_sensitivity_json(
             "baseline_scenario": cea_m.get("baseline_scenario"),
             "discount_rate": cea_m.get("discount_rate"), "frontier": list(cea_m.get("frontier") or []),
         }),
+        (trials_list, {
+            "name": "external_trial_confrontation", "type": "external_trial_benchmark",
+            "n_trials": len(trials_list), "trials": trials_list,
+        }),
+        (fa_entry, fa_entry),
         (split_val, {"name": "temporal_split_validation_sensitivity", "type": "out_of_sample_predictive_stability", "splits": split_val}),
     )
     return {"schema_version": 2, "analyses": [rec for cond, rec in cands if cond]}
@@ -991,6 +1061,7 @@ def _write_repro_cal_fit(runner, manifest, split_draws, hd, obs_df, cfg, out_dir
 
 def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, published, is_wh):
     proj_scen, proj_est, proj_nums = _project_answer_estimands(scen_map, cea, host_nums, published=published, withheld=is_wh)
+    proj_tc = _project_trial_confrontation(cea, hide=(not published) or is_wh)
     decisions, scope_decls = build_dmb_decisions(host_dec, proj_scen, cea, published=published, spec_doc=spec_doc)
     verdict = str(decisions.get("verdict") or ("WITHHELD" if is_wh else "BLOCKED"))
     rec = None if (not published or is_wh or verdict in _ABSTAIN_VERDICTS) else decisions.get("primary_recommendation")
@@ -999,6 +1070,7 @@ def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, p
         "scalar_outputs": build_dmb_scalar_outputs(proj_scen, cea, withheld=is_wh) if (published and not is_wh) else {},
         "decisions": decisions, "scope_declarations": scope_decls, "host_numbers": proj_nums,
         "recommendation": rec, **({"estimands": proj_est} if proj_est else {}),
+        **({"trial_confrontation": proj_tc} if proj_tc else {}),
     }
 
 
@@ -1064,12 +1136,12 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
         if verdict_s in _ABSTAIN_VERDICTS:
             decs["strategy_ranking"] = []
         proj["decisions"] = decs
-        if verdict_s not in _ABSTAIN_VERDICTS and "recommendation" not in base_ans:
-            proj["recommendation"] = decs.get("primary_recommendation")
-        elif verdict_s not in _ABSTAIN_VERDICTS:
-            proj["recommendation"] = base_ans["recommendation"]
+        if verdict_s not in _ABSTAIN_VERDICTS:
+            proj["recommendation"] = base_ans["recommendation"] if "recommendation" in base_ans else decs.get("primary_recommendation")
     if "scope_declarations" in base_ans:
         proj["scope_declarations"] = list(_seq(base_ans["scope_declarations"]))
+    if "trial_confrontation" in base_ans:
+        proj["trial_confrontation"] = base_ans["trial_confrontation"]
     ans = {**base_ans, **proj}
     _wr(out_p / "answer.json", dump_json_strict(ans))
     return ans
@@ -1091,7 +1163,8 @@ def _build_repro_cfg(src_cfg, answer, cea_summary, host_dec, scens_list, *, publ
     meta_keys = (
         "schema_version", "pipeline", "final_state", "verdict", "study_verdict", "committed_digest",
         "post_export_bundle_digest", "claim_tiers", "holdout_metrics", "holdout_looks", "recommendation",
-        "next_evidence", "decisions", "scope_declarations", "blocking_violations", "open_pivotal_count", "host_numbers",
+        "next_evidence", "decisions", "scope_declarations", "blocking_violations", "open_pivotal_count",
+        "host_numbers", "trial_confrontation",
     )
     return {
         "schema_version": 2, "published": published, "is_deep": is_deep,
@@ -1174,17 +1247,20 @@ def assemble_dmb_export_bundle(
     )
     src_cfg = {**prop_doc, **spec_doc}
     scens_list = list(src_cfg.get("scenarios") or sorted(scenarios_map) or ["baseline"])
+    sens_json = build_dmb_sensitivity_json(
+        s2a_rcpt, ho_rcpt, scenarios_map, cea_summary, draws_sum,
+        published=published, withheld=(not published or verdict == "WITHHELD"),
+    )
     return {
         "answer": answer, "holdout_seal_audit": seal_audit,
         "calibration_fit_csv": render_calibration_fit_csv(build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published)),
         "calibration_json": build_calibration_json(s2a_rcpt, ho_rcpt, host_nums, published=published),
         "bibliography_json": bib_json, "model_spec_yaml": yaml.safe_dump(model_spec, sort_keys=False),
-        "sensitivity_json": build_dmb_sensitivity_json(
-            s2a_rcpt, ho_rcpt, scenarios_map, cea_summary, draws_sum,
-            published=published, withheld=(not published or verdict == "WITHHELD"),
-        ),
+        "sensitivity_json": sens_json,
         "report_md": (
-            augment_report_with_traceability(str(ctx.get("brief_text") or "") or generate_fallback_report(answer), answer, bib_json)
+            augment_report_with_traceability(
+                str(ctx.get("brief_text") or "") or generate_fallback_report(answer), answer, bib_json,
+            )
             if published else generate_fallback_report(answer)
         ),
         "repro_config": _build_repro_cfg(
@@ -1310,33 +1386,6 @@ def persist_export_spec_config(state_dir: Path, spec: Any, write_text_fn: Any) -
     return dst
 
 
-def _fit_rows_of(obj):
-    return list(_seq(_map(_map(obj).get("holdout_report")).get("fit_rows")))
-
-
-def enrich_holdout_receipt_private(
-    ho_rcpt: Mapping[str, Any] | None,
-    wf: Mapping[str, Any] | None,
-    state_dir: Path | None,
-    expected_digest: str,
-    read_json_fn: Any,
-) -> Mapping[str, Any] | None:
-    """Enrich published holdout_receipt with host-private fit_rows without writing them to workspace receipts."""
-    if not isinstance(ho_rcpt, Mapping):
-        return ho_rcpt
-    if _fit_rows_of(ho_rcpt):
-        return dict(ho_rcpt)
-    dig = expected_digest or _s(ho_rcpt, "committed_digest")
-    wf_ho = _map(_map(wf).get("holdout_receipt"))
-    fit_rows = _fit_rows_of(wf_ho) if (wf_ho and (not dig or _s(wf_ho, "committed_digest") == dig)) else []
-    if not fit_rows and state_dir is not None and dig:
-        ledger = read_json_fn(Path(state_dir) / "holdout_ledger.json", "state_dir/holdout_ledger.json")
-        fit_rows = _fit_rows_of(_map(_map(ledger).get("facts")).get(dig))
-    if not fit_rows:
-        return dict(ho_rcpt)
-    return {**dict(ho_rcpt), "holdout_report": {**dict(_map(ho_rcpt.get("holdout_report"))), "fit_rows": fit_rows}}
-
-
 def load_split_repro_draws(
     app_root: Path,
     manifest_p: Path,
@@ -1374,11 +1423,10 @@ def load_split_repro_draws(
 
 def _check_no_symlinks_under(root, label):
     _no_link(root, label)
-    if not root.is_dir():
-        return
-    for dp, dns, fns in os.walk(root, followlinks=False):
-        for name in (*dns, *fns):
-            _no_link(Path(dp) / name, f"under {label}")
+    if root.is_dir():
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            for name in (*dns, *fns):
+                _no_link(Path(dp) / name, f"under {label}")
 
 
 def _rm_repro_tmp(path):

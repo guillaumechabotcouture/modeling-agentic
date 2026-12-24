@@ -1925,10 +1925,14 @@ def build_stage2a_forbidden_roots(
     holdout_csv: Any = None,
     app_dir: Path | None = None,
     base_dir: Path | None = None,
-    rolling_csv: Path | None = None,
+    **extra: Any,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Build deduplicated (forbidden_roots, rolling_forbidden_roots) isolating vault, private notes, and all rolling copies."""
-    forb_p = [p for p in (vault_dir, rolling_csv, holdout_csv) if p is not None]
+    rolling_csv = extra.pop("rolling_csv", None)
+    heldout_trial_csv = extra.pop("heldout_trial_csv", None)
+    if extra:
+        raise TypeError(f"Unexpected keyword argument(s): {sorted(extra)}")
+    forb_p = [p for p in (vault_dir, rolling_csv, holdout_csv, heldout_trial_csv) if p is not None]
     roll_p = [Path(app_dir) / "data_collected"] if app_dir is not None else []
     if base_dir is not None:
         forb_p.append(Path(base_dir) / "sources_host.json")
@@ -1976,6 +1980,8 @@ def build_holdout_cfg_spec_map(
     }
     if getattr(cfg, "policy_information_cutoff", None) is not None:
         spec_map["policy_information_cutoff"] = repr(cfg.policy_information_cutoff)
+    if ts := getattr(cfg, "trial_specs", ()):
+        spec_map["trial_specs"] = [t.to_dict() for t in ts]
     return spec_map
 
 

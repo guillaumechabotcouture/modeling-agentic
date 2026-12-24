@@ -77,7 +77,7 @@ def estimate_pareto_k(log_weights: np.ndarray) -> float:
     if m < 10 or m >= w_sorted.size:
         return 0.0
     excess = w_sorted[-m:] - float(w_sorted[-m - 1])
-    if float(excess.max()) <= 1e-15:
+    if excess.max() <= 1e-15:
         return 0.0
     try:
         return float(stats.genpareto.fit(excess, floc=0.0)[0])
@@ -132,10 +132,8 @@ def _audit_provenance(bundle, spec, *, check_chain_order):
         dc = np.asarray(bundle.draw_coords)
         if dc.ndim != 1 or dc.size == 0 or not np.issubdtype(dc.dtype, np.number):
             viols.append(fail_v(_PERM, spec.id, "invalid draw coordinate array"))
-        else:
-            dcf = dc.astype(float)
-            if not np.isfinite(dcf).all() or (dcf.size >= 2 and not bool(np.all(np.diff(dcf) > 0.0))):
-                viols.append(fail_v(_PERM, spec.id, "non-monotonic or duplicate draw coords"))
+        elif not np.isfinite(dcf := dc.astype(float)).all() or (dcf.size >= 2 and not bool(np.all(np.diff(dcf) > 0.0))):
+            viols.append(fail_v(_PERM, spec.id, "non-monotonic or duplicate draw coords"))
     return viols
 
 
@@ -181,10 +179,10 @@ def _audit_params(bundle, spec, manifest):
             viols.append(fail_v(_PAR, subj, "missing calibrated param"))
         elif spec.inference_kind == "mcmc" and not bundle.has_chain_dim.get(p.name, False):
             viols.append(fail_v(_PERM, subj, "MCMC posterior missing chain dim"))
-        elif bundle.posterior[p.name].ndim < 2 or bundle.posterior[p.name].size == 0:
-            viols.append(fail_v(_SCH, subj, f"malformed shape {bundle.posterior[p.name].shape}"))
+        elif (arr := bundle.posterior[p.name]).ndim < 2 or arr.size == 0:
+            viols.append(fail_v(_SCH, subj, f"malformed shape {arr.shape}"))
         else:
-            viols.extend(_audit_param_components(p, bundle.posterior[p.name], spec, valid))
+            viols.extend(_audit_param_components(p, arr, spec, valid))
     return viols, valid
 
 
@@ -201,6 +199,10 @@ def _check_rep_and_draw_lens(valid, bundle, spec):
             msg = f"chain len {arr.shape[0]} != replicate_id {rep.size}"
             viols.append(fail_v(_SCH, f"{spec.id}:{name}", msg))
     return viols
+
+
+def _check_hi(code, subj, msg, val, limit):
+    return [fail_v(code, subj, msg, fin_float(val), limit)] if (not math.isfinite(val) or val > limit) else []
 
 
 def _audit_mcmc(valid, bundle, spec, policy, is_deep):
@@ -220,8 +222,7 @@ def _audit_mcmc(valid, bundle, spec, policy, is_deep):
         rhat, ess_v = worst_rhat(arr, valid_rep), effective_bulk_ess(arr, valid_rep)
         rhats.append(rhat)
         esses.append(ess_v)
-        if not math.isfinite(rhat) or rhat > policy.rhat_max:
-            viols.append(fail_v(_RHAT, subj, "split-R-hat > limit", fin_float(rhat), policy.rhat_max))
+        viols.extend(_check_hi(_RHAT, subj, "split-R-hat > limit", rhat, policy.rhat_max))
         if not math.isfinite(ess_v) or ess_v + 1e-9 < ess_floor:
             viols.append(fail_v(_ESS, subj, "bulk ESS < floor", fin_float(ess_v), ess_floor))
     return viols, rhats, esses
@@ -257,9 +258,7 @@ def _check_pareto(bundle, lw, spec, policy):
         pk = float(pk_arr.max()) if np.isfinite(pk_arr).all() else float("nan")
     else:
         pk = estimate_pareto_k(lw)
-    if not math.isfinite(pk) or pk > policy.pareto_k_max:
-        return [fail_v(_ESS, spec.id, "Pareto-k > limit", fin_float(pk), policy.pareto_k_max)]
-    return []
+    return _check_hi(_ESS, spec.id, "Pareto-k > limit", pk, policy.pareto_k_max)
 
 
 def _check_rep_rhats(valid, rep, spec, policy):
@@ -270,8 +269,7 @@ def _check_rep_rhats(valid, rep, spec, policy):
             continue
         rhat = cross_rep_rhat(arr, rep)
         rhats.append(rhat)
-        if not math.isfinite(rhat) or rhat > policy.rhat_max:
-            viols.append(fail_v(_RHAT, f"{spec.id}:{name}", "cross-rep R-hat > limit", fin_float(rhat), policy.rhat_max))
+        viols.extend(_check_hi(_RHAT, f"{spec.id}:{name}", "cross-rep R-hat > limit", rhat, policy.rhat_max))
     return viols, rhats
 
 
@@ -329,7 +327,7 @@ def _audit_weighted(bundle, valid, spec, policy, is_deep):
     if err is not None:
         return [err], [], [float("nan")]
     w = np.exp(lw - float(lw.max()))
-    w /= float(w.sum())
+    w /= w.sum()
     ess_floor = policy.ess_min(is_deep=is_deep)
     kish = float(1.0 / np.sum(w * w))
     viols = [fail_v(_ESS, spec.id, "Kish ESS < floor", kish, ess_floor)] if kish + 1e-9 < ess_floor else []
@@ -346,7 +344,7 @@ def _audit_surrogate_ll(audit, spec, policy):
         if t_ll is None or s_ll is None or t_ll.shape != s_ll.shape:
             ll_cnt, bad_ll = 0, True
         else:
-            ll_cnt, bad_ll = min(t_ll.size, s_ll.size), not (np.isfinite(t_ll).all() and np.isfinite(s_ll).all())
+            ll_cnt, bad_ll = t_ll.size, not (np.isfinite(t_ll).all() and np.isfinite(s_ll).all())
     n_ver = 0 if ll_cnt is None else ll_cnt
     if "n_verified" in audit:
         nv = _stat_fin(audit, "n_verified")
@@ -372,8 +370,7 @@ def _audit_surrogate(bundle, spec, policy):
             viols.append(_sf("exact_mh must be strict bool"))
         else:
             exact_mh_ok = spec.inference_kind == "mcmc" and _strict_bool_all_true(audit["exact_mh"])
-    has_seed = "independent_fresh_seed" in audit
-    if (has_seed and not _strict_bool_all_true(audit["independent_fresh_seed"])) or (not has_seed and not exact_mh_ok):
+    if not (_strict_bool_all_true(audit["independent_fresh_seed"]) if "independent_fresh_seed" in audit else exact_mh_ok):
         viols.append(_sf("independent_fresh_seed must be strict True"))
     if "fidelity_status" not in audit:
         viols.append(_sf("missing fidelity_status"))
@@ -412,7 +409,7 @@ def _audit_sampling(bundle, valid, spec, policy, is_deep, has_chains):
     return v1, r1, e1
 
 
-def _pack_stats(rhats: Sequence[float], esses: Sequence[float], has_valid: bool) -> tuple[float | None, bool, float | None, bool]:
+def _pack_stats(rhats, esses, has_valid):
     if not has_valid:
         return None, False, None, True
     rnf = any(not math.isfinite(v) for v in rhats)

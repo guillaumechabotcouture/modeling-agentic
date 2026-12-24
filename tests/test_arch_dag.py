@@ -34,7 +34,10 @@ def module_layer(mod: str) -> int:
     if (
         mod == "v3.lib"
         or mod.startswith("v3.lib.")
-        or mod in ("v3.host_data", "v3.posterior_io", "v3.posterior_audit", "v3.eval_protocol", "v3.host_cea", "v3.host_scoring")
+        or mod in (
+            "v3.host_data", "v3.posterior_io", "v3.posterior_audit", "v3.eval_protocol",
+            "v3.host_cea", "v3.host_confront", "v3.host_scoring",
+        )
     ):
         return 1
     if (

@@ -52,6 +52,7 @@ class ExperimentEvidence:
     has_cross_family_review: bool = False
     scoping_caveats: tuple[str, ...] = ()
     claim_tier_caps: Mapping[str, ClaimTier] = field(default_factory=dict)
+    ungrounded_assumption_caps: Mapping[str, ClaimTier] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.current_artifact_digest, str) or not self.current_artifact_digest.strip():
@@ -65,9 +66,10 @@ class ExperimentEvidence:
         for k, v in self.invariant_states.items():
             if not isinstance(k, FailureCode) or not isinstance(v, CheckState):
                 raise TypeError(f"ExperimentEvidence.invariant_states must map FailureCode -> CheckState, got {k!r}: {v!r}")
-        for cid, cap in self.claim_tier_caps.items():
-            if not isinstance(cid, str) or not cid.strip() or not isinstance(cap, ClaimTier):
-                raise TypeError(f"ExperimentEvidence.claim_tier_caps must map non-empty str -> ClaimTier, got {cid!r}: {cap!r}")
+        for attr in ("claim_tier_caps", "ungrounded_assumption_caps"):
+            for cid, cap in getattr(self, attr).items():
+                if not isinstance(cid, str) or not cid.strip() or not isinstance(cap, ClaimTier):
+                    raise TypeError(f"ExperimentEvidence.{attr} must map non-empty str -> ClaimTier, got {cid!r}: {cap!r}")
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,22 @@ def _partition_violations(
     return tuple(invalid), tuple(block), tuple(restrict)
 
 
+def _apply_cap_map(
+    claim_tiers: dict[str, ClaimTier],
+    caps: Mapping[str, ClaimTier],
+    fallback: Sequence[str],
+    reasons: list[str],
+    prefix: str,
+    field_name: str,
+) -> None:
+    for cid, cap in caps.items():
+        if cid not in claim_tiers:
+            raise SchemaError(f"Unknown {field_name} target: {cid}")
+        _downgrade_claims(claim_tiers, (cid,), cap, fallback, reasons)
+        if cap != ClaimTier.CERTIFIED:
+            reasons.append(f"{prefix}: {cid}<={cap.value}")
+
+
 def _apply_claim_downgrades(
     claim_tiers: dict[str, ClaimTier],
     evidence: ExperimentEvidence,
@@ -223,12 +241,15 @@ def _apply_claim_downgrades(
     if not evidence.has_cross_family_review:
         _downgrade_claims(claim_tiers, tuple(claim_tiers), ClaimTier.DIRECTIONAL, fallback, reasons)
         reasons.append("missing_cross_family_review")
-    for cid, cap in evidence.claim_tier_caps.items():
-        if cid not in claim_tiers:
-            raise SchemaError(f"Unknown claim_tier_caps target: {cid}")
-        _downgrade_claims(claim_tiers, (cid,), cap, fallback, reasons)
-        if cap != ClaimTier.CERTIFIED:
-            reasons.append(f"claim_tier_cap: {cid}<={cap.value}")
+    _apply_cap_map(claim_tiers, evidence.claim_tier_caps, fallback, reasons, "claim_tier_cap", "claim_tier_caps")
+    _apply_cap_map(
+        claim_tiers,
+        evidence.ungrounded_assumption_caps,
+        fallback,
+        reasons,
+        "ungrounded_assumption_flip",
+        "ungrounded_assumption_caps",
+    )
     reasons.extend(f"scoping_caveat: {caveat}" for caveat in evidence.scoping_caveats)
     return reasons
 
@@ -271,9 +292,10 @@ def decide(
         raise TypeError("policy must be a PolicyThresholds instance")
     all_claims = tuple(dict.fromkeys((*evidence.claim_ids, *evidence.policy_claim_ids)))
     registered = set(all_claims)
-    unknown_caps = sorted(cid for cid in evidence.claim_tier_caps if cid not in registered)
-    if unknown_caps:
-        raise ValueError(f"claim_tier_caps references unknown claim_ids: {unknown_caps}")
+    for attr in ("claim_tier_caps", "ungrounded_assumption_caps"):
+        unknown_caps = sorted(cid for cid in getattr(evidence, attr) if cid not in registered)
+        if unknown_caps:
+            raise ValueError(f"{attr} references unknown claim_ids: {unknown_caps}")
     invalid_v, block_v, restrict_v = _partition_violations(_collect_active_violations(evidence, violations))
     blocking = invalid_v + block_v
     open_all = review_ledger.open_findings(evidence.current_artifact_digest) if review_ledger is not None else ()

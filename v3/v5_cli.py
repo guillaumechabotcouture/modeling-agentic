@@ -148,11 +148,13 @@ def _make_sprint_evals(spec, state_dir, vault_dir, app_dir=None):
     s2a_base = getattr(spec, "stage2a_config", None)
     if not dataclasses.is_dataclass(s2a_base):
         return None, None
-    h_csv = getattr(getattr(spec, "holdout_config", None), "holdout_csv_path", None)
+    ho_cfg = getattr(spec, "holdout_config", None)
+    h_csv = getattr(ho_cfg, "holdout_csv_path", None)
+    t_csv = getattr(ho_cfg, "heldout_trial_csv", None)
     base_forb, roll_forb = build_stage2a_forbidden_roots(
         getattr(s2a_base, "forbidden_roots", ()) or (),
         getattr(s2a_base, "rolling_forbidden_roots", ()) or (),
-        vault_dir=vault_dir, state_dir=state_dir, holdout_csv=h_csv, app_dir=app_dir,
+        vault_dir=vault_dir, state_dir=state_dir, holdout_csv=h_csv, heldout_trial_csv=t_csv, app_dir=app_dir,
     )
     pol = getattr(spec, "policy", None)
     t_cfg = dataclasses.replace(s2a_base, obs_rolling_df=None, fold_key=None, require_fold_posterior=False, forbidden_roots=base_forb)
@@ -161,10 +163,10 @@ def _make_sprint_evals(spec, state_dir, vault_dir, app_dir=None):
         if getattr(s2a_base, "obs_rolling_df", None) is not None
         else None
     )
-    return (
-        lambda wd: evaluate_stage2a_bundle(wd, t_cfg, policy=pol),
-        (lambda wd: evaluate_stage2a_bundle(wd, r_cfg, policy=pol)) if r_cfg is not None else None,
-    )
+    def _ev(c):
+        return lambda wd: evaluate_stage2a_bundle(wd, c, policy=pol)
+
+    return _ev(t_cfg), (_ev(r_cfg) if r_cfg is not None else None)
 
 
 def _make_sprint_llm(args, state_dir):
@@ -188,24 +190,6 @@ def _make_sprint_llm(args, state_dir):
         )
 
     return _eval_llm
-
-
-def _wrap_harness_builder(args, raw_builder, par_n, state_dir, *, spec=None, vault_dir=None, app_dir=None):
-    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain").strip().lower()
-    if harness == "plain":
-        return raw_builder
-    if harness == "sprint":
-        from v3.lib.sprint_coordinator import build_sprint_config, wrap_sprint_builder
-
-        t_eval, r_eval = _make_sprint_evals(spec, state_dir, vault_dir, app_dir=app_dir)
-        scfg = build_sprint_config(args, spec, state_dir=state_dir, parallel_branches=par_n)
-        return wrap_sprint_builder(
-            raw_builder, config=scfg, train_eval_fn=t_eval, rolling_eval_fn=r_eval,
-            evaluator_llm_fn=_make_sprint_llm(args, state_dir),
-        )
-    from v3.lib.research_builder import wrap_builder_fn
-
-    return wrap_builder_fn(raw_builder, harness=harness, parallel_branches=par_n)
 
 
 def _make_raw_builder(args, instruction, log_dir, state_dir, b_base, par_n):
@@ -244,15 +228,24 @@ def make_cli_agents(
     b_base = {"read_only": False, "idle_timeout_s": args.idle_timeout, "max_budget_usd": args.max_budget_usd}
     ro_fn = _make_ro_runner(args, instruction, state_dir, log_dir)
     raw_b = _make_raw_builder(args, instruction, log_dir, state_dir, b_base, par_n)
-    builder_fn = _wrap_harness_builder(args, raw_b, par_n, state_dir, spec=spec, vault_dir=vault_dir, app_dir=app_dir)
+    harness = str(getattr(args, "v5_builder_harness", "plain") or "plain").strip().lower()
+    if harness == "plain":
+        builder_fn = raw_b
+    elif harness == "sprint":
+        from v3.lib.sprint_coordinator import build_sprint_config, wrap_sprint_builder
 
-    def critic_fn(prompt, work_dir, committed_digest):
-        raw = ro_fn("critic", committed_digest, prompt, work_dir, "Critic").get("final_text", "")
-        return extract_critic_findings_json(str(raw))
+        t_eval, r_eval = _make_sprint_evals(spec, state_dir, vault_dir, app_dir=app_dir)
+        builder_fn = wrap_sprint_builder(
+            raw_b, config=build_sprint_config(args, spec, state_dir=state_dir, parallel_branches=par_n),
+            train_eval_fn=t_eval, rolling_eval_fn=r_eval, evaluator_llm_fn=_make_sprint_llm(args, state_dir),
+        )
+    else:
+        from v3.lib.research_builder import wrap_builder_fn
 
-    def critic_closure_fn(prompt, work_dir, committed_digest):
-        raw = ro_fn("critic_closure", committed_digest, prompt, work_dir, "CriticClosure").get("final_text", "")
-        return extract_critic_closure_json(str(raw))
+        builder_fn = wrap_builder_fn(raw_b, harness=harness, parallel_branches=par_n)
+
+    def _ro_cb(key, role, parse_fn):
+        return lambda prompt, work_dir, digest: parse_fn(str(ro_fn(key, digest, prompt, work_dir, role).get("final_text", "")))
 
     def publisher_fn(prompt, work_dir):
         return _run_cancellable_builder(
@@ -262,7 +255,12 @@ def make_cli_agents(
             None, ("Publisher", RuntimeError),
         )
 
-    return builder_fn, critic_fn, publisher_fn, critic_closure_fn
+    return (
+        builder_fn,
+        _ro_cb("critic", "Critic", extract_critic_findings_json),
+        publisher_fn,
+        _ro_cb("critic_closure", "CriticClosure", extract_critic_closure_json),
+    )
 
 
 def _make_workflow_config(args, spec, dirs, is_deep):
@@ -293,8 +291,7 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
     if not (1 <= int(args.v5_parallel_branches) <= 3):
         ap.error("--v5-parallel-branches must be in 1..3")
     instr = instruction if instruction is not None else Path(args.instruction_file).expanduser().read_text(encoding="utf-8").strip()
-    all_dirs = resolve_v5_dirs(args)
-    app_dir, log_dir, state_dir, vault_dir = all_dirs
+    app_dir, log_dir, state_dir, vault_dir = (all_dirs := resolve_v5_dirs(args))
     dirs = (app_dir, state_dir, vault_dir)
     is_deep = str(getattr(args, "mode", "standard")).lower() == "deep"
     try:
@@ -312,16 +309,14 @@ def run_v5_from_cli_args(args: Any, ap: argparse.ArgumentParser, instruction: st
     b_fn, c_fn, p_fn, cl_fn = _build_agents_compat(args, instr, log_dir, state_dir, spec, vault_dir, app_dir)
     wf_cfg = _make_workflow_config(args, spec, dirs, is_deep)
     res = V5Workflow(wf_cfg, b_fn, c_fn, p_fn, critic_closure_fn=cl_fn, policy=spec.policy).run()
-    dmb_info = (
-        export_v5_to_dmb(app_dir, state_dir, workflow_receipt=res.to_dict(), spec_config=extract_export_spec_config(spec))
-        if getattr(args, "v5_dmb_export", False)
-        else None
-    )
-    exp_note = f" dmb_export={dmb_info['answer_json']}" if dmb_info else ""
+    exp_note = ""
+    if getattr(args, "v5_dmb_export", False):
+        dmb = export_v5_to_dmb(app_dir, state_dir, workflow_receipt=res.to_dict(), spec_config=extract_export_spec_config(spec))
+        exp_note = f" dmb_export={dmb['answer_json']}"
     print(
         f"[v5] state={res.final_state.value} verdict={res.decision.verdict.value} "
         f"branch={res.winning_branch} host_numbers={res.host_numbers_path}{exp_note}",
         flush=True,
     )
     ok = res.final_state == WorkflowState.PUBLISHED and res.decision.verdict in (StudyVerdict.CERTIFIED, StudyVerdict.SCOPED)
-    return 0 if (ok or bool(getattr(args, "allow_unverified_exit0", False))) else 1
+    return 0 if (ok or getattr(args, "allow_unverified_exit0", False)) else 1
