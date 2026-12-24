@@ -126,8 +126,9 @@ def check_ratchet_monotonicity(prev: dict[str, Any], curr: dict[str, Any]) -> li
         if new_v > old_v and key not in approved:
             violations.append(f"{key} increased {old_v} -> {new_v} without '{key}' in ratchet_increase_approved")
 
-    if "zone_a_aggregate_ast" in prev and "zone_a_aggregate_ast" in curr:
-        _check_non_inc("zone_a_aggregate_ast", int(prev["zone_a_aggregate_ast"]), int(curr["zone_a_aggregate_ast"]))
+    for agg_k in ("zone_a_aggregate_ast", "frozen_v4_aggregate_ast", "active_v5_aggregate_ast"):
+        if agg_k in prev and agg_k in curr:
+            _check_non_inc(agg_k, int(prev[agg_k]), int(curr[agg_k]))
 
     prev_nc = prev.get("zone_a_new_file_ceilings") or {}
     curr_nc = curr.get("zone_a_new_file_ceilings") or {}

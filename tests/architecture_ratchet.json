@@ -3,7 +3,9 @@
   "ratchet_increase_approved": [
     "zone_a_aggregate_ast"
   ],
-  "zone_a_aggregate_ast": 340324,
+  "zone_a_aggregate_ast": 342364,
+  "frozen_v4_aggregate_ast": 243564,
+  "active_v5_aggregate_ast": 98800,
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,
