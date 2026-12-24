@@ -477,6 +477,7 @@ def build_dmb_scalar_outputs(
 _TRIAL_KEEP_KEYS = (
     "trial_id", "estimand_id", "endpoint", "is_heldout", "status", "reason", "source_ref",
     "observed_point", "observed_ci_low", "observed_ci_high", "ci_overlap", "sign_inverted",
+    "post_hoc_achievability_status",
 )
 _TRIAL_MOD_KEYS = ("modeled_point", "modeled_ci_low", "modeled_ci_high", "standardized_gap", "post_hoc_achievability")
 _FA_KEEP_KEYS = (
@@ -495,7 +496,10 @@ def _project_trial_confrontation(cea_summary, *, hide):
     if not rows:
         return None
     keys = _TRIAL_KEEP_KEYS if hide else (*_TRIAL_KEEP_KEYS, *_TRIAL_MOD_KEYS)
-    proj = [_proj_rec(r, keys) for r in rows]
+    proj = [
+        {**_proj_rec(r, keys), "post_hoc_achievability_status": r.get("post_hoc_achievability_status") or "not_evaluated"}
+        for r in rows
+    ]
     base = {k: v for k, v in raw.items() if k != "trials"} if isinstance(raw, Mapping) else {"n_trials": len(proj)}
     return {**base, "trials": proj}
 
@@ -872,15 +876,16 @@ def build_stage1_data_manifest(
     """Build scrubbed DMB data_collected/manifest.json using canonical 'file' (or legacy 'filename') provenance."""
     src_entries = _seq_maps(visible_sources.get("sources") if isinstance(visible_sources, Mapping) else visible_sources)
     has_file = any("file" in item for item in src_entries)
-    by_file_url, by_file_yr, non_doi_urls, all_urls = {}, {}, [], []
+    by_file_urls, by_file_yr, non_doi_urls, all_urls = {}, {}, [], []
     for item in src_entries:
         u = _s(item, "url")
+        is_u = _valid_url(u)
         if fk := _s(item, "file" if has_file else "filename"):
-            if u and by_file_url.setdefault(fk, u) != u:
-                raise SchemaError(f"Conflicting URLs for dataset {fk!r}: {by_file_url[fk]!r} vs {u!r}")
+            if is_u:
+                by_file_urls.setdefault(fk, {})[u] = None
             if (vyr := _parse_vintage_year(item.get("vintage_year"))) is not None:
                 by_file_yr.setdefault(fk, vyr)
-        if not has_file and _valid_url(u):
+        if not has_file and is_u:
             (non_doi_urls if not _clean_doi(u) else all_urls).append(u)
     ev_col = ev_df["source_url_or_doi"].dropna() if (isinstance(ev_df, pd.DataFrame) and "source_url_or_doi" in ev_df.columns) else ()
     ev_url = next((
@@ -892,10 +897,12 @@ def build_stage1_data_manifest(
     datasets = [
         {
             "filename": rel, "sha256": sha.removeprefix("sha256:").lower(), "description": desc,
-            **({"source_url": mu} if (mu := (ru if _valid_url(ru := by_file_url.get(rel, "")) else "") or fallback_u.get(rel, "")) else {}),
+            **({"source_url": mu} if (mu := (f_urls[0] if f_urls else fallback_u.get(rel, ""))) else {}),
+            **({"source_urls": f_urls} if len(f_urls) > 1 else {}),
             **({"vintage_year": by_file_yr[rel]} if rel in by_file_yr else {}),
         }
         for rel, sha, desc in file_records
+        for f_urls in (list(by_file_urls.get(rel, ())),)
     ]
     return {"schema_version": 2, "datasets": datasets, **({"source_url": default_url} if default_url else {})}
 
@@ -1064,12 +1071,14 @@ def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, p
     proj_tc = _project_trial_confrontation(cea, hide=(not published) or is_wh)
     decisions, scope_decls = build_dmb_decisions(host_dec, proj_scen, cea, published=published, spec_doc=spec_doc)
     verdict = str(decisions.get("verdict") or ("WITHHELD" if is_wh else "BLOCKED"))
-    rec = None if (not published or is_wh or verdict in _ABSTAIN_VERDICTS) else decisions.get("primary_recommendation")
+    prim_rec = decisions.get("primary_recommendation")
+    rec = None if (not published or is_wh or verdict in _ABSTAIN_VERDICTS) else prim_rec
     return {
         "scenarios": proj_scen,
         "scalar_outputs": build_dmb_scalar_outputs(proj_scen, cea, withheld=is_wh) if (published and not is_wh) else {},
         "decisions": decisions, "scope_declarations": scope_decls, "host_numbers": proj_nums,
-        "recommendation": rec, **({"estimands": proj_est} if proj_est else {}),
+        "recommendation": rec, "policy_recommendation": prim_rec,
+        **({"estimands": proj_est} if proj_est else {}),
         **({"trial_confrontation": proj_tc} if proj_tc else {}),
     }
 
@@ -1081,6 +1090,7 @@ def _run_repro_published_forecast(repro_dir, out_p, data_dir, cfg):
     tr_draws = _rd_draws(tr_p) if tr_p.is_file() else draws
     rl_draws = _rd_draws(rl_p) if rl_p.is_file() else tr_draws
     hd, obs_df = _load_repro_host_data(Path(data_dir), cfg)
+    dr, ppy = _dr_ppy(cfg)
     h_origin, h_horizon = cfg.get("holdout_origin"), int(cfg.get("holdout_horizon") or 1)
     base_sc = str(cfg.get("baseline_scenario") or "baseline")
     scens = tuple(dict.fromkeys([base_sc, *(str(s) for s in (cfg.get("scenarios") or ()))]))
@@ -1089,7 +1099,6 @@ def _run_repro_published_forecast(repro_dir, out_p, data_dir, cfg):
     try:
         runner = _load_interface_runner(repro_dir.parent)
         raw_df = runner(draws, sliced, origin=h_origin, horizon=h_horizon, scenarios=scens, seeds=(0,), overrides=None)
-        dr, ppy = _dr_ppy(cfg)
         s_df, cea, viols = summarize_scenarios(
             raw_df, manifest, baseline_scenario=base_sc, discount_rate=dr,
             periods_per_year=ppy, expected_scenarios=scens, origin=h_origin,
@@ -1135,9 +1144,11 @@ def run_dmb_repro_offline(app_dir: Path, out_dir: Path, data_dir: Path) -> dict[
         decs = dict(base_ans["decisions"])
         if verdict_s in _ABSTAIN_VERDICTS:
             decs["strategy_ranking"] = []
+        prim_rec = decs.get("primary_recommendation")
         proj["decisions"] = decs
+        proj["policy_recommendation"] = prim_rec
         if verdict_s not in _ABSTAIN_VERDICTS:
-            proj["recommendation"] = base_ans["recommendation"] if "recommendation" in base_ans else decs.get("primary_recommendation")
+            proj["recommendation"] = base_ans.get("recommendation", prim_rec)
     if "scope_declarations" in base_ans:
         proj["scope_declarations"] = list(_seq(base_ans["scope_declarations"]))
     if "trial_confrontation" in base_ans:
@@ -1163,8 +1174,8 @@ def _build_repro_cfg(src_cfg, answer, cea_summary, host_dec, scens_list, *, publ
     meta_keys = (
         "schema_version", "pipeline", "final_state", "verdict", "study_verdict", "committed_digest",
         "post_export_bundle_digest", "claim_tiers", "holdout_metrics", "holdout_looks", "recommendation",
-        "next_evidence", "decisions", "scope_declarations", "blocking_violations", "open_pivotal_count",
-        "host_numbers", "trial_confrontation",
+        "policy_recommendation", "next_evidence", "decisions", "scope_declarations", "blocking_violations",
+        "open_pivotal_count", "host_numbers", "trial_confrontation",
     )
     return {
         "schema_version": 2, "published": published, "is_deep": is_deep,

@@ -1725,7 +1725,8 @@ def test_m3b_challenger_holdout_e2e_and_boundary_probes(tmp_path: Path) -> None:
     )
     r2 = evaluate_sealed_holdout_and_scenarios(app_dir, vault_dir, ledger_p, ho_cfg_rep)
     assert r2.holdout_looks == 1 and r2.cached_receipt is True
-    assert r2.decision.claim_tiers["c_cea"] == ClaimTier.EXPLORATORY
+    # Sealed trial tr_sealed is empirically contradicted -> caps affected policy claim to WITHHELD!
+    assert r2.decision.claim_tiers["c_cea"] == ClaimTier.WITHHELD
 
     # Tampering heldout_trial.csv on replay triggers HOLDOUT_EXPOSURE_BREACH
     t_csv.write_text(t_csv.read_text(encoding="utf-8").replace("0.22", "0.23"), encoding="utf-8")
@@ -2450,3 +2451,315 @@ def test_m3b_opus56_audit_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         trial_specs=(TrialSpec("t_z", "e_rr", 0.80, 0.75, 0.85, "10.1/z", is_heldout=False, unit="ratio"),),
     )
     assert vz and all("z=" not in v.detail for v in vz)
+
+
+def test_m31_unblock_verdict_horizon_stage1_and_ood_scoring(tmp_path: Path) -> None:
+    """M3.1 regressions: Stage-1 multi-URL & origin-frozen driver, Stage-2b horizon+repro parity, 1A/1B verdict calibration, OOD scoring."""
+    import yaml as _yaml
+    from v3.decide import DEFAULT_REQUIRED_INVARIANTS, ExperimentEvidence, decide
+    from v3.host_cleanroom import compute_bundle_digest
+    from v3.host_confront import derive_cea_caps, sweep_fixed_assumptions
+    from v3.host_data import HostData
+    from v3.host_ledger import merge_critic_closure
+    from v3.host_runner import evaluate_sealed_holdout_and_scenarios
+    from v3.host_scoring import score_predictions
+    from v3.schema import ClosureEvent, ManifestV2, ReviewFinding, ReviewLedger, SchemaError, TrialSpec
+    from v3.v5_dmb_export import export_v5_to_dmb
+    from v3.v5_stage1 import _load_and_scrub_drivers
+
+    # 1. Stage-1: origin-frozen driver may carry target-named historical column (rows after holdout_origin scrubbed);
+    #    realized_exogenous future driver with target-named column is still rejected.
+    drv_dir = tmp_path / "drivers"
+    drv_dir.mkdir()
+    (drv_dir / "subband.csv").write_text("period,rate\n2018,1.0\n2019,2.0\n2022,9.9\n", encoding="utf-8")
+    scrubbed_frozen = _load_and_scrub_drivers(drv_dir, ("int", 2020), "frozen_at_origin", None, targets=("rate",))
+    assert list(scrubbed_frozen["subband"]["period"]) == [2018, 2019]
+    with pytest.raises(SchemaError, match="target column"):
+        _load_and_scrub_drivers(drv_dir, ("int", 2020), "realized_exogenous", None, targets=("rate",))
+
+    # 2. 1A middle ground + Round-1 -> Round-2 closure carry-forward + contradicted trial -> WITHHELD
+    inv_ok = {c: CheckState.PASS for c in DEFAULT_REQUIRED_INVARIANTS}
+    f_mod = ReviewFinding("F_MOD", "c", "openai", "d0", "e", "chk", "pivotal_direction", ("c_pol",), "bug", "fix", "model")
+    f_ext = ReviewFinding("F_EXT", "c", "openai", "d0", "e", "chk", "pivotal_direction", ("c_pol",), "ext", "data", "external_evidence")
+    # Unfixed model bug -> WITHHELD
+    d_bug = decide(
+        PolicyThresholds(),
+        ExperimentEvidence(("c_pol",), ("c_pol",), "d0", True, required_invariants=(), invariant_states=inv_ok, has_cross_family_review=True),
+        (), review_ledger=ReviewLedger((f_mod,)),
+    )
+    assert d_bug.verdict == StudyVerdict.WITHHELD and d_bug.claim_tiers["c_pol"] == ClaimTier.WITHHELD
+    # External-evidence pivotal_direction -> EXPLORATORY (SCOPED)
+    d_ext = decide(
+        PolicyThresholds(),
+        ExperimentEvidence(("c_pol",), ("c_pol",), "d0", True, required_invariants=(), invariant_states=inv_ok, has_cross_family_review=True),
+        (), review_ledger=ReviewLedger((f_ext,)),
+    )
+    assert d_ext.verdict == StudyVerdict.SCOPED and d_ext.claim_tiers["c_pol"] == ClaimTier.EXPLORATORY
+    # Model finding explicitly closed as evidence_limited at current digest -> EXPLORATORY (SCOPED)
+    l_ev = ReviewLedger((f_mod,), (ClosureEvent("F_MOD", "c", "openai", "d1", "evidence_limited", "code fixed; data limited"),))
+    d_ev = decide(
+        PolicyThresholds(),
+        ExperimentEvidence(("c_pol",), ("c_pol",), "d1", True, required_invariants=(), invariant_states=inv_ok, has_cross_family_review=True),
+        (), review_ledger=l_ev,
+    )
+    assert d_ev.verdict == StudyVerdict.SCOPED and d_ev.claim_tiers["c_pol"] == ClaimTier.EXPLORATORY
+    # Round-2 closure prompt includes previously-resolved findings; merge_critic_closure never forges silent carry-forward
+    from v3.host_brief import compose_critic_closure_prompt
+    l_r1 = ReviewLedger(
+        (f_mod, f_ext),
+        (ClosureEvent("F_MOD", "c", "openai", "d1", "resolved", "fixed in R1"),),
+    )
+    cl_txt = compose_critic_closure_prompt(tmp_path, ("d1", "d2"), tmp_path / "s2a.json", (f_ext,), ("c_pol",), prior_resolved=(f_mod,))
+    assert "Previously resolved findings to re-verify" in cl_txt and "F_MOD" in cl_txt
+    l_r2_silent = merge_critic_closure(
+        {"closures": [{"finding_id": "F_EXT", "resolution": "evidence_limited", "evidence_note": "ext"}], "new_findings": []},
+        ledger_a=l_r1, committed_digest="d2", critic_family="openai",
+    )
+    assert [f.finding_id for f in l_r2_silent.open_findings("d2")] == ["F_MOD", "F_EXT"]
+    l_r2_conf = merge_critic_closure(
+        {"closures": [{"finding_id": "F_MOD", "resolution": "resolved", "evidence_note": "still fixed"}], "new_findings": []},
+        ledger_a=l_r1, committed_digest="d2", critic_family="openai",
+    )
+    assert [f.finding_id for f in l_r2_conf.open_findings("d2")] == ["F_EXT"]
+    assert [f.finding_id for f in l_r2_conf.open_findings("d_tampered")] == ["F_MOD", "F_EXT"]
+    # Contradicted external trial (retains valid affected claims + unions policy fallback on unknown ID) + incomparable heldout cap
+    tc_caps, _ = derive_cea_caps(
+        SimpleNamespace(claim_ids=("c_fit", "c_pol"), policy_claim_ids=("c_pol",), claim_tier_caps={}),
+        {"trial_confrontation": {"n_contradicted": 1, "trials": [
+            {"trial_id": "t1", "status": "contradicted", "sign_inverted": False, "affected_claims": ["c_fit", "c_unknown"]},
+            {"trial_id": "t2", "is_heldout": True, "status": "incomparable", "affected_claims": ["c_fit"]},
+        ]}},
+    )
+    assert tc_caps == {"c_fit": ClaimTier.WITHHELD, "c_pol": ClaimTier.WITHHELD}
+    tc_inc, _ = derive_cea_caps(
+        SimpleNamespace(claim_ids=("c_fit", "c_pol"), policy_claim_ids=("c_pol",), claim_tier_caps={}),
+        {"trial_confrontation": {"n_incomparable": 1, "trials": [
+            {"trial_id": "t2", "is_heldout": True, "status": "incomparable", "affected_claims": ["c_pol"]},
+        ]}},
+    )
+    assert tc_inc == {"c_pol": ClaimTier.EXPLORATORY}
+
+    # 3. 1B middle ground: cost break-even crossing & dominated non-frontier arm flip do NOT set contrast_sign_flipped
+    man_1b = ManifestV2.from_dict({
+        "schema_version": 2, "engine": {"kind": "deterministic_ode", "discretization": "fixed_dt"},
+        "targets": [
+            {"target_id": "cases", "kind": "health_flow", "unit": "count", "aggregation": "sum", "health_direction": "burden"},
+            {"target_id": "net_cost", "kind": "cost_flow", "unit": "usd", "aggregation": "sum", "perspective": "payer"},
+        ],
+        "estimands": [
+            {"estimand_id": "cases_averted_front", "target_id": "cases", "scenario": "front_arm", "comparator": "baseline",
+             "reducer": "sum", "contrast": "difference", "direction": "burden", "period_start": 5, "period_end": 6},
+            {"estimand_id": "cases_averted_dom", "target_id": "cases", "scenario": "dom_arm", "comparator": "baseline",
+             "reducer": "sum", "contrast": "difference", "direction": "burden", "period_start": 5, "period_end": 6},
+            {"estimand_id": "net_cost_front", "target_id": "net_cost", "scenario": "front_arm", "comparator": "baseline",
+             "reducer": "sum", "contrast": "difference", "period_start": 5, "period_end": 6},
+        ],
+        "parameters": [
+            {"name": "beta", "role": "calibrated", "lower": 0.5, "upper": 1.5},
+            {"name": "cost_knob", "role": "fixed_assumption", "lower": -1.0, "upper": 1.0, "value": 0.5, "evidence_ref": "assumption"},
+            {"name": "dom_stress", "role": "fixed_assumption", "lower": 0.0, "upper": 1.0, "value": 0.0, "evidence_ref": "assumption"},
+        ],
+        "active_hypotheses": [{"id": "h1", "weight": 1.0, "posterior_path": "model/post_h1.npz"}],
+    })
+
+    class _MixProxy:
+        def forecast_batch(self, draws_df, sliced, *, origin, horizon, scenarios, seeds=(0,), overrides=None):
+            rows = []
+            for i, row in draws_df.reset_index(drop=True).iterrows():
+                ck, ds = float(row["cost_knob"]), float(row["dom_stress"])
+                for sc in scenarios:
+                    for p in range(int(origin) + 1, int(origin) + int(horizon) + 1):
+                        if sc == "baseline":
+                            cases, cost = 100.0, 50.0
+                        elif sc == "front_arm":
+                            cases, cost = 60.0, 50.0 + 10.0 * ck  # cost crosses $0 break-even; health always +40 averted
+                        else:
+                            cases, cost = 95.0 + 15.0 * ds, 120.0  # dominated arm flips health sign under dom_stress=1
+                        rows.append({"draw_id": i, "scenario": sc, "period": p, "stratum": "all", "cases": cases, "net_cost": cost})
+            return pd.DataFrame(rows)
+
+    fa_1b = sweep_fixed_assumptions(
+        _MixProxy(), man_1b, pd.DataFrame({"beta": [1.0, 1.1], "cost_knob": [0.5, 0.5], "dom_stress": [0.0, 0.0]}),
+        HostData(pd.DataFrame({"period": [1]})), origin=4, horizon=2,
+        baseline_scenario="baseline", scenarios=("baseline", "front_arm", "dom_arm"),
+    )
+    by_n = {a["name"]: a for a in fa_1b["assumptions"]}
+    assert by_n["cost_knob"]["contrast_sign_flipped"] is False
+    assert by_n["dom_stress"]["contrast_sign_flipped"] is False
+
+    # 4. OOD rolling WAPE cap is persistence-relative (>0.75 but beating persistence passes), and all-zero holdout target stays finite
+    import math as _math
+    obs_ood = pd.DataFrame({"period": [2020, 2021, 2022, 2023], "y_pos": [100.0, 10.0, 200.0, 5.0], "y_zero": [0.0, 0.0, 0.0, 0.0]})
+    orig_ood = pd.DataFrame({"period": [2019], "y_pos": [10.0], "y_zero": [0.0]})
+    pred_ood = pd.DataFrame([
+        {"draw_id": d, "period": p, "y_pos": v + 0.5 * d, "y_zero": 0.0 if d < 2 else 0.2 * d}
+        for d in range(8)
+        for p, v in ((2020, 18.0), (2021, 8.0), (2022, 28.0), (2023, 3.0))
+    ])
+    rep_ood = score_predictions(
+        pred_ood, obs_ood, split="rolling", target_cols=("y_pos", "y_zero"),
+        policy=PolicyThresholds(), independent_oos=True, origin_obs_df=orig_ood, origin=2019,
+    )
+    assert rep_ood.equal_group_wape is not None and _math.isfinite(rep_ood.equal_group_wape)
+    assert rep_ood.equal_group_wape > 0.75
+    assert rep_ood.to_dict()["scaled_crps_nonfinite"] is False
+    assert not any(v.code == FailureCode.OOS_ROLLING_FIT_RESTRICT and v.subject == "rolling:wape" for v in rep_ood.violations)
+    # Worse than persistence still triggers OOS_ROLLING_FIT_RESTRICT
+    pred_bad = pd.DataFrame([
+        {"draw_id": d, "period": p, "y_pos": 2.0 + 0.1 * d, "y_zero": 0.0 if d < 2 else 0.2 * d}
+        for d in range(8) for p in (2020, 2021, 2022, 2023)
+    ])
+    rep_bad = score_predictions(
+        pred_bad, obs_ood, split="rolling", target_cols=("y_pos", "y_zero"),
+        policy=PolicyThresholds(), independent_oos=True, origin_obs_df=orig_ood, origin=2019,
+    )
+    assert any(v.code == FailureCode.OOS_ROLLING_FIT_RESTRICT and v.subject == "rolling:wape" for v in rep_bad.violations)
+
+    # 5. Stage-2b holdout + DMB export auto-extends holdout_horizon via estimand_horizon + emits policy_recommendation & post_hoc_achievability_status
+    app_h = tmp_path / "app_ext_hor"
+    vault_h = tmp_path / "vault_ext_hor"
+    vault_h.mkdir()
+    obs_tr_h, _, obs_ho_h = _build_valid_bundle(app_h, use_netcdf=False)
+    obs_ho_h.to_csv(vault_h / "holdout.csv", index=False)
+    t_csv_h = vault_h / "heldout_trial.csv"
+    t_csv_h.write_text(
+        "trial_id,estimand_id,observed_point,observed_ci_low,observed_ci_high,source_ref,unit,period_start,period_end\n"
+        "tr_ext,est_far,0.005,-0.01,0.02,10.1/ext,ratio,9,10\n",
+        encoding="utf-8",
+    )
+    man_h = _yaml.safe_load((app_h / "output" / "manifest.yaml").read_text(encoding="utf-8"))
+    man_h["estimands"] = [{
+        "estimand_id": "est_far", "target_id": "deaths", "scenario": "arm_a", "comparator": "baseline",
+        "reducer": "sum", "contrast": "relative_reduction", "unit": "ratio", "period_start": 9, "period_end": 10,
+    }]
+    man_h["trials"] = [{"trial_id": "tr_ext", "estimand_id": "est_far", "is_heldout": True, "unit": "ratio", "period_start": 9, "period_end": 10, "affected_claims": ["c_pol"]}]
+    (app_h / "output" / "manifest.yaml").write_text(_yaml.safe_dump(man_h, sort_keys=False), encoding="utf-8")
+    dig_h = compute_bundle_digest(app_h)
+    ho_r = evaluate_sealed_holdout_and_scenarios(
+        app_h, vault_h, tmp_path / "ho_led.json",
+        HoldoutEvalConfig(
+            origin=4, horizon=3, scenarios=("baseline", "arm_a"), baseline_scenario="baseline",
+            obs_train_df=obs_tr_h, holdout_csv_path=vault_h / "holdout.csv", heldout_trial_csv=t_csv_h,
+            trial_specs=(TrialSpec("tr_ext", "est_far", is_heldout=True, unit="ratio", period_start=9, period_end=10, affected_claims=("c_pol",)),),
+            claim_ids=("c_pol",), policy_claim_ids=("c_pol",), has_cross_family_review=True,
+            expected_digest=dig_h, timeout_s=60, max_eval_draws=4,
+        ),
+    )
+    assert ho_r.cea_summary["estimands"][0]["status"] == "produced"
+    assert ho_r.decision.verdict == StudyVerdict.WITHHELD
+    assert ho_r.cea_summary["trial_confrontation"]["trials"][0]["post_hoc_achievability_status"] == "structurally_unachievable"
+    st_h = tmp_path / "st_ext_hor"
+    st_h.mkdir()
+    (app_h / "output" / "host_decision.json").write_text(
+        json.dumps({"schema_version": 2, "committed_digest": dig_h, "final_state": "PUBLISHED", **ho_r.to_dict()["decision"]}),
+        encoding="utf-8",
+    )
+    (app_h / "output" / "host_numbers.json").write_text(json.dumps({"R:meta:committed_digest": dig_h}), encoding="utf-8")
+    (app_h / "data_collected").mkdir(exist_ok=True)
+    obs_tr_h.to_csv(app_h / "data_collected" / "observations.csv", index=False)
+    export_v5_to_dmb(app_h, st_h, workflow_receipt={"final_state": "PUBLISHED", "decision": ho_r.to_dict()["decision"], "holdout_receipt": ho_r.to_dict()}, spec_config={"origin": 4, "horizon": 3, "holdout_origin": 4, "holdout_horizon": 3, "baseline_scenario": "baseline", "scenarios": ["baseline", "arm_a"]})
+    ans_h = json.loads((app_h / "output" / "answer.json").read_text(encoding="utf-8"))
+    rcfg_h = json.loads((app_h / "model" / "_dmb_repro" / "repro_config.json").read_text(encoding="utf-8"))
+    assert rcfg_h["holdout_horizon"] == 6  # auto-extended from 3 to cover period_end=10 from origin=4!
+    assert "withheld" in str(ans_h.get("policy_recommendation") or "").lower()
+    assert ans_h["trial_confrontation"]["trials"][0]["post_hoc_achievability_status"] == "structurally_unachievable"
+    assert "post_hoc_achievability" not in ans_h["trial_confrontation"]["trials"][0]
+    assert all(v.get("observed") is None for v in ans_h.get("blocking_violations") or () if str(v.get("subject", "")).startswith("trial:"))
+
+
+def test_m31_audit_p0_p1_regressions_and_standalone_repro_parity(tmp_path: Path) -> None:
+    """Codex + Opus-5.6 audit regressions: mixed-unit zero error, frontier/CI guards, driver backdating, standalone repro parity."""
+    from v3.host_cleanroom import compute_bundle_digest
+    from v3.host_confront import _compare_trial, _contrast_sign_flipped, _has_definite_sign
+    from v3.host_runner import evaluate_sealed_holdout_and_scenarios
+    from v3.lib.v5_audit_helpers import scan_visible_for_holdout_leak
+    from v3.schema import SchemaError, TrialSpec
+
+    # 1. Mixed-unit all-zero target with huge error MUST NOT pass silently (cov95=0 -> inf -> TRAIN_FIT_FAIL)
+    man_mix = ManifestV2.from_dict({
+        "schema_version": 2, "engine": {"kind": "deterministic_ode", "discretization": "fixed_dt"},
+        "targets": [
+            {"target_id": "y_pos", "kind": "observable", "unit": "count", "aggregation": "sum"},
+            {"target_id": "y_zero", "kind": "observable", "unit": "rate", "aggregation": "mean"},
+        ],
+        "parameters": [{"name": "beta", "role": "calibrated", "lower": 0.5, "upper": 1.5}],
+        "active_hypotheses": [{"id": "h1", "weight": 1.0, "posterior_path": "model/p.npz"}],
+    })
+    obs_m = pd.DataFrame({"period": [2020, 2021], "y_pos": [100.0, 120.0], "y_zero": [0.0, 0.0]})
+    pred_m = pd.DataFrame([
+        {"draw_id": d, "period": p, "y_pos": y, "y_zero": 1e6 + d}
+        for d in range(6) for p, y in ((2020, 100.0), (2021, 120.0))
+    ])
+    rep_m = score_predictions(pred_m, obs_m, split="train", target_cols=("y_pos", "y_zero"), policy=PolicyThresholds(), manifest=man_mix)
+    assert any(v.code == FailureCode.TRAIN_FIT_FAIL for v in rep_m.violations)
+
+    # 2. Baseline-only frontier does not wildcard dominated arms; missing CI -> definite_sign False
+    assert _has_definite_sign((10.0, None, 20.0)) is False
+    assert _has_definite_sign((10.0, 2.0, 20.0)) is True
+    bc = {("e", "dom_arm", "e1"): (10.0, 5.0, 15.0)}
+    lc = {("e", "dom_arm", "e1"): (-5.0, -8.0, -2.0)}
+    assert _contrast_sign_flipped(bc, lc, bc, set(bc), set(), has_cea=True) is False
+    assert _contrast_sign_flipped(bc, lc, bc, set(bc), set(), has_cea=False) is True
+
+    # 3. Draws straddling narrow observed CI ([0, 2] vs [0.9, 1.1]) are consistent + within_posterior_support
+    tr = TrialSpec("tr_strad", "est_1", is_heldout=False, observed_point=1.0, observed_ci_low=0.9, observed_ci_high=1.1, source_ref="10.1/s", unit="ratio")
+    rec = {"observed_point": 1.0, "observed_ci_low": 0.9, "observed_ci_high": 1.1}
+    tv = _compare_trial(tr, rec, np.array([0.0, 2.0]))
+    assert tv == [] and rec["status"] == "consistent" and rec["post_hoc_achievability_status"] == "within_posterior_support"
+
+    # 4. Backdated holdout values smuggled into pre-origin frozen driver column are caught
+    ho_df = pd.DataFrame({"period": [2022, 2023], "cases": [74123.5, 89234.5]})
+    tr_df = pd.DataFrame({"period": [2018, 2019], "cases": [10111.0, 12222.0]})
+    smug_drv = {"sub": pd.DataFrame({"period": [2018, 2019], "cases": [74123.5, 89234.5]})}
+    with pytest.raises(SchemaError, match="holdout leak"):
+        scan_visible_for_holdout_leak(ho_df, tr_df, ("cases",), {}, smug_drv, ("int", 2020))
+
+    # 5. Non-withheld far-horizon bundle executes real standalone reproduce.py (no v3) with full parity!
+    app_p, vault_p, st_p = tmp_path / "app_par", tmp_path / "vault_par", tmp_path / "st_par"
+    vault_p.mkdir()
+    st_p.mkdir()
+    obs_tr, _, obs_ho = _build_valid_bundle(app_p, use_netcdf=False)
+    obs_ho.to_csv(vault_p / "holdout.csv", index=False)
+    man_p = yaml.safe_load((app_p / "output" / "manifest.yaml").read_text(encoding="utf-8"))
+    man_p["estimands"] = [{
+        "estimand_id": "est_far_pub", "target_id": "deaths", "scenario": "arm_a", "comparator": "baseline",
+        "reducer": "sum", "contrast": "difference", "direction": "burden", "unit": "count", "period_start": 9, "period_end": 10,
+    }]
+    (app_p / "output" / "manifest.yaml").write_text(yaml.safe_dump(man_p, sort_keys=False), encoding="utf-8")
+    dig_p = compute_bundle_digest(app_p)
+    ho_p = evaluate_sealed_holdout_and_scenarios(
+        app_p, vault_p, tmp_path / "ho_par_led.json",
+        HoldoutEvalConfig(
+            origin=4, horizon=3, scenarios=("baseline", "arm_a"), baseline_scenario="baseline",
+            obs_train_df=obs_tr, holdout_csv_path=vault_p / "holdout.csv",
+            claim_ids=("c_pol",), policy_claim_ids=("c_pol",), has_cross_family_review=True,
+            expected_digest=dig_p, timeout_s=60, max_eval_draws=4,
+        ),
+    )
+    assert ho_p.decision.verdict != StudyVerdict.WITHHELD
+    assert ho_p.cea_summary["estimands"][0]["status"] == "produced"
+    (app_p / "output" / "host_decision.json").write_text(
+        json.dumps({"schema_version": 2, "committed_digest": dig_p, "final_state": "PUBLISHED", **ho_p.to_dict()["decision"]}),
+        encoding="utf-8",
+    )
+    (app_p / "output" / "host_numbers.json").write_text(json.dumps({"R:meta:committed_digest": dig_p}), encoding="utf-8")
+    (app_p / "data_collected").mkdir(exist_ok=True)
+    obs_tr.to_csv(app_p / "data_collected" / "observations.csv", index=False)
+    export_v5_to_dmb(
+        app_p, st_p,
+        workflow_receipt={"final_state": "PUBLISHED", "decision": ho_p.to_dict()["decision"], "holdout_receipt": ho_p.to_dict()},
+        spec_config={
+            "origin": 4, "horizon": 3, "holdout_origin": None, "holdout_horizon": 3,
+            "baseline_scenario": "baseline", "scenarios": ["baseline", "arm_a"], "max_eval_draws": 4,
+        },
+    )
+    ans_host = json.loads((app_p / "output" / "answer.json").read_text(encoding="utf-8"))
+    repro_out = tmp_path / "repro_out"
+    repro_out.mkdir()
+    ans_repro = _run_standalone_repro_no_v3(app_p / "model" / "reproduce.py", repro_out, app_p / "data_collected")
+    assert ans_repro["verdict"] == ans_host["verdict"]
+    assert ans_repro["policy_recommendation"] == ans_host["policy_recommendation"]
+    est_r = {e["estimand_id"]: e for e in ans_repro["estimands"]}
+    est_h = {e["estimand_id"]: e for e in ans_host["estimands"]}
+    assert est_r["est_far_pub"]["point"] == pytest.approx(est_h["est_far_pub"]["point"], rel=1e-9)
+    assert ans_repro["scenarios"]["arm_a"]["deaths"]["point"] == pytest.approx(ans_host["scenarios"]["arm_a"]["deaths"]["point"], rel=1e-9)

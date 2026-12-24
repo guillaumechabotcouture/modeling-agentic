@@ -178,18 +178,13 @@ def validate_source_file_bindings(
     base_dir: Path | None = None,
     require_bindings: bool = False,
 ) -> None:
-    """Validate source `file` bindings, reject conflicting URLs per file, and require coverage when enabled."""
-    url_by_file: dict[str, str] = {}
+    """Validate source `file` bindings (allowing multiple merged URLs per file) and require coverage when enabled."""
     bound: set[str] = set()
     for idx, item in enumerate(entries):
         if item.get("file") is None:
             continue
         f = validate_source_file_path(item["file"], valid_files, base_dir=base_dir, ctx=f"sources.json entry[{idx}].file")
         bound.add(f)
-        if isinstance((u := item.get("url")), str) and (u_s := u.strip()):
-            if (prev := url_by_file.get(f)) is not None and prev != u_s:
-                raise SchemaError(f"Conflicting URLs for file {f!r}: {prev!r} vs {u_s!r}")
-            url_by_file[f] = u_s
     if require_bindings and valid_files:
         missing = sorted({p for p in valid_files if p == "observations.csv" or p.startswith("drivers/")} - bound)
         if missing:
@@ -403,11 +398,21 @@ def _scan_driver_holdout_leak(
     targets, hold_vals, period_ints, holdout_origin_cmp = leak_ctx
     non_key_cols = [c for c in ddf.columns if c not in _KEY_COLS]
     if hold_vals:
+        t_set = set(targets)
         for dcol in non_key_cols:
             if not pd.api.types.is_numeric_dtype(ddf[dcol]):
                 txt_vals = [str(v) for v in ddf[dcol].dropna().tolist() if _try_parse_cell_float(v) is None]
                 if txt_vals:
                     _scan_text_for_holdout_vals(f"drivers/{drv_name}.csv:{dcol}", "\n".join(txt_vals), hold_vals)
+            elif dcol in t_set:
+                hits = {
+                    hit for raw_v in ddf[dcol].tolist()
+                    if (dv := _try_parse_cell_float(raw_v)) is not None and (hit := _match_holdout_val(dv, hold_vals)) is not None
+                }
+                if len(hits) >= 2:
+                    raise SchemaError(
+                        f"Stage-1 holdout leak detected in driver {drv_name!r}: column {dcol!r} matches {len(hits)} distinctive sealed holdout values"
+                    )
     has_d_s = "stratum" in ddf.columns
     aligned_by_series: dict[str, list[tuple[Mapping[str, Any], dict[str, float]]]] = {}
     for raw_p, row in zip(ddf["period"].tolist(), ddf.to_dict("records")):
@@ -1548,9 +1553,17 @@ def merge_target_acc(
     all_k.update(acc[0])
     for dst, idx in ((all_cov, 3), (all_crps, 4), (all_sr, 5), (all_fit, 7)):
         dst.extend(acc[idx])
-    for src_k, dst_l in (("wape", wapes), ("scaled_crps", sc_crps)):
-        if t_sum[src_k] is not None:
-            dst_l.append(float(t_sum[src_k]))
+    # Skip undefined 0/0 relative ratios on all-zero observed splits only when finite AND covered/near-zero.
+    cov95 = t_sum.get("coverage_95")
+    zero_obs_ok = (
+        float(acc[2]) <= 0.0
+        and (t_sum.get("mean_crps") is None or math.isfinite(float(t_sum["mean_crps"])))
+        and (float(acc[1]) <= 1e-9 or (cov95 is not None and float(cov95) >= 0.5))
+    )
+    if not zero_obs_ok:
+        for src_k, dst_l in (("wape", wapes), ("scaled_crps", sc_crps)):
+            if t_sum[src_k] is not None:
+                dst_l.append(float(t_sum[src_k]))
     return float(acc[1]), float(acc[2])
 
 

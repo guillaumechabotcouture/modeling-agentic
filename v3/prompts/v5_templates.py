@@ -64,9 +64,10 @@ Return ONLY a JSON object (no prose): `{"closures": [...], "new_findings": [...]
   `evidence_note` citing concrete repaired evidence.
 - `new_findings`: newly introduced `ReviewFinding` objects (same schema).
 
-Missing findings NEVER imply resolution. Prose or sensitivity runs never resolve an open
-identification/external-evidence limit: if it still blocks certification, mark
-`evidence_limited` (non-resolving), or emit an open `methodology_caveat` for directional use.
+Missing findings NEVER imply resolution; re-verify prior resolved findings (`resolved` only if
+unregressed, else `wont_fix`). Prose or sensitivity runs never resolve open limits: for
+`remediation=model`, use `evidence_limited` only after code repair (else `wont_fix`), or emit an
+open `methodology_caveat`.
 """
 
 V5_STAGE5_PUBLISH_PROMPT = """Write a concise scientific brief from locked host outputs.

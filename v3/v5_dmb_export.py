@@ -17,6 +17,7 @@ from typing import Mapping
 
 import yaml
 
+from v3.host_cea import estimand_horizon
 from v3.host_cleanroom import (
     compute_bundle_digest,
     load_ensemble_draws,
@@ -44,7 +45,7 @@ from v3.lib.dmb_format import (
     summarize_draws_quantiles,
 )
 from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, render_host_reproduce_source
-from v3.schema import SchemaError
+from v3.schema import ManifestV2, SchemaError
 
 __all__ = ["build_holdout_seal_audit", "build_next_evidence", "export_v5_to_dmb"]
 
@@ -383,6 +384,20 @@ def _append_m3b_report_sections(report_md, answer, sensitivity_json):
     return f"{report_md.rstrip()}\n\n" + "\n\n".join(secs) + "\n" if secs else report_md
 
 
+def _extend_repro_horizon(spec_doc, prop_doc, manifest_p):
+    """Extend holdout_horizon in spec_doc when manifest estimands span beyond the locked holdout window."""
+    if not manifest_p.is_file():
+        return spec_doc
+    src_m = {**_map(prop_doc), **spec_doc}
+    h_orig = src_m.get("holdout_origin") if src_m.get("holdout_origin") is not None else src_m.get("origin")
+    if h_orig is None:
+        return spec_doc
+    h_cur = int_or_none(src_m.get("holdout_horizon")) or int_or_none(src_m.get("horizon")) or 1
+    ppy = fin_or_none(src_m.get("periods_per_year")) or 1.0
+    est_h = estimand_horizon(ManifestV2.from_yaml_file(manifest_p), h_orig, periods_per_year=ppy)
+    return {**spec_doc, "holdout_horizon": int(est_h)} if est_h > h_cur else spec_doc
+
+
 def export_v5_to_dmb(app_dir, state_dir=None, *, workflow_receipt=None, spec_config=None):
     """Deterministically export host-verified v5 artifacts into the DMB Harbor verifier contract."""
     _refuse_symlink(app := Path(app_dir), "app_dir")
@@ -401,6 +416,8 @@ def export_v5_to_dmb(app_dir, state_dir=None, *, workflow_receipt=None, spec_con
     manifest_p = out_dir / "manifest.yaml"
     backfill_stage1_data_manifest(app, read_text_nofollow, write_text_atomic, published=published)
     vis_ctx = _load_visible_context(app, manifest_p, spec_doc, s2a_rcpt, published=published)
+    if published:
+        spec_doc = _extend_repro_horizon(spec_doc, vis_ctx.get("prop_doc"), manifest_p)
     repro_path = _write_reproduce_py(app, is_deep=is_deep)
     docs = assemble_dmb_export_bundle({
         **vis_ctx, "host_dec": host_dec, "final_state": final_state, "ho_rcpt": ho_rcpt,

@@ -397,6 +397,13 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
     return summary, (matched, abs_err, obs_abs, covs, crps_v, s_rows, pers_tot, fit_rows), viols
 
 
+def _rolling_wape_limit(policy, skill_pairs, persistence_wape, eff_wape, is_ind):
+    if not is_ind:
+        return policy.rolling_wape_max
+    pers_vals = [fp for _, _, p in (skill_pairs or (("", eff_wape, persistence_wape),)) if (fp := fin_float(p)) is not None]
+    return max(policy.rolling_wape_max, max(pers_vals)) if pers_vals else policy.rolling_wape_max
+
+
 def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
     independent_oos = bool(opts.pop("independent_oos", False))
     persistence_wape = opts.pop("persistence_wape", None)
@@ -414,11 +421,13 @@ def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
     if split == "train" and eff_wape is not None and (has_nonfin or eff_wape > policy.train_wape_max):
         msg = f"train WAPE {eff_wape:.4f} > {policy.train_wape_max}"
         viols.append(fail_v(FailureCode.TRAIN_FIT_FAIL, "train:wape", msg, fin_float(eff_wape), policy.train_wape_max))
-    if split == "rolling" and eff_wape is not None and (has_nonfin or eff_wape > policy.rolling_wape_max):
+    if split == "rolling" and eff_wape is not None:
         is_ind = independent_oos and not has_nonfin
-        code = FailureCode.OOS_ROLLING_FIT_RESTRICT if is_ind else FailureCode.ROLLING_FIT_FAIL
-        msg = f"{'independent OOS ' if is_ind else ''}rolling WAPE {eff_wape:.4f} > {policy.rolling_wape_max}"
-        viols.append(fail_v(code, "rolling:wape", msg, fin_float(eff_wape), policy.rolling_wape_max))
+        eff_lim = _rolling_wape_limit(policy, skill_pairs, persistence_wape, eff_wape, is_ind)
+        if has_nonfin or eff_wape > eff_lim:
+            code = FailureCode.OOS_ROLLING_FIT_RESTRICT if is_ind else FailureCode.ROLLING_FIT_FAIL
+            msg = f"{'independent OOS ' if is_ind else ''}rolling WAPE {eff_wape:.4f} > {eff_lim:.4g}"
+            viols.append(fail_v(code, "rolling:wape", msg, fin_float(eff_wape), eff_lim))
     pairs = skill_pairs if skill_pairs is not None else (("", eff_wape, persistence_wape),)
     viols.extend(_persistence_skill_viol(split, pairs, policy, independent_oos=independent_oos))
     viols.extend(holdout_coverage_viol(split, coverage_95, n_rows, policy, n_periods=n_periods))
@@ -470,9 +479,9 @@ def _build_by_source_type(target_cols, per_t, cov_by_col, t_meta):
     return {
         st: {
             "n_targets": len(cols),
-            "equal_group_wape": _opt_mean([per_t[c]["wape"] for c in cols if per_t[c]["wape"] is not None]),
+            "equal_group_wape": _opt_mean([w for c in cols if (w := fin_float(per_t[c]["wape"])) is not None]),
             "coverage_95": _opt_mean([v for c in cols for v in cov_by_col[c]]),
-            "equal_group_scaled_crps": _opt_mean([per_t[c]["scaled_crps"] for c in cols if per_t[c]["scaled_crps"] is not None]),
+            "equal_group_scaled_crps": _opt_mean([s for c in cols if (s := fin_float(per_t[c]["scaled_crps"])) is not None]),
         }
         for st in ("measured", "modelled")
         if (cols := [c for c in target_cols if (t := t_meta.get(c)) is not None and t.source_type == st])

@@ -210,18 +210,25 @@ def _apply_cap_map(
             reasons.append(f"{prefix}: {cid}<={cap.value}")
 
 
+def _pivotal_direction_tier(finding: ReviewFinding, closures: Mapping[str, str]) -> ClaimTier:
+    is_unfixed_model_bug = finding.remediation == "model" and closures.get(finding.finding_id) != "evidence_limited"
+    return ClaimTier.WITHHELD if is_unfixed_model_bug else ClaimTier.EXPLORATORY
+
+
 def _apply_claim_downgrades(
     claim_tiers: dict[str, ClaimTier],
     evidence: ExperimentEvidence,
     open_findings: Sequence[ReviewFinding],
     restrict_violations: Sequence[Violation],
+    active_closures: Mapping[str, str] | None = None,
 ) -> list[str]:
     reasons: list[str] = []
     fallback = evidence.policy_claim_ids or tuple(claim_tiers)
+    closures = active_closures or {}
     for finding in open_findings:
         targets = finding.affected_claims or fallback
         if finding.impact == "pivotal_direction":
-            _downgrade_claims(claim_tiers, targets, ClaimTier.WITHHELD, fallback, reasons)
+            _downgrade_claims(claim_tiers, targets, _pivotal_direction_tier(finding, closures), fallback, reasons)
             reasons.append(f"open pivotal_direction finding {finding.finding_id} ({finding.check})")
         elif finding.impact == "pivotal_magnitude":
             _downgrade_claims(claim_tiers, targets, ClaimTier.DIRECTIONAL, fallback, reasons)
@@ -281,6 +288,12 @@ def _final_verdict(claim_tiers, reasons, open_pivotal, restrict_v):
     return StudyVerdict.SCOPED if (any_down or reasons or open_pivotal or restrict_v) else StudyVerdict.CERTIFIED
 
 
+def _active_closures(review_ledger: ReviewLedger | None, digest: str) -> dict[str, str]:
+    if review_ledger is None:
+        return {}
+    return {ev.finding_id: ev.resolution for ev in review_ledger.closures if ev.reviewed_artifact_digest == digest}
+
+
 def decide(
     policy: PolicyThresholds,
     evidence: ExperimentEvidence,
@@ -299,9 +312,10 @@ def decide(
     invalid_v, block_v, restrict_v = _partition_violations(_collect_active_violations(evidence, violations))
     blocking = invalid_v + block_v
     open_all = review_ledger.open_findings(evidence.current_artifact_digest) if review_ledger is not None else ()
+    active_closures = _active_closures(review_ledger, evidence.current_artifact_digest)
     open_pivotal = tuple(f for f in open_all if f.impact in ("pivotal_direction", "pivotal_magnitude"))
     claim_tiers: dict[str, ClaimTier] = {cid: ClaimTier.CERTIFIED for cid in all_claims}
-    reasons = _apply_claim_downgrades(claim_tiers, evidence, open_all, restrict_v)
+    reasons = _apply_claim_downgrades(claim_tiers, evidence, open_all, restrict_v, active_closures=active_closures)
 
     if invalid_v or block_v:
         verdict = StudyVerdict.INVALID if invalid_v else StudyVerdict.WITHHELD

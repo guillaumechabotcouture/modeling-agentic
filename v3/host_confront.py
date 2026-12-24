@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, ClaimTier, FailureCode, Violation, fail_v, fin_float, viol_to_dict
-from v3.host_cea import _q3, _run_estimand, _sf, summarize_scenarios
+from v3.host_cea import _q3, _run_estimand, _sf, estimand_horizon, summarize_scenarios
 from v3.host_data import pick_evenly_spaced_draws
 from v3.lib.v5_audit_helpers import filter_scenarios_after_origin, is_valid_evidence_ref
 from v3.schema import ManifestV2, SchemaError, TrialSpec
@@ -122,12 +122,15 @@ def _compare_trial(tr, rec, arr):
     se_o = max((o_hi - o_lo) / 3.919928, 1e-12)
     se_m = max((m_hi - m_lo) / 3.919928, float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0, 1e-12)
     z, inv = abs(m_pt - o_pt) / math.hypot(se_o, se_m), (o_pt * m_pt < 0.0 and not ov)
-    rec.update(zip(("status", "reason", *_TNULL[4:], "sign_inverted"), (
+    pha = float(np.mean((arr >= o_lo) & (arr <= o_hi)))
+    disjoint = float(np.max(arr)) < o_lo or float(np.min(arr)) > o_hi
+    ach_st = "structurally_unachievable" if (not ov and disjoint) else ("not_evaluated" if disjoint else "within_posterior_support")
+    rec.update(zip(("status", "reason", *_TNULL[4:], "sign_inverted", "post_hoc_achievability_status"), (
         "consistent" if ov else "contradicted", None if ov else ("sign_inverted" if inv else "ci_disjoint"),
-        m_pt, m_lo, m_hi, ov, z, float(np.mean((arr >= o_lo) & (arr <= o_hi))), inv,
+        m_pt, m_lo, m_hi, ov, z, pha, inv, ach_st,
     )))
     return [] if ov else [Violation(
-        FailureCode.OOS_ROLLING_FIT_RESTRICT, CheckState.FAIL, f"trial:{tr.trial_id}", z, 0.0, tuple(tr.affected_claims),
+        FailureCode.OOS_ROLLING_FIT_RESTRICT, CheckState.FAIL, f"trial:{tr.trial_id}", None, None, tuple(tr.affected_claims),
         f"trial {tr.trial_id} contradicted {tr.estimand_id}" + ("; sign_inverted" if inv else ""),
     )]
 
@@ -135,7 +138,8 @@ def _compare_trial(tr, rec, arr):
 def _eval_one_trial(tr, scen_df, est_map, t_map, baseline, trial_rows, is_holdout):
     rec = {
         **dict.fromkeys(_TNULL), "trial_id": tr.trial_id, "estimand_id": tr.estimand_id, "is_heldout": bool(tr.is_heldout),
-        "status": "incomparable", "reason": None, "sign_inverted": False, "affected_claims": list(tr.affected_claims),
+        "status": "incomparable", "reason": None, "sign_inverted": False,
+        "post_hoc_achievability_status": "not_evaluated", "affected_claims": list(tr.affected_claims),
         **({"endpoint": tr.endpoint} if tr.endpoint is not None else {}),
     }
     if tr.is_heldout and not is_holdout:
@@ -217,6 +221,39 @@ def _sweep_out(all_f, swept, recs, reason=None):
     return {**d, "failed": True, "reason": reason} if reason else d
 
 
+def _health_contrast_map(df_o, cea_o, manifest, base_sc):
+    h_tids = {t.target_id for t in manifest.targets if t.kind == "health_flow"}
+    decl_eids = {e.estimand_id for e in manifest.estimands}
+    cm = {}
+    for r in cea_o.get("estimands") or ():
+        if (
+            r.get("contrast") == "level" or r.get("status") != "produced"
+            or (pt := fin_float(r.get("point"))) is None or r.get("source_kind") == "cost_flow"
+        ):
+            continue
+        is_h = (
+            r.get("source_kind") == "health_flow" or r.get("target_id") in h_tids
+            or (r.get("source_kind") == "event_metric" and r.get("direction") in ("benefit", "burden"))
+        )
+        if is_h:
+            arm = next((s for s in (r.get("scenario"), r.get("comparator")) if s and s != base_sc), r.get("scenario"))
+            cm[("e", arm, r["estimand_id"])] = (pt, fin_float(r.get("ci_low")), fin_float(r.get("ci_high")))
+    if not df_o.empty:
+        # _default_contrast_rows emits only contrast_averted / contrast_pct_reduction for health targets.
+        cm.update({
+            ("c", r.scenario, r.target_id): (pt, fin_float(r.ci_low), fin_float(r.ci_high))
+            for r in df_o.itertuples(index=False)
+            if r.units_or_kind in ("contrast_averted", "contrast_pct_reduction")
+            and r.target_id not in decl_eids and (pt := fin_float(r.point)) is not None
+        })
+    return cm
+
+
+def _has_definite_sign(triple):
+    pt, lo_v, hi_v = triple
+    return pt is not None and pt != 0.0 and lo_v is not None and hi_v is not None and (lo_v * hi_v > 0.0)
+
+
 def _eval_sweep_block(bout, idx, n_sub, manifest, cfg_d):
     lo = idx * n_sub
     sub = bout[bout["draw_id"].between(lo, lo + n_sub - 1)].copy()
@@ -224,16 +261,10 @@ def _eval_sweep_block(bout, idx, n_sub, manifest, cfg_d):
         return False, False, [], {}
     sub["draw_id"] = dids
     df_o, cea_o, sv = summarize_scenarios(sub, manifest, **cfg_d)
-    cm = {
-        ("e", r["estimand_id"]): r["point"] for r in cea_o.get("estimands") or ()
-        if r.get("contrast") != "level" and r.get("status") == "produced" and r.get("point") is not None
-    }
-    if not df_o.empty:
-        cm.update({
-            ("c", r.scenario, r.target_id): pt for r in df_o.itertuples(index=False)
-            if r.units_or_kind.startswith("contrast_") and (pt := fin_float(r.point)) is not None
-        })
-    return (not sv), bool(cea_o.get("available")), list(cea_o.get("frontier_strategies") or ()), cm
+    return (
+        (not sv), bool(cea_o.get("available")), list(cea_o.get("frontier_strategies") or ()),
+        _health_contrast_map(df_o, cea_o, manifest, cfg_d["baseline_scenario"]),
+    )
 
 
 def _sweep_batch(sub, params, shid):
@@ -252,10 +283,21 @@ def _sweep_batch(sub, params, shid):
     return pd.concat(blocks, ignore_index=True), app
 
 
-def _sweep_recs(bout, n_sub, manifest, cfg_d, params, app):
+def _contrast_sign_flipped(bc, lc, hc, common, primary_scens, *, has_cea):
+    keys = [k for k in common if k[1] in primary_scens] if has_cea else list(common)
+    return any(
+        _has_definite_sign(bc[k]) and (bv := cm[k][0]) is not None and bc[k][0] * bv < 0.0
+        for cm in (lc, hc)
+        for k in keys
+    )
+
+
+def _sweep_recs(bout, n_sub, manifest, cfg_d, params, app, ref_frontier=None):
     pairs = [_eval_sweep_block(bout, j, n_sub, manifest, cfg_d) for j in range(1 + 2 * len(params))]
     b_ok, b_av, bf, bc = pairs[0]
-    need_c = bool(manifest.estimands) or any(t.kind == "health_flow" or t.health_direction is not None for t in manifest.targets)
+    has_cea = bool(b_av or ref_frontier is not None)
+    eff_fr = ref_frontier if ref_frontier is not None else (bf if b_av else ())
+    prim = {s for s in eff_fr if s != cfg_d["baseline_scenario"]}
     recs, fail_n = [], 0
     for i, p in enumerate(params):
         if not app[i]:
@@ -264,14 +306,14 @@ def _sweep_recs(bout, n_sub, manifest, cfg_d, params, app):
         (lok, lav, lf, lc), (hok, hav, hf, hc) = pairs[1 + 2 * i], pairs[2 + 2 * i]
         common = set(bc) & set(lc) & set(hc)
         ok_av = (not b_av) or (lav and hav)
-        ok_c = (bool(common) if bc else (not need_c or b_av))
+        ok_c = bool(common) if bc else True
         if not (b_ok and lok and hok and ok_av and ok_c):
             fail_n += 1
             recs.append(_un_rec(p, "sweep_block_invalid", failed=True))
         else:
             recs.append(_un_rec(
                 p, frontier_flipped=bool(b_av and (lf != bf or hf != bf)),
-                contrast_sign_flipped=any(bc[k] * bv < 0.0 for cm in (lc, hc) for k in common if (bv := cm[k]) is not None),
+                contrast_sign_flipped=_contrast_sign_flipped(bc, lc, hc, common, prim, has_cea=has_cea),
                 nominal_frontier=bf, low_frontier=lf, high_frontier=hf,
             ))
     return recs, fail_n
@@ -310,7 +352,7 @@ def sweep_fixed_assumptions(
     )
     if not isinstance(bout, pd.DataFrame) or bout.empty or "draw_id" not in bout.columns:
         return _sweep_out(all_f, 0, [_un_rec(p, "invalid_sweep_output", failed=True) for p in params], "invalid_sweep_output")
-    recs, fail_n = _sweep_recs(bout, len(sub), manifest, cfg_d, params, app)
+    recs, fail_n = _sweep_recs(bout, len(sub), manifest, cfg_d, params, app, ref_frontier=g("nominal_frontier"))
     swept_n = sum(1 for r in recs if r.get("swept"))
     return _sweep_out(all_f, swept_n, recs, "sweep_block_failed" if fail_n else None)
 
@@ -340,12 +382,19 @@ def derive_cea_caps(cfg: Any, cea: Mapping[str, Any] | None) -> tuple[dict[str, 
         return caps, u_caps
     pol, reg = tuple(cfg.policy_claim_ids or cfg.claim_ids), set((*cfg.claim_ids, *cfg.policy_claim_ids))
     tc = cea.get("trial_confrontation") or {}
-    if inv := [r for r in (tc.get("trials") or ()) if r.get("sign_inverted")]:
-        for r in inv:
-            aff = tuple(r.get("affected_claims") or ())
-            _cap_put(caps, aff if (aff and reg.issuperset(aff)) else pol, ClaimTier.WITHHELD)
-    elif tc.get("sign_inverted_any"):
+    t_rows = tc.get("trials") or ()
+    def _aff_targets(r):
+        aff = tuple(r.get("affected_claims") or ())
+        valid = tuple(c for c in aff if c in reg)
+        return valid if (aff and len(valid) == len(aff)) else tuple(dict.fromkeys((*valid, *pol)))
+    if bad_trials := [r for r in t_rows if r.get("sign_inverted") or r.get("status") == "contradicted"]:
+        for r in bad_trials:
+            _cap_put(caps, _aff_targets(r), ClaimTier.WITHHELD)
+    elif tc.get("sign_inverted_any") or int(tc.get("n_contradicted") or 0) > 0:
         _cap_put(caps, [c for c in (tc.get("sign_inverted_claims") or pol) if c in reg], ClaimTier.WITHHELD)
+    for r in t_rows:
+        if r.get("is_heldout") and r.get("status") == "incomparable":
+            _cap_put(caps, _aff_targets(r), ClaimTier.EXPLORATORY)
     _cap_fa(u_caps, cea.get("fixed_assumption_sensitivity") or {}, pol)
     return caps, u_caps
 
@@ -391,18 +440,24 @@ def _run_trial_m3b(ctx, scen_df, trial_bundle, cea, sv):
         return [*tv, fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "sealed_holdout:trials", str(exc))]
 
 
-def run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle):
+def run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle, *, horizon=None):
     """Summarize holdout scenarios and run sealed trial confrontation + fixed-assumption sweep."""
     c = ctx.cfg
+    eval_hor = (
+        int(horizon)
+        if horizon is not None
+        else max(int(c.horizon), estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year))
+    )
     s_df, cea, sv = _sum_cfg(scen_df, ctx.manifest, c, tuple(dict.fromkeys((c.baseline_scenario, *c.scenarios))))
     tv = _run_trial_m3b(ctx, scen_df, trial_bundle, cea, sv)
     if _struct_err(cea, sv):
         return s_df, cea, [*sv, *tv]
     try:
         cea["fixed_assumption_sensitivity"] = sweep_fixed_assumptions(
-            proxy, ctx.manifest, draws, sliced, origin=c.origin, horizon=int(c.horizon),
+            proxy, ctx.manifest, draws, sliced, origin=c.origin, horizon=eval_hor,
             scenarios=c.scenarios, baseline_scenario=c.baseline_scenario,
             discount_rate=c.discount_rate, periods_per_year=c.periods_per_year,
+            nominal_frontier=list(cea.get("frontier_strategies") or ()) if cea.get("available") else None,
         )
     except Exception as exc:
         code = getattr(exc, "failure_code", None)
