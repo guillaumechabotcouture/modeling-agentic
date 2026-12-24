@@ -2763,3 +2763,114 @@ def test_m31_audit_p0_p1_regressions_and_standalone_repro_parity(tmp_path: Path)
     est_h = {e["estimand_id"]: e for e in ans_host["estimands"]}
     assert est_r["est_far_pub"]["point"] == pytest.approx(est_h["est_far_pub"]["point"], rel=1e-9)
     assert ans_repro["scenarios"]["arm_a"]["deaths"]["point"] == pytest.approx(ans_host["scenarios"]["arm_a"]["deaths"]["point"], rel=1e-9)
+
+
+def test_m32_probe_reuse_concurrency_and_isolation_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M3.2 speedups + Codex/Opus-5.6 audit regressions: 9-call reuse, config validation, per-lever isolation, serial=parallel."""
+    from v3 import host_runner as _hr
+    from v3.eval_protocol import ProbeConfig, run_multi_lever_probes
+    from v3.host_cleanroom import CleanroomPermissionError, _build_clean_env
+    from v3.host_data import HostData
+    from v3.host_runner import _probe_err_to_viol, evaluate_stage2a_bundle
+    from v3.schema import SchemaError
+
+    # 1. 3-lever probe reuse: 9 calls total (1 ref + 5 shared + 3 price2), catches per-lever price bug on L3
+    man3 = ManifestV2.from_dict({
+        "schema_version": 2, "engine": {"kind": "deterministic_ode", "discretization": "fixed_dt"},
+        "targets": [
+            {"target_id": "cases", "kind": "observable", "unit": "count", "aggregation": "sum"},
+            *[
+                t for lid in ("L1", "L2", "L3") for t in (
+                    {"target_id": f"{lid}_billed", "kind": "resource_flow", "lever_id": lid, "flow_role": "billed"},
+                    {"target_id": f"{lid}_cost", "kind": "cost_flow", "lever_id": lid, "perspective": "payer",
+                     "cost_basis": "gross_undiscounted"},
+                )
+            ],
+        ],
+        "parameters": [{"name": "beta", "role": "calibrated", "lower": 0.5, "upper": 1.5}],
+        "contract_levers": ["L1", "L2", "L3"],
+        "active_hypotheses": [{"id": "h1", "weight": 1.0, "posterior_path": "model/p.npz"}],
+    })
+
+    class _ThreeLeverModel:
+        def __init__(self, break_l3_price: bool = False, raise_l3_perm: bool = False, break_l2_price: bool = False):
+            self.calls = 0
+            self.break_l3_price = break_l3_price
+            self.raise_l3_perm = raise_l3_perm
+            self.break_l2_price = break_l2_price
+
+        def forecast_batch(self, draws, data, *, origin, horizon, scenarios, seeds, overrides=None):
+            self.calls += 1
+            ls = (overrides.lever_scale or {}) if overrides else {}
+            es = (overrides.effect_scale or {}) if overrides else {}
+            pm = (overrides.unit_price_mult or {}) if overrides else {}
+            if self.raise_l3_perm and pm.get("L3") == 2.0:
+                raise CleanroomPermissionError(FailureCode.HOLDOUT_EXPOSURE_BREACH, "cleanroom_blocked:open:forbidden_root")
+            rows = []
+            for did in range(len(draws)):
+                for sc in scenarios:
+                    for seed in seeds:
+                        for step in range(1, int(horizon) + 1):
+                            is_act = sc != "baseline"
+                            eff_sum = sum(0.1 * ls.get(l, 1.0) * es.get(l, 1.0) for l in ("L1", "L2", "L3")) if is_act else 0.0
+                            rec = {"scenario": sc, "draw_id": did, "seed": int(seed), "period": int(origin) + step,
+                                   "cases": 100.0 * (1.0 - eff_sum)}
+                            for i, lid in enumerate(("L1", "L2", "L3"), start=1):
+                                q = (10.0 * i * ls.get(lid, 1.0)) if is_act else 0.0
+                                bad_p = (self.break_l3_price and lid == "L3") or (self.break_l2_price and lid == "L2")
+                                mult = 1.0 if bad_p else pm.get(lid, 1.0)
+                                rec[f"{lid}_billed"] = q
+                                rec[f"{lid}_cost"] = q * (5.0 * i) * mult
+                            rows.append(rec)
+            return pd.DataFrame(rows)
+
+    cfgs3 = [
+        ProbeConfig(4, 2, "baseline", "arm_a", lid, 5.0 * i, lever_ids=("L1", "L2", "L3"))
+        for i, lid in enumerate(("L1", "L2", "L3"), start=1)
+    ]
+    draws3 = pd.DataFrame({"beta": [1.0, 1.1]})
+    hd3 = HostData(pd.DataFrame({"period": [1]}))
+    m_ok = _ThreeLeverModel(break_l3_price=False)
+    res_ok, v_ok = run_multi_lever_probes(m_ok, man3, draws3, hd3, cfgs3, PolicyThresholds(), max_workers=2)
+    assert m_ok.calls == 9
+    assert v_ok == [] and all(res_ok[l]["passed"] for l in ("L1", "L2", "L3"))
+
+    m_bad = _ThreeLeverModel(break_l3_price=True)
+    res_bad, v_bad = run_multi_lever_probes(m_bad, man3, draws3, hd3, cfgs3, PolicyThresholds(), max_workers=2)
+    assert m_bad.calls == 9
+    assert res_bad["L1"]["passed"] is True and res_bad["L2"]["passed"] is True and res_bad["L3"]["passed"] is False
+    assert any(v.code == FailureCode.PRICE_SCALING_INVARIANCE_FAIL and v.subject == "L3_cost" for v in v_bad)
+
+    # 2. Heterogeneous configs & duplicate lever_ids rejected cleanly with SchemaError
+    with pytest.raises(SchemaError, match="identical shared probe"):
+        run_multi_lever_probes(m_ok, man3, draws3, hd3, [cfgs3[0], ProbeConfig(9, 2, "baseline", "arm_a", "L2", 10.0, lever_ids=("L1", "L2", "L3"))])
+    with pytest.raises(SchemaError, match="unique lever_ids"):
+        run_multi_lever_probes(m_ok, man3, draws3, hd3, [cfgs3[0], cfgs3[0]])
+
+    # 3. L3 CleanroomPermissionError isolates to probe:L3 while preserving L1 pass & L2 real price failure!
+    m_iso = _ThreeLeverModel(break_l2_price=True, raise_l3_perm=True)
+    res_iso, v_iso = run_multi_lever_probes(
+        m_iso, man3, draws3, hd3, cfgs3, PolicyThresholds(), max_workers=2, error_mapper=_probe_err_to_viol,
+    )
+    assert res_iso["L1"]["passed"] is True and res_iso["L2"]["passed"] is False and res_iso["L3"]["passed"] is False
+    assert any(v.code == FailureCode.PRICE_SCALING_INVARIANCE_FAIL and v.subject == "L2_cost" for v in v_iso)
+    assert any(v.code == FailureCode.HOLDOUT_EXPOSURE_BREACH and v.subject == "probe:L3" for v in v_iso)
+
+    # 4. Cleanroom env bounds NUMBA_NUM_THREADS=1 and keeps NUMBA_CACHE_DIR per-call inside tmp_root
+    t_env = tmp_path / "env_iso"
+    env_d = _build_clean_env(t_env, t_env / "h", t_env / "w", t_env / "g.json", ())
+    assert env_d["NUMBA_NUM_THREADS"] == "1" and env_d["NUMBA_CACHE_DIR"] == str(t_env / "numba_cache")
+
+    # 5. Serial (max_workers=1) vs concurrent (max_workers>1) Stage-2a cleanroom execution emits identical receipts!
+    app_c = tmp_path / "app_conc"
+    obs_tr, obs_ro, _ = _build_valid_bundle(app_c, use_netcdf=False)
+    s2_cfg = Stage2aEvalConfig(
+        origin=4, horizon=3, baseline_scenario="baseline", active_scenario="arm_a",
+        obs_train_df=obs_tr, obs_rolling_df=obs_ro, probe_levers=(("L1", "unit_cost"),),
+        claim_ids=("c_pol",), policy_claim_ids=("c_pol",), timeout_s=60, max_ppc_draws=4,
+    )
+    rcpt_par = evaluate_stage2a_bundle(app_c, s2_cfg)
+    monkeypatch.setattr(_hr, "_cr_workers", lambda proxy, cap=4: 1)
+    rcpt_ser = evaluate_stage2a_bundle(app_c, s2_cfg)
+    assert rcpt_par.to_dict() == rcpt_ser.to_dict()
+    assert rcpt_par.decision.stage2a_unlock_allowed is True and rcpt_par.probe_summary["levers"]["L1"]["passed"] is True
