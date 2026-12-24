@@ -330,11 +330,15 @@ def test_zone_a_complexity_budgets_and_auto_tighten() -> None:
     assert ratchet["zone_a_new_file_ceilings"] == NEW_FILE_CEILINGS
     legacy: dict[str, dict[str, int]] = ratchet["zone_a_legacy_ratchet"]
     agg_budget: int = int(ratchet["zone_a_aggregate_ast"])
+    frozen_v4_budget: int = int(ratchet["frozen_v4_aggregate_ast"])
+    active_v5_budget: int = int(ratchet["active_v5_aggregate_ast"])
 
     regressions: list[str] = []
     tightenings: list[str] = []
     seen_zone_a: set[str] = set()
     agg_ast = 0
+    frozen_v4_ast = 0
+    active_v5_ast = 0
 
     for py_path in sorted(V3_ROOT.rglob("*.py")):
         rel = py_path.relative_to(REPO_ROOT).as_posix()
@@ -346,6 +350,7 @@ def test_zone_a_complexity_budgets_and_auto_tighten() -> None:
         agg_ast += actual["mod_ast"]
 
         if rel in legacy:
+            frozen_v4_ast += actual["mod_ast"]
             budgets = legacy[rel]
             for metric in TRACKED_FILE_METRICS:
                 act_v, bud_v = actual[metric], int(budgets[metric])
@@ -362,6 +367,7 @@ def test_zone_a_complexity_budgets_and_auto_tighten() -> None:
                     f"Remove from zone_a_legacy_ratchet in tests/architecture_ratchet.json"
                 )
         else:
+            active_v5_ast += actual["mod_ast"]
             for metric, ceiling in NEW_FILE_CEILINGS.items():
                 if actual[metric] > ceiling:
                     regressions.append(
@@ -371,13 +377,18 @@ def test_zone_a_complexity_budgets_and_auto_tighten() -> None:
     for stale in sorted(set(legacy) - seen_zone_a):
         tightenings.append(f"{stale}: file removed from Zone A; delete from zone_a_legacy_ratchet")
 
-    if agg_ast > agg_budget:
-        regressions.append(f"zone_a_aggregate_ast={agg_ast} > ratchet {agg_budget} (+{agg_ast - agg_budget})")
-    elif needs_auto_tighten(agg_ast, agg_budget):
-        tightenings.append(
-            f"zone_a_aggregate_ast dropped {agg_budget} -> {agg_ast} (-{agg_budget - agg_ast}); "
-            f"lower tests/architecture_ratchet.json"
-        )
+    for label, act_agg, bud_agg in (
+        ("zone_a_aggregate_ast", agg_ast, agg_budget),
+        ("frozen_v4_aggregate_ast", frozen_v4_ast, frozen_v4_budget),
+        ("active_v5_aggregate_ast", active_v5_ast, active_v5_budget),
+    ):
+        if act_agg > bud_agg:
+            regressions.append(f"{label}={act_agg} > ratchet {bud_agg} (+{act_agg - bud_agg})")
+        elif needs_auto_tighten(act_agg, bud_agg):
+            tightenings.append(
+                f"{label} dropped {bud_agg} -> {act_agg} (-{bud_agg - act_agg}); "
+                f"lower tests/architecture_ratchet.json"
+            )
 
     assert not regressions, "Zone-A complexity regressions:\n  - " + "\n  - ".join(regressions)
     assert not tightenings, "Zone-A ratchet auto-tighten required:\n  - " + "\n  - ".join(tightenings)
@@ -395,13 +406,14 @@ def test_architecture_ratchet_monotonic_against_git_head() -> None:
 
 def test_ratchet_monotonicity_self_checks() -> None:
     curr = _load_ratchet()
-    # 1. Aggregate AST inflation rejected unless explicitly approved
-    inflated = copy.deepcopy(curr)
-    inflated["ratchet_increase_approved"] = []
-    inflated["zone_a_aggregate_ast"] = int(curr["zone_a_aggregate_ast"]) + 100
-    assert check_ratchet_monotonicity(curr, inflated), "Expected monotonicity failure on inflated aggregate AST"
-    inflated["ratchet_increase_approved"] = ["zone_a_aggregate_ast"]
-    assert check_ratchet_monotonicity(curr, inflated) == []
+    # 1. Aggregate AST inflation rejected unless explicitly approved (total, frozen v4, active v5)
+    for agg_k in ("zone_a_aggregate_ast", "frozen_v4_aggregate_ast", "active_v5_aggregate_ast"):
+        inflated = copy.deepcopy(curr)
+        inflated["ratchet_increase_approved"] = []
+        inflated[agg_k] = int(curr[agg_k]) + 100
+        assert check_ratchet_monotonicity(curr, inflated), f"Expected monotonicity failure on inflated {agg_k}"
+        inflated["ratchet_increase_approved"] = [agg_k]
+        assert check_ratchet_monotonicity(curr, inflated) == []
 
     # 2. Smuggled cyclic edge inside existing SCC rejected
     bad_cyc = copy.deepcopy(curr)
