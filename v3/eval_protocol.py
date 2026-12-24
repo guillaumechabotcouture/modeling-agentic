@@ -6,6 +6,7 @@ numpy/scipy/pandas. Re-exports HostData for backwards compatibility.
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -15,7 +16,7 @@ from scipy import stats
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation, fail_v, fin_float
 from v3.host_data import HostData, check_finite_numeric_cols, merge_strict, validate_grid_structure
-from v3.schema import ManifestV2
+from v3.schema import ManifestV2, SchemaError
 
 __all__ = [
     "AgentModel",
@@ -23,6 +24,7 @@ __all__ = [
     "ProbeConfig",
     "ProbeOverrides",
     "make_batch_adapter",
+    "run_multi_lever_probes",
     "run_perturbation_probes",
 ]
 
@@ -35,6 +37,10 @@ _CONS = FailureCode.CONSERVATION_VIOLATION
 _SEED = FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL
 _TB = FailureCode.TREATED_BILLED_MISMATCH
 _PS = FailureCode.PRICE_SCALING_INVARIANCE_FAIL
+_ZC = FailureCode.ZERO_COVERAGE_INVARIANCE_FAIL
+_ZE = FailureCode.ZERO_EFFICACY_INVARIANCE_FAIL
+_DT = FailureCode.TIMESTEP_CONVERGENCE_FAIL
+_UNV = FailureCode.UNVERIFIED_REQUIRED_INVARIANT
 
 
 def _arr(df, col):
@@ -411,57 +417,131 @@ def _probe_call(call_active, ctx, seeds, tag, ovr=None):
     return df, _validate_frame(df, manifest, pol, tag, (cfg.active_scenario,), seeds, n_draws)
 
 
-def _run_seed_probes(call_active, ctx, df_act, seeds_a):
+def _lstat(n):
+    return {"passed": n == 0, "n_violations": n}
+
+
+def _run_probe_specs(call_active, ctx, specs, max_workers, err_fn=None):
+    def _one(key, *args):
+        try:
+            return _probe_call(call_active, ctx, *args)
+        except Exception as exc:
+            if err_fn is None:
+                raise
+            return None, [err_fn(key, exc)]
+
+    if max_workers <= 1 or len(specs) <= 1:
+        return {sp[0]: _one(*sp) for sp in specs}
+    with ThreadPoolExecutor(max_workers=min(int(max_workers), len(specs))) as pool:
+        return {k: f.result() for k, f in [(sp[0], pool.submit(_one, *sp)) for sp in specs]}
+
+
+def _frame_ok(pair):
+    return pair[0] is not None and not _has_schema_err(pair[1])
+
+
+def _eval_shared_results(res, ctx, df_base, df_act, seeds_a, seeds_b):
     manifest, cfg, pol, _ = ctx
-    seeds_b = tuple(s + 1001 for s in seeds_a)
-    df_rep, v_rep = _probe_call(call_active, ctx, seeds_a, "replay")
-    df_sb, v_sb = _probe_call(call_active, ctx, seeds_b, "alt_seed")
-    v_s = v_rep + v_sb
-    if not _has_schema_err(v_s):
-        v_s.extend(_check_seeds(df_act, df_rep, df_sb, manifest, pol, seeds_a, seeds_b))
-    return v_s
-
-
-def _run_dt_probe(call_active, ctx, df_act, seeds_a):
-    manifest, _, pol, _ = ctx
-    if manifest.engine.discretization in ("exact_ssa", "adaptive_ode"):
-        return []
-    df_dt2, v_dt = _probe_call(call_active, ctx, seeds_a, "dt_halving", ProbeOverrides(dt_scale=0.5))
-    if _has_schema_err(v_dt):
-        return v_dt
-    dt_z = pol.probe_mcse_z if manifest.engine.kind != "deterministic_ode" else None
-    return v_dt + _parity_check(
-        df_dt2, df_act, _epi_cols(manifest), FailureCode.TIMESTEP_CONVERGENCE_FAIL, pol, pol.dt_halving_rel_tol, dt_z,
+    epi_cols, eng = _epi_cols(manifest), manifest.engine
+    is_ode = eng.kind == "deterministic_ode"
+    r_rep, r_sb = res["replay"], res["alt_seed"]
+    viols = r_rep[1] + r_sb[1]
+    if _frame_ok(r_rep) and _frame_ok(r_sb):
+        viols.extend(_check_seeds(df_act, r_rep[0], r_sb[0], manifest, pol, seeds_a, seeds_b))
+    checks = (
+        ("zero_cov", df_base, _ZC, pol.probe_crn_rel_tol, is_ode or eng.crn_zero_coverage),
+        ("zero_eff", df_base, _ZE, pol.probe_crn_rel_tol, is_ode or eng.crn_in_place_efficacy),
+        ("dt_halving", df_act, _DT, pol.dt_halving_rel_tol, is_ode),
     )
+    for k, ref_df, code, tol, crn_ok in checks:
+        if k not in res:
+            continue
+        pair = res[k]
+        viols.extend(pair[1])
+        if _frame_ok(pair):
+            viols.extend(_parity_check(pair[0], ref_df, epi_cols, code, pol, tol, None if crn_ok else pol.probe_mcse_z))
+            if k == "zero_cov":
+                viols.extend(_check_lever_bounds(pair[0], None, manifest, cfg, pol, code, expect_zero=True))
+    return viols, res["zero_eff"]
 
 
-def _run_lever_and_dt(call_active, draws, ctx, df_base, df_act, seeds_a):
-    manifest, cfg, pol, _ = ctx
-    epi_cols, lids = _epi_cols(manifest), cfg.active_lever_ids()
-    _mz = lambda attr: None if (manifest.engine.kind == "deterministic_ode" or getattr(manifest.engine, attr)) else pol.probe_mcse_z
+def _eval_lever_specific(df_act, ze_pair, p2_pair, draws, ctx0, cfg):
+    manifest, _, pol, _ = ctx0
     viols = []
-    for ovr, code, exp_zero, tag, m_z in (
-        (
-            ProbeOverrides(lever_scale={lid: 0.0 for lid in lids}),
-            FailureCode.ZERO_COVERAGE_INVARIANCE_FAIL, True, "zero_cov", _mz("crn_zero_coverage"),
-        ),
-        (
-            ProbeOverrides(effect_scale={lid: 0.0 for lid in lids}),
-            FailureCode.ZERO_EFFICACY_INVARIANCE_FAIL, False, "zero_eff", _mz("crn_in_place_efficacy"),
-        ),
-    ):
-        df_z, v_z = _probe_call(call_active, ctx, seeds_a, tag, ovr)
-        viols.extend(v_z)
-        if not _has_schema_err(v_z):
-            viols.extend(_parity_check(df_z, df_base, epi_cols, code, pol, pol.probe_crn_rel_tol, m_z))
-            viols.extend(_check_lever_bounds(df_z, draws, manifest, cfg, pol, code, expect_zero=exp_zero))
-            if not exp_zero:
-                viols.extend(_check_billing_parity(df_z, draws, manifest, cfg, pol, "zero_eff"))
-    df_p2, v_p2 = _probe_call(call_active, ctx, seeds_a, "price2", ProbeOverrides(unit_price_mult={cfg.lever_id: 2.0}))
-    viols.extend(v_p2)
-    if not _has_schema_err(v_p2):
-        viols.extend(_check_price_probe(df_act, df_p2, draws, manifest, cfg, pol))
-    return viols + _run_dt_probe(call_active, ctx, df_act, seeds_a)
+    if _frame_ok(ze_pair):
+        viols.extend(_check_lever_bounds(ze_pair[0], draws, manifest, cfg, pol, _ZE, expect_zero=False))
+        viols.extend(_check_billing_parity(ze_pair[0], draws, manifest, cfg, pol, "zero_eff"))
+    viols.extend(p2_pair[1])
+    if _frame_ok(p2_pair):
+        viols.extend(_check_price_probe(df_act, p2_pair[0], draws, manifest, cfg, pol))
+    return viols
+
+
+def _build_probe_specs(manifest, lids, seeds_a, configs):
+    seeds_b = tuple(s + 1001 for s in seeds_a)
+    specs = [
+        ("replay", seeds_a, "replay", None), ("alt_seed", seeds_b, "alt_seed", None),
+        ("zero_cov", seeds_a, "zero_cov", ProbeOverrides(lever_scale=dict.fromkeys(lids, 0.0))),
+        ("zero_eff", seeds_a, "zero_eff", ProbeOverrides(effect_scale=dict.fromkeys(lids, 0.0))),
+    ]
+    if manifest.engine.discretization not in ("exact_ssa", "adaptive_ode"):
+        specs.append(("dt_halving", seeds_a, "dt_halving", ProbeOverrides(dt_scale=0.5)))
+    specs.extend((f"price2:{c.lever_id}", seeds_a, "price2", ProbeOverrides(unit_price_mult={c.lever_id: 2.0})) for c in configs)
+    return seeds_b, specs
+
+
+def _exec_multi_lever(model, manifest, draws, data, configs, pol, run_opts):
+    c0, n_draws = configs[0], len(draws)
+    sliced = data.slice_for_origin(c0.origin)
+    seeds_a = c0.seeds or tuple(range(101, 101 + manifest.engine.probe_replicates))
+    scen_pair = (c0.baseline_scenario, c0.active_scenario)
+
+    def _call(seeds, ovr=None, scenarios=(c0.active_scenario,)):
+        return model.forecast_batch(
+            draws, sliced, origin=c0.origin, horizon=c0.horizon, scenarios=scenarios, seeds=seeds, overrides=ovr,
+        )
+
+    df_ref = _call(seeds_a, scenarios=scen_pair)
+    v_ref = _validate_frame(df_ref, manifest, pol, "reference", scen_pair, seeds_a, n_draws)
+    if _has_schema_err(v_ref):
+        return {c.lever_id: _lstat(len(v_ref)) for c in configs}, v_ref
+    df_base, df_act = (df_ref.loc[df_ref["scenario"] == s].copy() for s in scen_pair)
+    ctx0 = (manifest, c0, pol, n_draws)
+    seeds_b, specs = _build_probe_specs(manifest, c0.active_lever_ids(), seeds_a, configs)
+    res = _run_probe_specs(_call, ctx0, specs, *run_opts)
+    sh_viols, ze_pair = _eval_shared_results(res, ctx0, df_base, df_act, seeds_a, seeds_b)
+    common_v, l_res, all_lv = [*v_ref, *sh_viols], {}, []
+    for c in configs:
+        lv = _eval_lever_specific(df_act, ze_pair, res[f"price2:{c.lever_id}"], draws, ctx0, c)
+        l_res[c.lever_id] = _lstat(len(common_v) + len(lv))
+        all_lv.extend(lv)
+    return l_res, [*common_v, *all_lv]
+
+
+def run_multi_lever_probes(
+    model: AgentModel,
+    manifest: ManifestV2,
+    draws: pd.DataFrame,
+    data: HostData,
+    configs: Sequence[ProbeConfig],
+    policy: PolicyThresholds | None = None,
+    **opts: Any,
+) -> tuple[dict[str, Any], list[Violation]]:
+    """Run shared baseline/seed/zero/dt probes once across compatible levers plus per-lever price probes."""
+    mw, err_fn = int(opts.pop("max_workers", 1)), opts.pop("error_mapper", None)
+    if opts:
+        raise TypeError(f"unexpected kwargs: {sorted(opts)}")
+    if not configs:
+        return {}, []
+    shared = {(c.origin, c.horizon, c.baseline_scenario, c.active_scenario, c.seeds, c.active_lever_ids()) for c in configs}
+    if len(shared) > 1 or len({c.lever_id for c in configs}) != len(configs):
+        raise SchemaError("run_multi_lever_probes requires unique lever_ids with identical shared probe configuration")
+    lids = configs[0].active_lever_ids()
+    miss = [lid for lid in lids if not _lever_targets(manifest.targets, lid, _COST | _RES)]
+    if not _epi_cols(manifest) or miss:
+        mv = Violation(_UNV, CheckState.UNVERIFIED, ",".join(miss or lids), detail="missing epi/lever targets")
+        return {c.lever_id: _lstat(1) for c in configs}, [mv]
+    return _exec_multi_lever(model, manifest, draws, data, configs, policy or PolicyThresholds(), (mw, err_fn))
 
 
 def run_perturbation_probes(
@@ -471,34 +551,8 @@ def run_perturbation_probes(
     data: HostData,
     config: ProbeConfig,
     policy: PolicyThresholds | None = None,
+    *,
+    max_workers: int = 1,
 ) -> list[Violation]:
     """Run <= 7 host perturbation probes on model.forecast_batch and return Violations."""
-    pol = policy if policy is not None else PolicyThresholds()
-    lids = config.active_lever_ids()
-    missing_lids = [lid for lid in lids if not _lever_targets(manifest.targets, lid, _COST | _RES)]
-    if not _epi_cols(manifest) or missing_lids:
-        return [
-            Violation(
-                FailureCode.UNVERIFIED_REQUIRED_INVARIANT,
-                CheckState.UNVERIFIED,
-                ",".join(missing_lids or lids),
-                detail=f"missing epi/lever targets for {missing_lids or list(lids)}",
-            )
-        ]
-    n_draws, sliced = len(draws), data.slice_for_origin(config.origin)
-    seeds_a = config.seeds or tuple(range(101, 101 + manifest.engine.probe_replicates))
-    scen_pair = (config.baseline_scenario, config.active_scenario)
-
-    def _call(seeds, ovr=None, scenarios=(config.active_scenario,)):
-        return model.forecast_batch(
-            draws, sliced, origin=config.origin, horizon=config.horizon, scenarios=scenarios, seeds=seeds, overrides=ovr,
-        )
-
-    df_ref = _call(seeds_a, scenarios=scen_pair)
-    viols = _validate_frame(df_ref, manifest, pol, "reference", scen_pair, seeds_a, n_draws)
-    if _has_schema_err(viols):
-        return viols
-    df_base = df_ref.loc[df_ref["scenario"] == config.baseline_scenario].copy()
-    df_act = df_ref.loc[df_ref["scenario"] == config.active_scenario].copy()
-    ctx = (manifest, config, pol, n_draws)
-    return viols + _run_seed_probes(_call, ctx, df_act, seeds_a) + _run_lever_and_dt(_call, draws, ctx, df_base, df_act, seeds_a)
+    return run_multi_lever_probes(model, manifest, draws, data, (config,), policy, max_workers=max_workers)[1]

@@ -7,6 +7,8 @@ recomputation on cache hits. Imports only Layer-0/1/2 modules. Zero domain liter
 from __future__ import annotations
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -15,7 +17,7 @@ import pandas as pd
 
 from v3.decide import DEFAULT_REQUIRED_INVARIANTS, ExperimentEvidence, StudyDecision, decide
 from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, Violation, fail_v, viol_to_dict
-from v3.eval_protocol import ProbeConfig, run_perturbation_probes
+from v3.eval_protocol import ProbeConfig, run_multi_lever_probes
 from v3.host_brief import run_preflight
 from v3.host_confront import derive_cea_caps, run_holdout_m3b, run_stage2a_preview_cea
 from v3.host_cleanroom import (
@@ -347,20 +349,46 @@ def _run_train_ppc(proxy, manifest, draws, hd, cfg, pol):
     return rep, list(rep.violations), not any(v.code in bad for v in rep.violations)
 
 
-def _run_probes(proxy, manifest, draws, sliced, cfg, pol):
+_REAL_CLEANROOM_PROXY = CleanroomForecastProxy
+
+
+def _avail_cpus():
+    try:
+        return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
+    except OSError:
+        return os.cpu_count() or 2
+
+
+def _cr_workers(proxy, cap=4):
+    return max(1, min(int(cap), _avail_cpus())) if type(proxy) is _REAL_CLEANROOM_PROXY else 1
+
+
+def _probe_err_to_viol(job_key, exc):
+    if not isinstance(exc, CleanroomError):
+        raise exc
+    tag = job_key.split(":", 1)[1] if job_key.startswith("price2:") else job_key
+    return fail_v(exc.failure_code, f"probe:{tag}", str(exc))
+
+
+def _run_probes(proxy, manifest, draws, sliced, cfg, pol, *, max_workers=1):
     if not cfg.active_scenario or not cfg.probe_levers:
         return dict(_NO_PROBES), [], False
-    p_draws, viols, l_res, ran_any = pick_evenly_spaced_draws(draws, 4), [], {}, False
+    p_draws = pick_evenly_spaced_draws(draws, 4)
     lids = tuple(dict.fromkeys(lid for lid, _ in cfg.probe_levers))
-    for lid, uc in cfg.probe_levers:
-        pcfg = ProbeConfig(cfg.origin, int(cfg.horizon), cfg.baseline_scenario, cfg.active_scenario, lid, uc, lever_ids=lids)
-        try:
-            lv, ran_any = run_perturbation_probes(proxy, manifest, p_draws, sliced, pcfg, pol), True
-        except CleanroomError as exc:
-            lv = [fail_v(exc.failure_code, f"probe:{lid}", str(exc))]
-        l_res[lid] = {"passed": not lv, "n_violations": len(lv)}
-        viols.extend(lv)
-    return {"ran": True, "levers": l_res}, viols, ran_any
+    if len(lids) != len(cfg.probe_levers):
+        return dict(_NO_PROBES), [_sf("probe:levers", "duplicate lever_id in probe_levers")], False
+    cfgs = [
+        ProbeConfig(cfg.origin, int(cfg.horizon), cfg.baseline_scenario, cfg.active_scenario, lid, uc, lever_ids=lids)
+        for lid, uc in cfg.probe_levers
+    ]
+    try:
+        l_res, viols = run_multi_lever_probes(
+            proxy, manifest, p_draws, sliced, cfgs, pol, max_workers=max_workers, error_mapper=_probe_err_to_viol,
+        )
+        return {"ran": True, "levers": l_res}, viols, True
+    except CleanroomError as exc:
+        l_res = {lid: {"passed": False, "n_violations": 1} for lid in lids}
+        return {"ran": True, "levers": l_res}, [fail_v(exc.failure_code, f"probe:{lids[0]}", str(exc))], False
 
 
 def _run_stage2a_cea_preview(proxy, manifest, draws, sliced, cfg):
@@ -393,6 +421,22 @@ def _prep_rolling_draws(app_root, manifest, draws, cfg, post_sum):
     return rd, (k, fold_audit_passed(manifest, post_sum, k), distinct, fm, ex)
 
 
+def _dispatch_stage2a_checks(proxy, r_proxy, manifest, draws, r_sub, data_pair, cfg_pol):
+    hd, sliced = data_pair
+    cfg, pol, f_meta = cfg_pol
+    w_top = _cr_workers(proxy, cap=3)
+    w_probe = max(1, min(4, _avail_cpus() - 2)) if w_top > 1 else 1
+    fns = (
+        lambda: _run_rolling(r_proxy, manifest, r_sub, sliced, cfg, pol, f_meta),
+        lambda: _run_train_ppc(proxy, manifest, draws, hd, cfg, pol),
+        lambda: _run_probes(proxy, manifest, draws, sliced, cfg, pol, max_workers=w_probe),
+    )
+    if w_top > 1:
+        with ThreadPoolExecutor(max_workers=w_top) as pool:
+            return tuple(f.result() for f in [pool.submit(fn) for fn in fns])
+    return tuple(fn() for fn in fns)
+
+
 def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
     proxy = _proxy(app_root, cfg.forbidden_roots, cfg.timeout_s)
     r_forb = (*cfg.forbidden_roots, *cfg.rolling_forbidden_roots, str((app_root / "data_collected").resolve()))
@@ -402,11 +446,12 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
     except Exception as exc:
         return None, {}, dict(_NO_PROBES), [_sf("stage2a:prep", exc)], (False, False, False)
     r_sub = pick_evenly_spaced_draws(r_draws, cfg.max_ppc_draws)
-    _, r_dict, vr, ran_r = _run_rolling(_proxy(app_root, r_forb, cfg.timeout_s), manifest, r_sub, sliced, cfg, pol, f_meta)
-    t_rep, vt, ran_t = _run_train_ppc(proxy, manifest, draws, hd, cfg, pol)
-    p_sum, vp, ran_p = _run_probes(proxy, manifest, draws, sliced, cfg, pol)
+    will_run_cr = cfg.obs_train_df is not None or cfg.obs_rolling_df is not None or bool(cfg.probe_levers)
+    (_, r_dict, vr, ran_r), (t_rep, vt, ran_t), (p_sum, vp, ran_p) = _dispatch_stage2a_checks(
+        proxy, _proxy(app_root, r_forb, cfg.timeout_s), manifest, draws, r_sub, (hd, sliced), (cfg, pol, f_meta),
+    )
     viols, ran_cr = [*vr, *vt, *vp], ran_r or ran_t or ran_p
-    if not (ran_cr or cfg.obs_train_df is not None or cfg.obs_rolling_df is not None or cfg.probe_levers):
+    if not (ran_cr or will_run_cr):
         try:
             smoke_df = _fc(proxy, draws.iloc[:1].reset_index(drop=True), sliced, cfg, (cfg.baseline_scenario,))
             ran_cr = True

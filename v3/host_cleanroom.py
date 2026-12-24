@@ -730,6 +730,7 @@ def _build_clean_env(tmp_root, hook_dir, staged_ws, guard_cfg, blocked_roots):
         "TEMP": str(sub_tmp),
         "TMP": str(sub_tmp),
         "NUMBA_CACHE_DIR": str(numba_dir),
+        "NUMBA_NUM_THREADS": "1",
         "MPLCONFIGDIR": str(mpl_dir),
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
