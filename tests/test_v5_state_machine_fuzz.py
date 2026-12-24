@@ -108,7 +108,7 @@ _UNIT_COST_BAD = np.clip(12.0 + 0.4 * np.random.default_rng(202604).normal(size=
 
 _OBS_TRAIN = pd.DataFrame({"period": [1, 2, 3, 4], "cases": [110.0, 120.0, 130.0, 140.0]})
 _OBS_ROLLING_CLEAN = pd.DataFrame({"period": [5, 6, 7], "cases": [110.0, 120.0, 130.0]})
-_OBS_ROLLING_COLLAPSE = pd.DataFrame({"period": [5, 6, 7], "cases": [22.0, 24.0, 26.0]})
+_OBS_ROLLING_COLLAPSE = pd.DataFrame({"period": [5, 6, 7], "cases": [1100.0, 1200.0, 1300.0]})
 _OBS_HOLDOUT = pd.DataFrame({"period": [5, 6, 7], "cases": [110.5, 120.2, 129.8]})
 
 

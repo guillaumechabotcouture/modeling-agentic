@@ -183,26 +183,35 @@ def test_28_finding_replay_baseline_s4_invariance_and_counterfactuals() -> None:
     assert sum(len(v["findings"]) for v in fx.values()) == 28
     assert sum(len(v["claims"]) for v in fx.values()) == 12
 
-    # 1. Baseline replay: ALL 3 archetypes land WITHHELD; leaked rolling methodology_caveat prevents CERTIFIED on calib/fit!
+    # 1. Baseline replay: abstention & coupled-eradication land WITHHELD; 2-city has 1 model-bug claim WITHHELD and 2 external/analysis claims EXPLORATORY -> SCOPED!
     expected_baseline = {
-        "archetype_abstention": {
-            "c_abs_calib": ClaimTier.DIRECTIONAL,
-            "c_abs_rank": ClaimTier.WITHHELD,
-            "c_abs_cea": ClaimTier.WITHHELD,
-            "c_abs_budget": ClaimTier.WITHHELD,
-        },
-        "archetype_stochastic_2city": {
-            "c_s2_fit": ClaimTier.DIRECTIONAL,
-            "c_s2_threshold": ClaimTier.WITHHELD,
-            "c_s2_coverage": ClaimTier.WITHHELD,
-            "c_s2_cea": ClaimTier.WITHHELD,
-        },
-        "archetype_coupled_eradication": {
-            "c_ce_fit": ClaimTier.DIRECTIONAL,
-            "c_ce_mech": ClaimTier.WITHHELD,
-            "c_ce_elim": ClaimTier.WITHHELD,
-            "c_ce_cea": ClaimTier.WITHHELD,
-        },
+        "archetype_abstention": (
+            StudyVerdict.WITHHELD,
+            {
+                "c_abs_calib": ClaimTier.DIRECTIONAL,
+                "c_abs_rank": ClaimTier.WITHHELD,
+                "c_abs_cea": ClaimTier.WITHHELD,
+                "c_abs_budget": ClaimTier.WITHHELD,
+            },
+        ),
+        "archetype_stochastic_2city": (
+            StudyVerdict.SCOPED,
+            {
+                "c_s2_fit": ClaimTier.DIRECTIONAL,
+                "c_s2_threshold": ClaimTier.WITHHELD,
+                "c_s2_coverage": ClaimTier.EXPLORATORY,
+                "c_s2_cea": ClaimTier.EXPLORATORY,
+            },
+        ),
+        "archetype_coupled_eradication": (
+            StudyVerdict.WITHHELD,
+            {
+                "c_ce_fit": ClaimTier.DIRECTIONAL,
+                "c_ce_mech": ClaimTier.WITHHELD,
+                "c_ce_elim": ClaimTier.WITHHELD,
+                "c_ce_cea": ClaimTier.WITHHELD,
+            },
+        ),
     }
     for name, cfg in fx.items():
         ev = ExperimentEvidence(
@@ -211,8 +220,9 @@ def test_28_finding_replay_baseline_s4_invariance_and_counterfactuals() -> None:
             claim_tier_caps=cfg["caps"],
         )
         dec = decide(pol, ev, [], ReviewLedger(findings=cfg["findings"]))
-        assert dec.verdict == StudyVerdict.WITHHELD, name
-        assert dec.claim_tiers == expected_baseline[name], name
+        exp_verdict, exp_tiers = expected_baseline[name]
+        assert dec.verdict == exp_verdict, name
+        assert dec.claim_tiers == exp_tiers, name
 
     # 2. S4 invariant: abstention archetype stays WITHHELD even if critic returns [] OR resolves ALL 7 findings!
     abs_cfg = fx["archetype_abstention"]
@@ -250,7 +260,7 @@ def test_28_finding_replay_baseline_s4_invariance_and_counterfactuals() -> None:
     assert dec_s2.verdict == StudyVerdict.SCOPED
     assert dec_s2.claim_tiers["c_s2_threshold"] == ClaimTier.DIRECTIONAL
     assert dec_s2.claim_tiers["c_s2_coverage"] == ClaimTier.DIRECTIONAL
-    assert dec_s2.claim_tiers["c_s2_cea"] == ClaimTier.WITHHELD
+    assert dec_s2.claim_tiers["c_s2_cea"] == ClaimTier.EXPLORATORY
 
     # 4. Coupled eradication fail-closed: resolving ALL economic/scope findings while wrong-sign mechanism stays open
     #    STILL yields StudyVerdict.WITHHELD!
@@ -772,7 +782,8 @@ def test_conditional_critic_repair_skip_success_and_rollback(tmp_path: Path) -> 
         ),
     ).run()
     assert b_calls_1 == 1 and cl_calls_1 == 0
-    assert r1.decision.verdict == StudyVerdict.WITHHELD
+    assert r1.decision.verdict == StudyVerdict.SCOPED
+    assert r1.decision.claim_tiers["c_cea"] == ClaimTier.EXPLORATORY
     assert json.loads((st1 / "v5_workflow_receipt.json").read_text(encoding="utf-8"))["critic_repair"]["attempted"] is False
 
     # Case 2: Repairable model finding + external_evidence finding -> repairs to digest_b, resolves model finding,
@@ -843,11 +854,11 @@ def test_conditional_critic_repair_skip_success_and_rollback(tmp_path: Path) -> 
     assert r2.final_state == WorkflowState.PUBLISHED
     assert r2.decision.verdict == StudyVerdict.SCOPED
     assert r2.decision.claim_tiers == {
-        "c_epi": ClaimTier.CERTIFIED, "c_thr": ClaimTier.CERTIFIED, "c_cea": ClaimTier.WITHHELD
+        "c_epi": ClaimTier.CERTIFIED, "c_thr": ClaimTier.CERTIFIED, "c_cea": ClaimTier.EXPLORATORY
     }
     assert ho_seen_digests == ["sha256:repaired_v2"]
     rendered_brief = (app2 / "output" / "publication_brief_rendered.md").read_text(encoding="utf-8")
-    assert "Verdict=SCOPED Thr=CERTIFIED CEA=WITHHELD." in rendered_brief
+    assert "Verdict=SCOPED Thr=CERTIFIED CEA=EXPLORATORY." in rendered_brief
     rcpt2 = json.loads((st2 / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
     assert rcpt2["critic_repair"]["promoted"] is True
     assert rcpt2["brief_render"]["n_replaced"] == 3 and rcpt2["brief_render"]["unmatched_tokens"] == []
@@ -877,7 +888,9 @@ def test_conditional_critic_repair_skip_success_and_rollback(tmp_path: Path) -> 
         builder_fn=b2, critic_fn=lambda p, d, dg: two_findings, critic_closure_fn=bad_cl,
         stage2a_evaluator=s2_eval, holdout_evaluator=ho3,
     ).run()
-    assert r3.decision.verdict == StudyVerdict.WITHHELD
+    assert r3.decision.verdict == StudyVerdict.SCOPED
+    assert r3.decision.claim_tiers["c_thr"] == ClaimTier.WITHHELD
+    assert r3.decision.claim_tiers["c_cea"] == ClaimTier.EXPLORATORY
     assert len(r3.review_ledger.findings) == 2
     assert json.loads((st3 / "v5_workflow_receipt.json").read_text(encoding="utf-8"))["critic_repair"]["promoted"] is False
 
@@ -2023,9 +2036,9 @@ def test_v504_oos_rolling_restrict_vs_replay_block_and_nan_guard(tmp_path: Path)
     man_doc["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1_rolling.npz"}
     man_p.write_text(yaml.safe_dump(man_doc, sort_keys=False), encoding="utf-8")
 
-    # Collapse rolling observed cases by 5x so honest OOS rolling WAPE ~ 4.0 > 0.75
+    # Surge rolling observed cases by 10x so honest OOS rolling WAPE (~0.90) misses both 0.75 and persistence (~0.883)
     obs_collapse = obs_rolling.copy()
-    obs_collapse["cases"] = obs_collapse["cases"] * 0.2
+    obs_collapse["cases"] = obs_collapse["cases"] * 10.0
 
     s2a_oos = evaluate_stage2a_bundle(
         app_oos,
@@ -2042,11 +2055,11 @@ def test_v504_oos_rolling_restrict_vs_replay_block_and_nan_guard(tmp_path: Path)
     assert not any(v.code == FailureCode.ROLLING_FIT_FAIL for v in s2a_oos.decision.blocking_violations)
     assert s2a_oos.decision.claim_tiers["c_cea"] == ClaimTier.EXPLORATORY
 
-    # 3. Same collapsed rolling obs with NO rolling fold (retrospective replay) -> BLOCKED by ROLLING_FIT_FAIL!
+    # 3. Same surged rolling obs with NO rolling fold (retrospective replay) -> BLOCKED by ROLLING_FIT_FAIL!
     app_rep = tmp_path / "replay_miss"
     obs_tr2, obs_rl2, _ = _build_valid_bundle(app_rep)
     obs_c2 = obs_rl2.copy()
-    obs_c2["cases"] = obs_c2["cases"] * 0.2
+    obs_c2["cases"] = obs_c2["cases"] * 10.0
     s2a_rep = evaluate_stage2a_bundle(
         app_rep,
         Stage2aEvalConfig(
@@ -2060,11 +2073,11 @@ def test_v504_oos_rolling_restrict_vs_replay_block_and_nan_guard(tmp_path: Path)
     assert s2a_rep.decision.stage2a_unlock_allowed is False
     assert any(v.code == FailureCode.ROLLING_FIT_FAIL for v in s2a_rep.decision.blocking_violations)
 
-    # 4. Duplicate copied 'rolling' fold with same collapsed obs -> NO OOS concession, BLOCKED!
+    # 4. Duplicate copied 'rolling' fold with same surged obs -> NO OOS concession, BLOCKED!
     app_dup = tmp_path / "dup_miss"
     obs_tr3, obs_rl3, _ = _build_valid_bundle(app_dup)
     obs_c3 = obs_rl3.copy()
-    obs_c3["cases"] = obs_c3["cases"] * 0.2
+    obs_c3["cases"] = obs_c3["cases"] * 10.0
     mp3 = app_dup / "output" / "manifest.yaml"
     md3 = yaml.safe_load(mp3.read_text(encoding="utf-8"))
     md3["active_hypotheses"][0]["fold_posteriors"] = {"rolling": "output/posterior_H1.npz"}

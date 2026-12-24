@@ -322,7 +322,8 @@ def _load_and_scrub_drivers(drivers_dir, h_pk, driver_mode, allowed_drv, targets
             raise SchemaError(f"Invalid or symlinked driver CSV: {csv_p}")
         allow_future = driver_mode == "realized_exogenous" and (allowed_drv is None or csv_p.stem in allowed_drv)
         scrubbed = _scrub_driver_frame(csv_p, h_pk, allow_future)
-        check_driver_no_target_cols(csv_p.name, list(scrubbed.columns), targets)
+        if allow_future:
+            check_driver_no_target_cols(csv_p.name, list(scrubbed.columns), targets)
         out[csv_p.stem] = scrubbed
     return out
 

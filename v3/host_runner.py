@@ -499,6 +499,11 @@ def _invalid_holdout(code, detail, cfg, pol, digest="invalid:holdout", looks=0):
     return _empty_holdout_receipt(cfg, pol, digest, (viol,), compute_invariant_states([viol], _CheckFlags()), looks=looks)
 
 
+def _holdout_eval_horizon(ctx):
+    c = ctx.cfg
+    return max(int(c.horizon), estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year))
+
+
 def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
     c = ctx.cfg
     viols, _ = audit_all_posteriors(ctx.app_root, ctx.manifest, ctx.pol, c.is_deep)
@@ -513,8 +518,9 @@ def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
         str(Path(r).resolve()) for r in (c.holdout_csv_path, c.heldout_trial_csv) if r and str(r).strip()
     ))
     scens, proxy = _scens(c.baseline_scenario, c.scenarios), _proxy(ctx.app_root, (*c.forbidden_roots, *extra), c.timeout_s)
+    eval_hor = _holdout_eval_horizon(ctx)
     try:
-        scen_df = _fc(proxy, draws, sliced, c, scens)
+        scen_df = _fc(proxy, draws, sliced, c, scens, eval_hor)
     except Exception as exc:
         code = exc.failure_code if isinstance(exc, CleanroomError) else FailureCode.CLEANROOM_REPLAY_MISMATCH
         return None, None, {}, [*viols, fail_v(code, "holdout:cleanroom", str(exc))], False
@@ -526,7 +532,7 @@ def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
         b_df = scen_df[scen_df["scenario"] == c.baseline_scenario] if "scenario" in scen_df.columns else scen_df
         h_rep = _score_split(b_df, obs_h, "holdout", ctx.manifest, sliced, c, policy=ctx.pol)
         hv = list(h_rep.violations)
-    s_df, cea, m3b_v = run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle)
+    s_df, cea, m3b_v = run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle, horizon=eval_hor)
     return h_rep, s_df, cea, [*viols, *hv, *m3b_v], True
 
 

@@ -506,9 +506,12 @@ class V5Workflow:
         if (reg_why := _critic_repair_regressed(cur_receipt, receipt_b)) is not None:
             return self._repair_fail(r_idx, reg_why, rejected_on_regression=True)
         s2a_b_path = self._write_s2a(f"stage2a_receipt_repair_{r_idx}.json", receipt_b)
+        open_f = cur_ledger.open_findings(cur_digest)
+        open_ids = {f.finding_id for f in open_f}
+        prior_res = tuple(f for f in cur_ledger.findings if f.finding_id not in open_ids)
         cl_prompt = _compose_critic_closure_prompt(
-            repair_dir, (cur_digest, digest_b), s2a_b_path, cur_ledger.open_findings(cur_digest),
-            _claim_tuple(cfg.holdout_config),
+            repair_dir, (cur_digest, digest_b), s2a_b_path, open_f,
+            _claim_tuple(cfg.holdout_config), prior_resolved=prior_res,
         )
         try:
             merged = merge_critic_closure(

@@ -405,13 +405,20 @@ def compose_critic_closure_prompt(
     s2a_path: Path,
     open_findings: Sequence[ReviewFinding],
     claim_ids: Sequence[str],
+    prior_resolved: Sequence[ReviewFinding] = (),
 ) -> str:
     """Compose the cross-family read-only critic closure prompt for a repaired digest."""
     prev_d, new_d = digests
+    extra = (
+        "\nPreviously resolved findings to re-verify on new digest (emit 'resolved' only if still fixed):\n"
+        f"{_json_block([f.to_dict() for f in prior_resolved])}"
+        if prior_resolved else ""
+    )
     return (
         f"{V5_CRITIC_CLOSURE_PROMPT}\nWorkspace: `{work_dir}`\nPrevious artifact_digest: `{prev_d}`\n"
         f"New artifact_digest: `{new_d}`\nDeclared claim_ids: {json.dumps(list(claim_ids))}\n"
         f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n{_json_block([f.to_dict() for f in open_findings])}"
+        f"{extra}"
     )
 
 

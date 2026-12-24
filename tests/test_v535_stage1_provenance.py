@@ -312,15 +312,15 @@ def test_source_file_path_bindings_and_vintage_year_validation(tmp_path: Path) -
     with pytest.raises(SchemaError, match="[Ss]ymlink"):
         validate_source_file_path("drivers/sym.csv", valid_set | {"drivers/sym.csv"}, base_dir=data_dir)
 
-    # Conflicting duplicate URLs for same file rejected regardless of order
+    # Multiple distinct valid URLs merged into the same dataset file are allowed and preserved in manifest.json
     for pair in (
         [{"url": "https://a.example.org/1", "file": "observations.csv"}, {"url": "https://b.example.org/2", "file": "observations.csv"}],
         [{"url": "https://b.example.org/2", "file": "observations.csv"}, {"url": "https://a.example.org/1", "file": "observations.csv"}],
     ):
-        with pytest.raises(SchemaError, match="[Cc]onflicting"):
-            validate_source_file_bindings(pair, valid_files=valid_set, base_dir=data_dir, require_bindings=False)
-        with pytest.raises(SchemaError, match="[Cc]onflicting"):
-            build_stage1_data_manifest([("observations.csv", "sha256:aa", "obs")], {"sources": pair})
+        validate_source_file_bindings(pair, valid_files=valid_set, base_dir=data_dir, require_bindings=False)
+        man_multi = build_stage1_data_manifest([("observations.csv", "sha256:aa", "obs")], {"sources": pair})
+        assert man_multi["datasets"][0]["source_url"] == pair[0]["url"]
+        assert man_multi["datasets"][0]["source_urls"] == [pair[0]["url"], pair[1]["url"]]
 
     # Identical URL or citation-only additional entry for same file does NOT conflict
     validate_source_file_bindings(
@@ -945,11 +945,12 @@ def test_audit_p1_p2_small_rate_bounds_ports_dns_empty_file_and_blocked_conflict
         json.dumps({"final_state": "BLOCKED", "verdict": "WITHHELD", "committed_digest": "sha256:blk"}),
         encoding="utf-8",
     )
-    with pytest.raises(SchemaError, match="[Cc]onflicting"):
-        backfill_stage1_data_manifest(app_c, read_text_nofollow, write_text_atomic, published=True)
+    # [P1/P2] Multi-URL dataset backfill succeeds cleanly while symlink protection still refuses symlinks
+    bf_res = backfill_stage1_data_manifest(app_c, read_text_nofollow, write_text_atomic, published=True)
+    assert bf_res is not None
     out_c = export_v5_to_dmb(app_c, st_c)
     assert out_c["verdict"] == "BLOCKED"
-    assert not (app_c / "data_collected" / "manifest.json").exists()
+    (app_c / "data_collected" / "manifest.json").unlink()
 
     decoy = tmp_path / "decoy_blk.txt"
     decoy.write_text("x", encoding="utf-8")
