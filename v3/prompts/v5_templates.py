@@ -1,15 +1,11 @@
-"""Layer-2 slim, threshold-free prompt templates for v5 workflows.
-
-Zero numeric gate thresholds, zero v3.lib.* enumerations, zero domain literals.
-"""
+"""Layer-2 slim prompts for v5 (no thresholds, v3.lib.* enums, or domain literals)."""
 from __future__ import annotations
 
-V5_STAGE2A_BUILD_PROMPT = """Calibrate the model on visible pre-holdout data only.
+V5_STAGE2A_BUILD_PROMPT = """Calibrate on visible pre-holdout data only.
 
-Use SciPy/Numba/JAX/ABC-SMC/Starsim/CamDL or `v3.lib`. Defer reports to Stage-5; emit ONLY:
+Use SciPy/JAX/Starsim or `v3.lib`. Defer reports to Stage-5; emit ONLY:
 
-1. `model/interface.py`: implement
-   `forecast_batch(draws, data, *, origin, horizon, scenarios, seeds, overrides=None) -> pd.DataFrame`.
+1. `model/interface.py`: `forecast_batch(draws, data, *, origin, horizon, scenarios, seeds, overrides=None) -> pd.DataFrame`.
    Support `ProbeOverrides` (`lever_scale`, `effect_scale`, `unit_price_mult`, `dt_scale`),
    separate baseline/incremental efficacy, gate post-origin shocks by `origin`, align billed
    denominators/estimands, and emit declared targets + `min_state`/`ledger_residual`.
@@ -17,13 +13,14 @@ Use SciPy/Numba/JAX/ABC-SMC/Starsim/CamDL or `v3.lib`. Defer reports to Stage-5;
    `v3.posterior_io.save_posterior_netcdf(...)` (`sample_stats`, `surrogate_audit`,
    `fold_posteriors` keyed as `rolling`). Never split one run into fake chains.
 3. `output/manifest.yaml`: `ManifestV2` (`schema_version: 2`) with hypotheses, engine, targets
-   (`aggregation: sum|mean|last` for non-additive), `estimands` matching brief
-   outputs/comparators, `parameters` (ground priors in `data_collected/literature_evidence.csv`;
-   set `unit` and `evidence_ref` to an evidence ref, URL/DOI/PMID, or `"assumption"`),
+   (`aggregation: sum|mean|last`, optional `unit`, `source_type: measured|modelled`),
+   `estimands`, `trials` (`TrialSpec` reusing `estimand_id`), `parameters` (ground priors in
+   `data_collected/literature_evidence.csv` with `unit`, `evidence_ref` URL/DOI/PMID or
+   `"assumption"`; `role: fixed_assumption` requires `value`, `lower`, `upper`, `evidence_ref`),
    contract levers, and invariants.
 
-Run `python -m v3.host_runner preflight <app_dir> --smoke`. Write notes to `output/notes.md`.
-Use `$TMPDIR` for scratch; never `pkill -f` or touch sealed holdout.
+Run `python -m v3.host_runner preflight <app_dir> --smoke`; notes -> `output/notes.md`.
+Scratch -> `$TMPDIR`; never `pkill -f` or touch sealed holdout.
 """
 
 V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below (`code`, `subject`, `observed`,

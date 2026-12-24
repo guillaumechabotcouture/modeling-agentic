@@ -354,7 +354,7 @@ def write_json_atomic(path: Path, payload: Any) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
-def _safe_inside(app_root: Path, raw_path: str | Path, label: str) -> Path:
+def _safe_inside(app_root, raw_path, label):
     p = Path(raw_path)
     cand = p if p.is_absolute() else (app_root / p)
     if cand.is_symlink() and not cand.resolve().is_relative_to(app_root):
@@ -365,14 +365,14 @@ def _safe_inside(app_root: Path, raw_path: str | Path, label: str) -> Path:
     return resolved
 
 
-def _collect_model_files(app_root: Path) -> list[Path]:
+def _collect_model_files(app_root):
     """Collect EVERY non-bytecode regular file under model/ (identical inventory for digest & staging)."""
     model_dir = app_root / "model"
     if not model_dir.exists() or not model_dir.is_dir():
         return []
     if model_dir.is_symlink() and not model_dir.resolve().is_relative_to(app_root):
         raise SchemaError(f"model directory symlink escapes app_dir: {model_dir}")
-    files: list[Path] = []
+    files = []
     for root, dirs, names in os.walk(model_dir, followlinks=False):
         root_p = Path(root)
         dirs[:] = [d for d in sorted(dirs) if d != "__pycache__" and not (root_p == model_dir and d == "_dmb_repro")]
@@ -385,8 +385,8 @@ def _collect_model_files(app_root: Path) -> list[Path]:
     return files
 
 
-def _collect_active_posterior_files(app_root: Path, manifest: ManifestV2) -> dict[str, Path]:
-    found: dict[str, Path] = {}
+def _collect_active_posterior_files(app_root, manifest):
+    found = {}
     for hyp in manifest.active_hypotheses:
         pairs = [(f"posterior_path({hyp.id})", hyp.posterior_path)] + [
             (f"fold_posterior({hyp.id}:{fn})", fp) for fn, fp in sorted(hyp.fold_posteriors.items())
@@ -404,7 +404,7 @@ def compute_bundle_digest(app_dir: str | Path) -> str:
     app_root = Path(app_dir).resolve()
     manifest_path = app_root / "output" / "manifest.yaml"
     manifest = ManifestV2.from_yaml_file(manifest_path)
-    targets: dict[str, Path] = {"output/manifest.yaml": manifest_path.resolve()}
+    targets = {"output/manifest.yaml": manifest_path.resolve()}
     for m_file in _collect_model_files(app_root):
         targets[m_file.relative_to(app_root).as_posix()] = m_file
     targets.update(_collect_active_posterior_files(app_root, manifest))
@@ -421,14 +421,14 @@ _ESS_FAIL_CODES = frozenset({
 })
 
 
-def _audit_one_hyp(app_root: Path, hyp: Any, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool):
+def _audit_one_hyp(app_root, hyp, manifest, policy, is_deep):
     try:
         p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
         h_viols, stats = audit_posterior_with_stats(p_main, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
     except SchemaError as exc:
         h_viols = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, hyp.id, detail=str(exc))]
         stats = (None, True, None, True)
-    folds: dict[str, int] = {}
+    folds = {}
     for f_name, f_path in sorted(hyp.fold_posteriors.items()):
         try:
             p_f = _safe_inside(app_root, f_path, f"fold_posterior({hyp.id}:{f_name})")
@@ -463,7 +463,7 @@ def audit_all_posteriors(
     }
 
 
-def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
+def _load_operational_prior_nc(path):
     if path.suffix != ".nc":
         return {}
     import xarray as xr
@@ -472,7 +472,7 @@ def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
         ds = tree["operational_prior"].dataset if "operational_prior" in tree.children else None
         if ds is None or not ds.data_vars:
             return {}
-        out: dict[str, np.ndarray] = {}
+        out = {}
         for k, da in ds.data_vars.items():
             if {"chain", "draw"}.issubset(da.dims):
                 da = da.transpose("chain", "draw", *[d for d in da.dims if d not in ("chain", "draw")])
@@ -480,7 +480,7 @@ def _load_operational_prior_nc(path: Path) -> dict[str, np.ndarray]:
         return out
 
 
-def _load_operational_prior_npz(path: Path, declared_ops: frozenset[str]) -> dict[str, np.ndarray]:
+def _load_operational_prior_npz(path, declared_ops):
     if path.suffix != ".npz" or not declared_ops:
         return {}
     with np.load(path, allow_pickle=False) as z:
@@ -491,7 +491,7 @@ def _load_operational_prior_npz(path: Path, declared_ops: frozenset[str]) -> dic
         }
 
 
-def _flatten_param_cols(mapping: Mapping[str, np.ndarray]) -> tuple[dict[str, np.ndarray], int]:
+def _flatten_param_cols(mapping):
     cols, n_rows = {}, 0
     for name, raw in mapping.items():
         arr = np.asarray(raw, dtype=float)
@@ -508,7 +508,7 @@ def _flatten_param_cols(mapping: Mapping[str, np.ndarray]) -> tuple[dict[str, np
     return cols, n_rows
 
 
-def _sample_indices(n_total: int, k: int, sample_stats: Mapping[str, np.ndarray]) -> np.ndarray:
+def _sample_indices(n_total, k, sample_stats):
     k_use = max(1, min(int(k), int(n_total)))
     if (lw_raw := sample_stats.get("log_weight")) is None:
         return np.linspace(0, n_total - 1, k_use, dtype=int)
@@ -527,7 +527,7 @@ def _sample_indices(n_total: int, k: int, sample_stats: Mapping[str, np.ndarray]
     return np.where(w[idx] > 0.0, idx, np.flatnonzero(w > 0.0)[-1]).astype(int)
 
 
-def _allocate_counts(weights: Sequence[float], budget: int) -> list[int]:
+def _allocate_counts(weights, budget):
     """Exact-budget largest-remainder (Hamilton) integer allocation matching hypothesis weights."""
     if not (n := len(weights)):
         return []
@@ -564,26 +564,43 @@ def load_hyp_posterior_cols(
     return cols, n_rows, bundle.sample_stats
 
 
-def _extract_hyp_draws(
-    app_root: Path,
-    hyp: HypothesisRef,
-    manifest: ManifestV2,
-    k_draws: int,
-    *,
-    artifact_override: str | None = None,
-) -> pd.DataFrame:
+def _inject_fixed_assumptions(cols, n_rows, hyp, manifest):
+    covered = {p.name for p in manifest.parameters if p.hypothesis_ids is None or hyp.id in p.hypothesis_ids}
+    for p in manifest.parameters:
+        if p.role != "fixed_assumption":
+            continue
+        if p.hypothesis_ids is not None and hyp.id not in p.hypothesis_ids:
+            if p.name in covered:
+                continue
+            if p.name in cols and not np.isnan(np.asarray(cols[p.name], dtype=float)).all():
+                raise SchemaError(
+                    f"Posterior column '{p.name}' for {hyp.id} conflicts with hypothesis_ids {p.hypothesis_ids}"
+                )
+            cols[p.name] = np.full(n_rows, np.nan, dtype=float)
+            continue
+        if p.value is None:
+            raise SchemaError(f"fixed_assumption parameter '{p.name}' missing value")
+        target_val = float(p.value)
+        if p.name in cols:
+            arr = np.asarray(cols[p.name], dtype=float)
+            if arr.size != n_rows or not np.all(np.isfinite(arr)) or not np.allclose(arr, target_val, rtol=1e-9, atol=1e-12):
+                raise SchemaError(
+                    f"Posterior column '{p.name}' for {hyp.id} conflicts with fixed_assumption value {target_val}"
+                )
+        else:
+            cols[p.name] = np.full(n_rows, target_val, dtype=float)
+
+
+def _extract_hyp_draws(app_root, hyp, manifest, k_draws, *, artifact_override=None):
     rel_path = artifact_override if artifact_override is not None else hyp.posterior_path
     artifact = _safe_inside(app_root, rel_path, f"posterior_path({hyp.id})")
     declared_ops = frozenset(p.name for p in manifest.parameters if p.role == "operational_psa")
     cols, n_rows, sample_stats = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=artifact_override)
     if n_rows == 0:
         raise SchemaError(f"No posterior draws found in {rel_path}")
-    op_raw = (
-        _load_operational_prior_nc(artifact)
-        if artifact.suffix == ".nc"
-        else _load_operational_prior_npz(artifact, declared_ops)
+    op_cols, _ = _flatten_param_cols(
+        _load_operational_prior_nc(artifact) if artifact.suffix == ".nc" else _load_operational_prior_npz(artifact, declared_ops)
     )
-    op_cols, _ = _flatten_param_cols(op_raw)
     for k, vec in op_cols.items():
         if vec.size != n_rows:
             raise SchemaError(f"operational_prior[{k}] length {vec.size} != posterior draws {n_rows}")
@@ -592,6 +609,7 @@ def _extract_hyp_draws(
     for k, vec in cols.items():
         if vec.size != n_rows:
             raise SchemaError(f"Parameter '{k}' length {vec.size} != posterior draws {n_rows}")
+    _inject_fixed_assumptions(cols, n_rows, hyp, manifest)
     req_params = [
         p.name for p in manifest.parameters
         if p.role in ("calibrated", "operational_psa") and (not p.hypothesis_ids or hyp.id in p.hypothesis_ids)
@@ -616,7 +634,7 @@ def load_ensemble_draws(
         return pd.DataFrame()
     counts = _allocate_counts([h.weight for h in hyps], max_draws)
     multi = len(hyps) > 1
-    frames: list[pd.DataFrame] = []
+    frames = []
     for hyp, k_i in zip(hyps, counts):
         art_override = None
         if fold_key is not None:
@@ -637,15 +655,15 @@ def load_ensemble_draws(
 # ---------------------------------------------------------------------------
 
 
-def _expand_root_variants(paths: Sequence[str | Path]) -> list[str]:
+def _expand_root_variants(paths):
     return list(dict.fromkeys(c for p in paths for c in (os.path.abspath(str(p)), os.path.realpath(str(p))) if c))
 
 
-def _is_under_any(path: str, roots: Sequence[str]) -> bool:
+def _is_under_any(path, roots):
     return any(path == r or path.startswith(r + os.sep) for r in roots)
 
 
-def _stage_model_tree(app_dir: Path, staged_ws: Path) -> Path:
+def _stage_model_tree(app_dir, staged_ws):
     app_real = app_dir.resolve()
     src_model = app_dir / "model"
     if not src_model.exists() or not src_model.is_dir():
@@ -663,7 +681,7 @@ def _stage_model_tree(app_dir: Path, staged_ws: Path) -> Path:
     return dst_model
 
 
-def _make_tree_writable(path: Path) -> None:
+def _make_tree_writable(path):
     """Restore owner permissions for cleanup while NEVER following symlinks."""
     if not path.exists() or path.is_symlink():
         return
@@ -684,8 +702,8 @@ def _make_tree_writable(path: Path) -> None:
                 pass
 
 
-def _build_pythonpath(hook_dir: Path, staged_ws: Path, blocked_roots: Sequence[str]) -> str:
-    entries: list[str] = [str(hook_dir), str(staged_ws), str(_REPO_ROOT)]
+def _build_pythonpath(hook_dir, staged_ws, blocked_roots):
+    entries = [str(hook_dir), str(staged_ws), str(_REPO_ROOT)]
     raw_extra = list(os.environ.get("PYTHONPATH", "").split(os.pathsep)) + list(sys.path)
     seen = set(entries)
     for item in raw_extra:
@@ -700,13 +718,7 @@ def _build_pythonpath(hook_dir: Path, staged_ws: Path, blocked_roots: Sequence[s
     return os.pathsep.join(entries)
 
 
-def _build_clean_env(
-    tmp_root: Path,
-    hook_dir: Path,
-    staged_ws: Path,
-    guard_cfg: Path,
-    blocked_roots: Sequence[str],
-) -> dict[str, str]:
+def _build_clean_env(tmp_root, hook_dir, staged_ws, guard_cfg, blocked_roots):
     sub_home, sub_tmp = tmp_root / "home", tmp_root / "tmp"
     numba_dir, mpl_dir = tmp_root / "numba_cache", tmp_root / "mpl_config"
     for d in (sub_home, sub_tmp, numba_dir, mpl_dir):
@@ -730,7 +742,7 @@ def _build_clean_env(
     }
 
 
-def _decode_col(vals: list[Any], spec: Mapping[str, Any]) -> Any:
+def _decode_col(vals, spec):
     kind = str(spec.get("kind", "str"))
     if kind == "float":
         return pd.Series([np.nan if v is None else float(v) for v in vals], dtype=float)
@@ -753,7 +765,7 @@ def _decode_col(vals: list[Any], spec: Mapping[str, Any]) -> Any:
     return pd.Series(vals, dtype=object)
 
 
-def _load_frame_safe(ipc_dir: Path, expected_rows: int) -> pd.DataFrame:
+def _load_frame_safe(ipc_dir, expected_rows):
     payload = json.loads(read_text_nofollow(ipc_dir / "result_frame.json"))
     cols = list(payload["columns"])
     n_rows = int(payload["rows"])
@@ -764,7 +776,7 @@ def _load_frame_safe(ipc_dir: Path, expected_rows: int) -> pd.DataFrame:
     if n_rows == 0:
         return pd.DataFrame(columns=cols)
     specs, data = dict(payload["specs"]), dict(payload["data"])
-    out_cols: dict[str, Any] = {}
+    out_cols = {}
     for col in cols:
         if col not in data or len(data[col]) != n_rows:
             raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, f"IPC column '{col}' length mismatch")
@@ -772,7 +784,7 @@ def _load_frame_safe(ipc_dir: Path, expected_rows: int) -> pd.DataFrame:
     return pd.DataFrame(out_cols)
 
 
-def _raise_worker_error(resp: dict[str, Any], stderr: str) -> None:
+def _raise_worker_error(resp, stderr):
     msg = str(resp.get("message") or stderr.strip() or "cleanroom execution failed")
     try:
         code = FailureCode(str(resp.get("failure_code") or "CLEANROOM_REPLAY_MISMATCH"))
@@ -783,12 +795,7 @@ def _raise_worker_error(resp: dict[str, Any], stderr: str) -> None:
     raise CleanroomError(code, msg, stderr=stderr)
 
 
-def _prepare_cleanroom_workspace(
-    tmp_dir: Path,
-    app_dir: Path,
-    forbidden_roots: tuple[str, ...],
-    req_payload: dict[str, Any] | None,
-) -> tuple[Path, Path, Path, dict[str, str]]:
+def _prepare_cleanroom_workspace(tmp_dir, app_dir, forbidden_roots, req_payload):
     staged_ws, hook_dir, ipc_dir = tmp_dir / "workspace", tmp_dir / "hook", tmp_dir / "ipc"
     for d in (staged_ws, hook_dir, ipc_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -816,11 +823,7 @@ def _prepare_cleanroom_workspace(
     return staged_ws, ipc_dir, worker_py, env
 
 
-def _parse_worker_result(
-    proc: subprocess.CompletedProcess[str],
-    ipc_dir: Path,
-    mode: str,
-) -> tuple[dict[str, Any], pd.DataFrame | None]:
+def _parse_worker_result(proc, ipc_dir, mode):
     resp, err_msg, is_perm = parse_cleanroom_response_json(
         ipc_dir / "response.json", proc.returncode, proc.stderr or "", proc.stdout or "", read_text_nofollow
     )
@@ -851,12 +854,8 @@ class CleanroomForecastProxy:
         self.timeout_s = max(1, int(timeout_s))
         self.python_executable = python_executable or sys.executable
 
-    def _run_subprocess(
-        self,
-        mode: str,
-        req_payload: dict[str, Any] | None,
-    ) -> tuple[dict[str, Any], pd.DataFrame | None]:
-        tmp_dir: Path | None = None
+    def _run_subprocess(self, mode, req_payload):
+        tmp_dir = None
         try:
             tmp_dir = Path(tempfile.mkdtemp(prefix="dmb_cleanroom_"))
             staged_ws, ipc_dir, worker_py, env = _prepare_cleanroom_workspace(
@@ -897,14 +896,8 @@ class CleanroomForecastProxy:
     ) -> pd.DataFrame:
         """Execute model/interface.py forecast_batch inside an isolated cleanroom subprocess."""
         ovr_wire = (
-            {
-                "lever_scale": overrides.lever_scale,
-                "effect_scale": overrides.effect_scale,
-                "unit_price_mult": overrides.unit_price_mult,
-                "dt_scale": overrides.dt_scale,
-            }
-            if overrides is not None
-            else None
+            {k: getattr(overrides, k) for k in ("lever_scale", "effect_scale", "unit_price_mult", "dt_scale")}
+            if overrides is not None else None
         )
         payload = {
             "draws": draws,

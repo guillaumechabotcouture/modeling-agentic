@@ -27,22 +27,17 @@ _ISO_WEEK_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
 
 def parse_iso_calendar_span(text: str) -> tuple[str, tuple[dt.date, dt.date]]:
     """Parse strict zero-padded ISO-8601 period into (granularity_tag, (start_date, end_date))."""
-    m = _ISO_YMD_RE.match(text)
-    if m:
-        d = dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if m := _ISO_YMD_RE.match(text):
+        d = dt.date(int(m[1]), int(m[2]), int(m[3]))
         return ("iso:D", (d, d))
-    m = _ISO_YM_RE.match(text)
-    if m:
-        y, mo = int(m.group(1)), int(m.group(2))
-        last_day = calendar.monthrange(y, mo)[1]
-        return ("iso:M", (dt.date(y, mo, 1), dt.date(y, mo, last_day)))
-    m = _ISO_WEEK_RE.match(text)
-    if m:
-        y, w = int(m.group(1)), int(m.group(2))
+    if m := _ISO_YM_RE.match(text):
+        y, mo = int(m[1]), int(m[2])
+        return ("iso:M", (dt.date(y, mo, 1), dt.date(y, mo, calendar.monthrange(y, mo)[1])))
+    if m := _ISO_WEEK_RE.match(text):
+        y, w = int(m[1]), int(m[2])
         return ("iso:W", (dt.date.fromisocalendar(y, w, 1), dt.date.fromisocalendar(y, w, 7)))
-    m = _ISO_YEAR_RE.match(text)
-    if m:
-        y = int(m.group(1))
+    if m := _ISO_YEAR_RE.match(text):
+        y = int(m[1])
         return ("iso:Y", (dt.date(y, 1, 1), dt.date(y, 12, 31)))
     raise SchemaError(f"Unparseable or non-zero-padded ISO period string: {text!r}")
 
@@ -72,11 +67,11 @@ def parse_period_key(val: Any) -> tuple[str, Any]:
     raise SchemaError(f"Unsupported period type {type(val).__name__}: {val!r}")
 
 
-def _cmp_key(kind: str, key: Any) -> Any:
+def _cmp_key(kind, key):
     return key[1] if kind.startswith("iso:") else key
 
 
-def _cal_end_val(val: Any) -> dt.date | None:
+def _cal_end_val(val):
     if isinstance(val, dt.date) and not isinstance(val, dt.datetime):
         return val
     if isinstance(val, (int, np.integer)) and not isinstance(val, bool) and 1800 <= int(val) <= 2200:
@@ -97,9 +92,7 @@ def period_le(
     if r_kind == o_kind:
         return bool(_cmp_key(r_kind, r_key) <= _cmp_key(o_kind, o_key))
     if allow_cross_calendar:
-        r_raw = r_key[1] if r_kind.startswith("iso:") else (r_key if r_kind == "int" else None)
-        o_raw = o_key[1] if o_kind.startswith("iso:") else (o_key if o_kind == "int" else None)
-        r_end, o_end = _cal_end_val(r_raw), _cal_end_val(o_raw)
+        r_end, o_end = (_cal_end_val(k[1] if kd.startswith("iso:") else (k if kd == "int" else None)) for kd, k in (row_pk, ref_pk))
         if r_end is not None and o_end is not None:
             return r_end <= o_end
     raise SchemaError(f"{label} period kind {r_kind!r} != origin kind {o_kind!r}")
@@ -123,7 +116,7 @@ def iter_cross_calendar_matches(
     """Resolve bidirectional date<->int-year holdout entries for stratified or unstratified scan."""
     ce = _cal_end_val(ck)
     if ck in h_by_p:
-        m_keys: tuple[Any, ...] = (ck,)
+        m_keys = (ck,)
     elif ce is not None and ck is ce and ce.year in h_by_p:
         m_keys = (ce.year,)
     elif ce is not None and ck is not ce:
@@ -135,46 +128,28 @@ def iter_cross_calendar_matches(
     return [pair for mk in m_keys for pair in h_by_p.get(mk, ())]
 
 
-def _filter_period_df(
-    df: pd.DataFrame,
-    period_col: str,
-    origin_kind: str,
-    origin_key: Any,
-    label: str,
-    *,
-    allow_cross_iso: bool = False,
-    allowed_drivers: frozenset[str] | None = None,
-) -> pd.DataFrame:
+def _filter_period_df(df, period_col, origin_pk, label, *, allow_cross_iso=False, allowed_drivers=None):
     if period_col not in df.columns:
         raise SchemaError(f"{label} missing period column {period_col!r}")
-    origin_pk = (origin_kind, origin_key)
-    table_kind: str | None = None
+    table_kind = None
     drvs = df["driver"].tolist() if allowed_drivers is not None else (None,) * len(df)
-    keep: list[bool] = []
+    keep = []
     for raw, drv_name in zip(df[period_col].tolist(), drvs):
         kind, key = parse_period_key(raw)
-        if table_kind is None:
-            table_kind = kind
-        elif kind != table_kind:
+        table_kind = table_kind or kind
+        if kind != table_kind:
             raise SchemaError(f"{label} mixes period granularities {table_kind!r} and {kind!r}")
         le = period_le((kind, key), origin_pk, label, allow_cross_calendar=allow_cross_iso)
         keep.append((allowed_drivers is not None and str(drv_name) in allowed_drivers) or le)
     return df.loc[keep].copy()
 
 
-def _slice_single_driver(
-    df: pd.DataFrame,
-    period_col: str,
-    origin_kind: str,
-    origin_key: Any,
-    driver_mode: str,
-    allowed: frozenset[str] | None,
-) -> pd.DataFrame:
+def _slice_single_driver(df, period_col, origin_pk, driver_mode, allowed):
     if driver_mode != "frozen_at_origin" and allowed is None:
         return df.copy()
     allow_set = allowed if (driver_mode != "frozen_at_origin" and "driver" in df.columns) else None
     return _filter_period_df(
-        df, period_col, origin_kind, origin_key, "exogenous_drivers", allow_cross_iso=True, allowed_drivers=allow_set,
+        df, period_col, origin_pk, "exogenous_drivers", allow_cross_iso=True, allowed_drivers=allow_set,
     )
 
 
@@ -198,19 +173,12 @@ class HostData:
 
     def slice_for_origin(self, origin: Any, period_col: str = "period") -> HostData:
         """Return a copy sliced strictly to period <= origin with exact typed ordering."""
-        origin_kind, origin_key = parse_period_key(origin)
-        obs = _filter_period_df(
-            self.observations, period_col, origin_kind, origin_key, "observations", allow_cross_iso=False
-        )
-        drv: pd.DataFrame | dict[str, pd.DataFrame] | None = None
+        origin_pk = parse_period_key(origin)
+        obs = _filter_period_df(self.observations, period_col, origin_pk, "observations", allow_cross_iso=False)
+        drv = None
         if isinstance(self.exogenous_drivers, pd.DataFrame):
             drv = _slice_single_driver(
-                self.exogenous_drivers,
-                period_col,
-                origin_kind,
-                origin_key,
-                self.driver_mode,
-                self.allowed_realized_drivers,
+                self.exogenous_drivers, period_col, origin_pk, self.driver_mode, self.allowed_realized_drivers
             )
         elif isinstance(self.exogenous_drivers, Mapping):
             drv = {}
@@ -218,16 +186,13 @@ class HostData:
                 allow_future = self.driver_mode == "realized_exogenous" and (
                     self.allowed_realized_drivers is None or name in self.allowed_realized_drivers
                 )
-                if allow_future:
-                    drv[name] = tbl.copy()
-                else:
-                    drv[name] = _filter_period_df(
-                        tbl, period_col, origin_kind, origin_key, f"exogenous_drivers[{name!r}]", allow_cross_iso=True
-                    )
+                drv[name] = tbl.copy() if allow_future else _filter_period_df(
+                    tbl, period_col, origin_pk, f"exogenous_drivers[{name!r}]", allow_cross_iso=True
+                )
         return HostData(obs, drv, self.driver_mode, self.allowed_realized_drivers)
 
 
-def _strict_int_values(series: pd.Series) -> list[int] | None:
+def _strict_int_values(series):
     if series.isna().any() or pd.api.types.is_bool_dtype(series):
         return None
     try:
@@ -239,7 +204,7 @@ def _strict_int_values(series: pd.Series) -> list[int] | None:
     return [int(v) for v in vals]
 
 
-def _grid_fail(tag: str, detail: str) -> list[Violation]:
+def _grid_fail(tag, detail):
     return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail=detail)]
 
 
@@ -281,9 +246,11 @@ def validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag) -> list[
 
 def merge_strict(left: pd.DataFrame, right: pd.DataFrame, cols, *, seed_key: str | None = "seed"):
     """Merge two probe outputs 1-to-1 on exact (draw_id, period[, stratum][, seed]) keys."""
-    keys = ["draw_id", "period"] + (["stratum"] if "stratum" in left.columns and "stratum" in right.columns else [])
-    if seed_key is not None:
-        keys.append(seed_key)
+    keys = (
+        ["draw_id", "period"]
+        + (["stratum"] if "stratum" in left.columns and "stratum" in right.columns else [])
+        + ([seed_key] if seed_key is not None else [])
+    )
     keep = list(dict.fromkeys(keys + list(cols)))
     try:
         merged = pd.merge(
@@ -307,7 +274,7 @@ def infer_pre_period(periods: Sequence[Any]) -> Any:
         step = float(ordered[1]) - float(first) if len(ordered) >= 2 else 1.0
         return float(first) - (step if step > 0.0 else 1.0)
     if kind == "iso:Y":
-        return f"{int(str(first)) - 1:04d}"
+        return f"{key[0].year - 1:04d}"
     if kind == "iso:M":
         y, mo = key[0].year, key[0].month
         return f"{y - 1:04d}-12" if mo == 1 else f"{y:04d}-{mo - 1:02d}"
@@ -329,21 +296,21 @@ def period_span(periods: Sequence[Any]) -> int:
     kind, k0 = parse_period_key(ordered[0])
     _, k1 = parse_period_key(ordered[-1])
     if kind == "int":
-        return max(len(ordered), int(k1) - int(k0) + 1)
-    if kind == "iso:Y":
-        return max(len(ordered), (k1[0].year - k0[0].year) + 1)
-    if kind == "iso:M":
-        return max(len(ordered), (k1[0].year - k0[0].year) * 12 + (k1[0].month - k0[0].month) + 1)
-    return len(ordered)
+        span = int(k1) - int(k0) + 1
+    elif kind == "iso:Y":
+        span = (k1[0].year - k0[0].year) + 1
+    elif kind == "iso:M":
+        span = (k1[0].year - k0[0].year) * 12 + (k1[0].month - k0[0].month) + 1
+    else:
+        return len(ordered)
+    return max(len(ordered), span)
 
 
 def before_period(origin: Any, min_p: Any) -> bool:
     """Return True iff typed `origin` strictly precedes `min_p` under the same period granularity."""
     ok, ov = parse_period_key(origin)
     pk, pv = parse_period_key(min_p)
-    if ok != pk:
-        return False
-    return bool((ov[1] if ok.startswith("iso:") else ov) < (pv[1] if pk.startswith("iso:") else pv))
+    return ok == pk and bool(_cmp_key(ok, ov) < _cmp_key(pk, pv))
 
 
 def resolve_obs_target_cols(
@@ -396,7 +363,7 @@ def check_finite_numeric_cols(
     nan_msg: str = "NaN/Inf output",
 ) -> list[Violation]:
     """Validate that each listed column in `df` is non-bool numeric and finite."""
-    viols: list[Violation] = []
+    viols = []
     for col in cols:
         if pd.api.types.is_bool_dtype(df[col]) or not pd.api.types.is_numeric_dtype(df[col]):
             viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:{col}", "non-numeric column"))

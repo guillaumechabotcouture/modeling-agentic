@@ -23,7 +23,7 @@ def decode_str(val: Any) -> str:
     return val.decode("utf-8", errors="replace") if isinstance(val, (bytes, np.bytes_)) else str(val)
 
 
-def _has_bool_arr(arr: np.ndarray, *, all_bool: bool) -> bool:
+def _has_bool_arr(arr, *, all_bool):
     if arr.size == 0:
         return False
     if arr.dtype == np.bool_:
@@ -83,8 +83,7 @@ def _build_group_ds(mapping, cd_shape=None, extra_coords=None):
     return xr.Dataset(data_vars, coords=coords)
 
 
-def _reconcile_rep_ids(candidates: Sequence[Any]) -> tuple[np.ndarray | None, bool]:
-    """Return (canonical_rep_id, conflict) across multiple replicate_id metadata sources."""
+def _reconcile_rep_ids(candidates):
     arrs = [
         np.asarray(c[1] if isinstance(c, tuple) and len(c) == 2 and isinstance(c[0], str) else c)
         for c in candidates if c is not None
@@ -269,24 +268,24 @@ def is_constant_array(arr: np.ndarray) -> bool:
     return float(np.ptp(arr)) <= 1e-12 * max(1.0, float(np.max(np.abs(arr))))
 
 
-def _split_chains(arr: np.ndarray) -> np.ndarray:
+def _split_chains(arr):
     half = arr.shape[1] // 2
     return np.concatenate([arr[:, :half], arr[:, arr.shape[1] - half :]], axis=0)
 
 
-def _rank_norm(split: np.ndarray) -> np.ndarray:
+def _rank_norm(split):
     ranks = stats.rankdata(split.ravel(), method="average").reshape(split.shape)
     return stats.norm.ppf((ranks - 0.375) / (split.size + 0.25))
 
 
-def _var_stats(z: np.ndarray) -> tuple[float, float, float]:
+def _var_stats(z):
     s_len = z.shape[1]
     within = float(np.mean(np.var(z, axis=1, ddof=1)))
     between = float(s_len * np.var(z.mean(axis=1), ddof=1))
     return within, between, ((s_len - 1.0) / s_len) * within + (between / s_len)
 
 
-def _bad_2d(arr: np.ndarray, min_c: int) -> bool:
+def _bad_2d(arr, min_c):
     return arr.ndim != 2 or arr.shape[0] < min_c or arr.shape[1] < 4 or not np.isfinite(arr).all() or is_constant_array(arr)
 
 
@@ -302,7 +301,7 @@ def split_rhat_rank_normalized(chains_draws: np.ndarray) -> float:
     )
 
 
-def _geyer_tau(rho: np.ndarray, total: float) -> float:
+def _geyer_tau(rho, total):
     pair_sum, prev, k_stop = 0.0, float("inf"), 0
     for k in range(len(rho) // 2):
         pair = float(rho[2 * k] + rho[2 * k + 1])
@@ -332,15 +331,14 @@ def bulk_ess(chains_draws: np.ndarray) -> float:
     c = z - z.mean(axis=1, keepdims=True)
     n_fft = 1 << (2 * s_len - 1).bit_length()
     fft_v = np.fft.rfft(c, n=n_fft, axis=1)
-    acov = np.fft.irfft(fft_v * np.conj(fft_v), n=n_fft, axis=1)[:, :s_len] / float(s_len)
+    acov = np.fft.irfft(fft_v * np.conj(fft_v), n=n_fft, axis=1)[:, :s_len] / s_len
     rho = 1.0 - (within - np.mean(acov, axis=0)) / var_plus
     rho[0] = 1.0
-    total = float(n_chains * s_len)
+    total = n_chains * s_len
     return float(total / _geyer_tau(rho, total))
 
 
-def _block_lag_eff(sub: np.ndarray) -> float:
-    """Estimate Kish effective walkers via peak-excluded Bartlett all-lag circular cross-correlation."""
+def _block_lag_eff(sub):
     w_n, s_len = sub.shape
     if w_n < 2:
         return float(w_n)
@@ -349,14 +347,14 @@ def _block_lag_eff(sub: np.ndarray) -> float:
     if np.any(np.ptp(sub, axis=1) <= 1e-12 * np.maximum(1.0, np.abs(sub).max(axis=1))) or np.any(norms <= 1e-30):
         return 1.0
     fft_v = np.fft.rfft(c / norms[:, None], n=s_len, axis=1)
-    tot_exc, tot_pairs, sf = 0.0, 0, float(s_len)
+    tot_exc, tot_pairs = 0.0, 0
     for i0 in range(0, w_n, 16):
         a = fft_v[i0:i0 + 16]
         for j0 in range(i0, w_n, 16):
             xc2 = np.fft.irfft(a[:, None, :] * np.conj(fft_v[j0:j0 + 16][None, :, :]), n=s_len, axis=-1) ** 2
             rm2 = xc2.max(axis=-1)
-            vx = np.maximum(1.0 / sf, (xc2.sum(axis=-1) - rm2) / max(s_len - 1, 1))
-            nl = np.minimum(0.95, vx * (2.0 * np.log(np.clip(1.0 / vx, 2.0, sf)) + 4.0))
+            vx = np.maximum(1.0 / s_len, (xc2.sum(axis=-1) - rm2) / max(s_len - 1, 1))
+            nl = np.minimum(0.95, vx * (2.0 * np.log(np.clip(1.0 / vx, 2.0, s_len)) + 4.0))
             exc = np.clip((rm2 - nl) / np.maximum(1e-9, 1.0 - nl), 0.0, 1.0)
             vals = exc[np.triu_indices(len(a), 1)] if i0 == j0 else exc.ravel()
             tot_exc += float(np.sqrt(vals).sum())
@@ -364,8 +362,7 @@ def _block_lag_eff(sub: np.ndarray) -> float:
     return w_n / (1.0 + (w_n - 1) * (tot_exc / max(tot_pairs, 1)))
 
 
-def _lag_eff_walkers(mat: np.ndarray, rep_id: np.ndarray | None = None, uniq: np.ndarray | None = None) -> float:
-    """Estimate min Kish effective walkers across replicates on raw and AR(1)-whitened series."""
+def _lag_eff_walkers(mat, rep_id=None, uniq=None):
     subs = [mat] if (rep_id is None or uniq is None) else [mat[rep_id == rv] for rv in uniq]
     effs = []
     for sub in subs:
@@ -379,8 +376,7 @@ def _lag_eff_walkers(mat: np.ndarray, rep_id: np.ndarray | None = None, uniq: np
     return min(effs)
 
 
-def _rep_batch_ess(mat: np.ndarray, means: np.ndarray) -> float:
-    """Flegal-Jones replicate batch-means ESS (threshold-free; catches weak widespread delayed dependence)."""
+def _rep_batch_ess(mat, means):
     s_len = mat.shape[1]
     if s_len < 16:
         return float("inf")
@@ -395,34 +391,31 @@ def _rep_batch_ess(mat: np.ndarray, means: np.ndarray) -> float:
         trim = means[:, :b_cnt * b_len].reshape(means.shape[0], b_cnt, b_len).mean(axis=2).ravel()
         vb = float(np.var(trim, ddof=1))
         if vb > 1e-30:
-            best = min(best, (float(means.shape[0] * s_len) / float(b_len)) * (var_x / vb))
+            best = min(best, (means.shape[0] * s_len / b_len) * (var_x / vb))
     return best
 
 
-def _rep_eff_walkers(
-    mats: tuple[np.ndarray, ...], r_means: list[np.ndarray], rep_id: np.ndarray, uniq: np.ndarray, min_c: int,
-) -> float | None:
+def _rep_eff_walkers(mats, r_means, rep_id, uniq, min_c):
     ratios = [float(np.var(m)) / vm if (vm := float(np.var(rm))) > 1e-30 else None for m, rm in zip(mats, r_means)]
     if any(r is None or not math.isfinite(r) for r in ratios):
         return None
     w_lag = min(_lag_eff_walkers(m, rep_id, uniq) for m in mats[1:])
-    w_eff = min(float(min_c), w_lag, *(float(r) for r in ratios if r is not None))
+    w_eff = min(float(min_c), w_lag, *ratios)
     return w_eff if math.isfinite(w_eff) else 0.0
 
 
-def _unclustered_lag_cap(arr: np.ndarray, mats: tuple[np.ndarray, ...], w_ess: float) -> float:
-    """Guard against duplicated, shifted, or independently permuted chains regardless of replicate_id."""
+def _unclustered_lag_cap(arr, mats, w_ess):
     n_ch, s_len = arr.shape
     if n_ch < 2:
         return w_ess
     w_lag = min(_lag_eff_walkers(m) for m in mats[1:])
     if not math.isfinite(w_lag) or w_lag <= 0.0:
         return 0.0
-    capped = min(w_ess, (w_ess / float(n_ch)) * w_lag)
-    lag_cap = min(capped, w_lag * float(s_len)) if w_lag < 0.9 * float(n_ch) else capped
-    if s_len >= 16 and float(np.median([np.unique(r).size for r in arr])) >= 0.5 * float(s_len):
+    capped = min(w_ess, (w_ess / n_ch) * w_lag)
+    lag_cap = min(capped, w_lag * s_len) if w_lag < 0.9 * n_ch else capped
+    if s_len >= 16 and float(np.median([np.unique(r).size for r in arr])) >= 0.5 * s_len:
         if (n_dist := int(np.unique(np.sort(arr, axis=1), axis=0).shape[0])) < n_ch:
-            lag_cap = min(lag_cap, (w_ess / float(n_ch)) * float(n_dist), float(n_dist * s_len))
+            lag_cap = min(lag_cap, (w_ess / n_ch) * n_dist, float(n_dist * s_len))
     return lag_cap
 
 
@@ -435,7 +428,7 @@ def effective_bulk_ess(chains_draws: np.ndarray, rep_id: np.ndarray | None = Non
     if arr.ndim != 2:
         return w_ess
     folded_raw = np.abs(arr - float(np.median(arr)))
-    mats: tuple[np.ndarray, ...] = (arr, _rank_norm(arr))
+    mats = (arr, _rank_norm(arr))
     if not is_constant_array(folded_raw):
         mats = (*mats, _rank_norm(folded_raw))
     g_cap = _unclustered_lag_cap(arr, mats, w_ess)

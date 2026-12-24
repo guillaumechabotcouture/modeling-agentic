@@ -6,15 +6,7 @@ symlink refusal, and template archival. Zero domain literals.
 """
 from __future__ import annotations
 
-import csv
-import dataclasses
-import hashlib
-import json
-import math
-import os
-import re
-import stat
-import threading
+import csv, dataclasses, hashlib, json, math, os, re, stat, threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -72,27 +64,19 @@ __all__ = [
     "write_json_nofollow",
 ]
 
-_SUPPORT_DIRS = ("scripts", "calib", "analysis")
-_SUPPORT_EXTS = frozenset({".py", ".yaml", ".yml", ".json", ".toml", ".txt", ".md", ".sh", ".cfg", ".ini", ".r", ".R"})
 _SUPPORT_MAX_BYTES = 2 * 1024 * 1024
 
-_WAPE_KEYS = ("pooled_wape", "equal_group_wape", "wape", "overall_wape", "mean_wape")
 _POINT_COLS = ("point", "median", "mean", "value", "p50")
 _LO_COLS = ("ci_low", "lo", "p05", "ci_lo", "q05", "low")
 _HI_COLS = ("ci_high", "hi", "p95", "ci_hi", "q95", "high")
-_INDEX_COLS = frozenset({"scenario", "period", "seed", "draw_id", "stratum"})
 _BRIEF_TOKEN_RE = re.compile(r"\{\{(R:[^{}\s]+)\}\}")
 _RESIDUAL_REF_RE = re.compile(r"\{\{\s*R:[^}]*\}\}")
-_CLOSED_BRACES_RE = re.compile(r"\{\{[^}]*\}\}")
 _UNCLOSED_REF_RE = re.compile(r"\{\{\s*R:[^\n]*")
 
 
 def get_field(obj: Any, name: str, default: Any = None) -> Any:
     """Safely read a key or attribute from a mapping or dataclass."""
     return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
-
-
-_get_field = get_field
 
 
 def write_json_nofollow(path: Path, payload: Mapping[str, Any]) -> Path:
@@ -107,68 +91,66 @@ def extract_wape(report: Any, *, conservative: bool = False) -> float | None:
     """Extract finite WAPE scalar from a split report mapping or dataclass."""
     if report is None:
         return None
-    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := fin_float(_get_field(report, k))) is not None]):
+    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := fin_float(get_field(report, k))) is not None]):
         return max(vals)
-    return next((v for k in _WAPE_KEYS if (v := fin_float(_get_field(report, k))) is not None), None)
+    return next(
+        (
+            v
+            for k in ("pooled_wape", "equal_group_wape", "wape", "overall_wape", "mean_wape")
+            if (v := fin_float(get_field(report, k))) is not None
+        ),
+        None,
+    )
 
 
-def _first_float(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
+def _first_float(row, keys):
     return next((v for k in keys if (v := fin_float(row.get(k))) is not None), None)
 
 
-def _emit_group_token(tokens: dict[str, Any], scen: str, tgt: str, rows: Sequence[Mapping[str, Any]]) -> None:
-    if len(rows) == 1:
-        row = rows[0]
-        for suf, cols in (("point", _POINT_COLS), ("lo", _LO_COLS), ("hi", _HI_COLS)):
-            if (val := _first_float(row, cols)) is not None:
-                tokens[f"R:scen:{scen}:{tgt}:{suf}"] = val
-        return
-    for row in rows:
-        per = str(row.get("period", "")).strip()
-        if per and (pt := _first_float(row, _POINT_COLS)) is not None:
-            tokens[f"R:scen:{scen}:{tgt}:{per}:point"] = pt
-
-
-def _populate_long_scenarios(
-    rows: Sequence[Mapping[str, Any]], tgt_col: str, tokens: dict[str, Any], skip_targets: frozenset[str] = frozenset(),
-) -> None:
-    grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+def _populate_long_scenarios(rows, tgt_col, tokens, skip_targets=frozenset()):
+    grouped = {}
     for row in rows:
         scen, tgt = str(row.get("scenario", "")).strip(), str(row.get(tgt_col, "")).strip()
         if scen and tgt and tgt not in skip_targets:
             grouped.setdefault((scen, tgt), []).append(row)
     for (scen, tgt), grp in sorted(grouped.items()):
-        _emit_group_token(tokens, scen, tgt, grp)
+        if len(grp) == 1:
+            for suf, cols in (("point", _POINT_COLS), ("lo", _LO_COLS), ("hi", _HI_COLS)):
+                if (val := _first_float(grp[0], cols)) is not None:
+                    tokens[f"R:scen:{scen}:{tgt}:{suf}"] = val
+        else:
+            for row in grp:
+                per = str(row.get("period", "")).strip()
+                if per and (pt := _first_float(row, _POINT_COLS)) is not None:
+                    tokens[f"R:scen:{scen}:{tgt}:{per}:point"] = pt
 
 
-def _load_scenario_rows(receipt: Any, app_dir: Path) -> list[Mapping[str, Any]]:
-    if rows := list(_get_field(receipt, "scenarios_rows") or ()):
+def _load_scenario_rows(receipt, app_dir):
+    if rows := list(get_field(receipt, "scenarios_rows") or ()):
         return rows
-    csv_path_raw = _get_field(receipt, "scenarios_csv_path")
-    if not csv_path_raw:
+    if not (csv_path_raw := get_field(receipt, "scenarios_csv_path")):
         return []
     csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
     if not csv_path.is_file() or csv_path.is_symlink():
         return []
-    expected_sha = str(_get_field(receipt, "scenarios_sha256", "") or "")
+    expected_sha = str(get_field(receipt, "scenarios_sha256", "") or "")
     if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
         raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         return list(csv.DictReader(fh))
 
 
-def _populate_scenario_tokens(
-    receipt: Any, tokens: dict[str, Any], app_dir: Path, skip_targets: frozenset[str] = frozenset(),
-) -> None:
+def _populate_scenario_tokens(receipt, tokens, app_dir, skip_targets=frozenset()):
     rows = _load_scenario_rows(receipt, app_dir)
     if not rows or "scenario" not in rows[0]:
         return
     fnames = list(rows[0].keys())
-    if (tgt_col := next((c for c in ("target_id", "target", "metric") if c in fnames), "")):
+    if tgt_col := next((c for c in ("target_id", "target", "metric") if c in fnames), ""):
         _populate_long_scenarios(rows, tgt_col, tokens, skip_targets)
         return
-    t_cols = [c for c in fnames if c and c not in _INDEX_COLS and c not in skip_targets]
-    by_scen: dict[str, list[Mapping[str, Any]]] = {}
+    idx_cols = {"scenario", "period", "seed", "draw_id", "stratum"}
+    t_cols = [c for c in fnames if c and c not in idx_cols and c not in skip_targets]
+    by_scen = {}
     for row in rows:
         if scen := str(row.get("scenario", "")).strip():
             by_scen.setdefault(scen, []).append(row)
@@ -177,31 +159,30 @@ def _populate_scenario_tokens(
             tokens.update({f"R:scen:{scen}:{c}:point": v for c in t_cols if (v := fin_float(grp[0].get(c))) is not None})
 
 
-def _populate_holdout_tokens(report: Any, tokens: dict[str, Any]) -> None:
+def _populate_holdout_tokens(report, tokens):
     if (wape := extract_wape(report)) is not None:
         tokens["R:holdout_wape"] = wape
     for attr, tok in (
         ("coverage_95", "R:holdout_coverage"), ("coverage_90", "R:holdout_coverage"),
         ("coverage", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"), ("crps", "R:holdout_crps"),
     ):
-        if tok not in tokens and (val := fin_float(_get_field(report, attr))) is not None:
+        if tok not in tokens and (val := fin_float(get_field(report, attr))) is not None:
             tokens[tok] = val
     for field_name, tmpl in (("per_target", "R:holdout:{}:wape"), ("per_stratum", "R:holdout:stratum:{}:wape")):
-        sub_map = _get_field(report, field_name)
-        if isinstance(sub_map, Mapping):
+        if isinstance(sub_map := get_field(report, field_name), Mapping):
             for sid, sub in sorted(sub_map.items()):
                 if (w := extract_wape(sub)) is not None:
                     tokens[tmpl.format(sid)] = w
 
 
-def _set_scalar_token(tokens: dict[str, Any], key: str, val: Any) -> None:
+def _set_scalar_token(tokens, key, val):
     if (num := fin_float(val)) is not None:
         tokens[key] = num
     elif isinstance(val, str):
         tokens[key] = val
 
 
-def _emit_table_tokens(rows: Any, id_key: str, prefix: str, fields: Sequence[tuple[str, str]], tokens: dict[str, Any]) -> None:
+def _emit_table_tokens(rows, id_key, prefix, fields, tokens):
     if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
         return
     for row in rows:
@@ -211,7 +192,7 @@ def _emit_table_tokens(rows: Any, id_key: str, prefix: str, fields: Sequence[tup
                     _set_scalar_token(tokens, f"{prefix}:{rid}:{suf}", row[fk])
 
 
-def _populate_cea_tokens(cea: Any, tokens: dict[str, Any], *, withheld: bool = False) -> None:
+def _populate_cea_tokens(cea, tokens, *, withheld=False):
     if not isinstance(cea, Mapping):
         return
     if withheld:
@@ -239,26 +220,26 @@ def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
     """Render authoritative immutable output/host_numbers.json reference tokens."""
     decision = holdout_receipt.decision
     withheld = decision.verdict.value == "WITHHELD"
-    tokens: dict[str, Any] = {
+    tokens = {
         "R:meta:committed_digest": str(holdout_receipt.committed_digest),
         "R:meta:holdout_looks": int(holdout_receipt.holdout_looks),
         "R:decision:verdict": decision.verdict.value,
         "R:decision:stage2a_unlock_allowed": bool(decision.stage2a_unlock_allowed),
         **{f"R:claim:{cid}:tier": tier.value for cid, tier in sorted(decision.claim_tiers.items())},
     }
-    if (cutoff := _get_field(holdout_receipt, "policy_information_cutoff")) is not None:
+    if (cutoff := get_field(holdout_receipt, "policy_information_cutoff")) is not None:
         tokens["R:meta:policy_information_cutoff"] = (
             cutoff if isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool) else str(cutoff)
         )
-    cea = _get_field(holdout_receipt, "cea_summary")
-    _populate_holdout_tokens(_get_field(holdout_receipt, "holdout_report"), tokens)
+    cea = get_field(holdout_receipt, "cea_summary")
+    _populate_holdout_tokens(get_field(holdout_receipt, "holdout_report"), tokens)
     if not withheld:
         _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir))
     _populate_cea_tokens(cea, tokens, withheld=withheld)
     return write_json_nofollow(Path(app_dir) / "output" / "host_numbers.json", tokens)
 
 
-def _format_brief_value(val: Any) -> str:
+def _format_brief_value(val):
     if not isinstance(val, float) or not math.isfinite(val):
         return str(val)
     if val == 0.0:
@@ -269,15 +250,15 @@ def _format_brief_value(val: Any) -> str:
     return f"{val:.2f}".rstrip("0").rstrip(".") if 1e3 <= av < 1e6 else f"{val:.4g}"
 
 
-def _find_malformed_tokens(rendered: str, unmatched: Sequence[str]) -> list[str]:
+def _find_malformed_tokens(rendered, unmatched):
     unmatched_full = {f"{{{{{k}}}}}" for k in unmatched}
     bad = [m for m in _RESIDUAL_REF_RE.findall(rendered) if m not in unmatched_full]
-    stripped = _CLOSED_BRACES_RE.sub("", rendered)
+    stripped = re.sub(r"\{\{[^}]*\}\}", "", rendered)
     bad.extend(m.strip() for m in _UNCLOSED_REF_RE.findall(stripped))
     return list(dict.fromkeys(bad))
 
 
-def _resolve_brief_source(src_brief: Path, template_path: Path, dest: Path, replace_primary: bool) -> tuple[str, bool]:
+def _resolve_brief_source(src_brief, template_path, dest, replace_primary):
     src_text = read_text_nofollow(src_brief)
     has_refs = bool(_BRIEF_TOKEN_RE.search(src_text) or _RESIDUAL_REF_RE.search(src_text) or _UNCLOSED_REF_RE.search(src_text))
     reuse = bool(replace_primary and template_path.is_file() and dest.is_file() and not has_refs and src_text == read_text_nofollow(dest))
@@ -305,10 +286,9 @@ def render_publication_brief(
     numbers = json.loads(read_text_nofollow(src_nums))
     if not isinstance(numbers, Mapping):
         raise SchemaError("host_numbers.json must contain a JSON object")
-    replaced = 0
-    unmatched: list[str] = []
+    replaced, unmatched = 0, []
 
-    def _sub(match: re.Match[str]) -> str:
+    def _sub(match):
         nonlocal replaced
         key = match.group(1)
         if key in numbers:
@@ -323,16 +303,14 @@ def render_publication_brief(
     untok = audit_untokenized_brief_numbers(raw_brief)
     write_text_atomic(dest, rendered)
     render_ok = not unmatched_dedup and not malformed
-    primary_replaced = False
     if replace_primary:
         if not reuse_archived:
             write_text_atomic(template_path, raw_brief)
         if render_ok:
             write_text_atomic(src_brief, rendered)
-            primary_replaced = True
     return {
         "rendered_path": str(dest),
-        "primary_replaced": primary_replaced,
+        "primary_replaced": bool(replace_primary and render_ok),
         "template_path": str(template_path) if replace_primary else None,
         "n_replaced": replaced,
         "unmatched_tokens": unmatched_dedup,
@@ -342,7 +320,7 @@ def render_publication_brief(
     }
 
 
-def _brief_err(msg: str) -> tuple[dict[str, Any], str]:
+def _brief_err(msg):
     return {
         "rendered_path": None, "primary_replaced": False, "template_path": None, "n_replaced": 0,
         "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False, "error": msg,
@@ -366,11 +344,15 @@ def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, A
     return (br, f"brief_render: unmatched={unm}, malformed={malf}") if (unm or malf) else (br, None)
 
 
-def _deadline_note(deadline_s: float | None) -> str:
+def _deadline_note(deadline_s):
     if deadline_s is None:
         return ""
     dl_min = max(1, int(round(deadline_s / 60.0)))
     return f"Wall-clock deadline: ~{dl_min} min ({int(deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+
+
+def _json_block(items):
+    return f"```json\n{json.dumps(items, indent=2, sort_keys=True)}\n```\n"
 
 
 def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: float | None = None) -> str:
@@ -381,8 +363,8 @@ def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: floa
 def compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
     """Compose a typed Stage-2a repair prompt from deduplicated host violations."""
     viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
-    payload = json.dumps([viol_to_dict(v) for v in {(v.code, v.subject, v.detail): v for v in viols}.values()], indent=2, sort_keys=True)
-    return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n```json\n{payload}\n```\n"
+    items = [viol_to_dict(v) for v in {(v.code, v.subject, v.detail): v for v in viols}.values()]
+    return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n{_json_block(items)}"
 
 
 def compose_critic_prompt(app_dir: Path, committed_digest: str, claim_ids: Sequence[str], s2a_path: Path) -> str:
@@ -403,7 +385,6 @@ def compose_critic_repair_prompt(
     prior_rejection_reason: str | None = None,
 ) -> str:
     """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
-    payload = json.dumps([f.to_dict() for f in findings], indent=2, sort_keys=True)
     sup = "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n" if has_support else ""
     dl = _deadline_note(deadline_s)
     rej = (
@@ -412,7 +393,10 @@ def compose_critic_repair_prompt(
         if prior_rejection_reason
         else ""
     )
-    return f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n{sup}{dl}{rej}```json\n{payload}\n```\n"
+    return (
+        f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n"
+        f"{sup}{dl}{rej}{_json_block([f.to_dict() for f in findings])}"
+    )
 
 
 def compose_critic_closure_prompt(
@@ -424,11 +408,10 @@ def compose_critic_closure_prompt(
 ) -> str:
     """Compose the cross-family read-only critic closure prompt for a repaired digest."""
     prev_d, new_d = digests
-    payload = json.dumps([f.to_dict() for f in open_findings], indent=2, sort_keys=True)
     return (
         f"{V5_CRITIC_CLOSURE_PROMPT}\nWorkspace: `{work_dir}`\nPrevious artifact_digest: `{prev_d}`\n"
         f"New artifact_digest: `{new_d}`\nDeclared claim_ids: {json.dumps(list(claim_ids))}\n"
-        f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n```json\n{payload}\n```\n"
+        f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n{_json_block([f.to_dict() for f in open_findings])}"
     )
 
 
@@ -437,7 +420,7 @@ def compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Pat
     return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
 
 
-def _filter_cal_cols(cols: dict[str, Any], cal: set[str]) -> dict[str, Any]:
+def _filter_cal_cols(cols, cal):
     return {k: v for k, v in cols.items() if k in cal or k.split("[", 1)[0] in cal} if cal else cols
 
 
@@ -499,7 +482,7 @@ def rank_key_json(rank_key: tuple[int, int, int, int, int, float]) -> list[Any]:
     ]
 
 
-def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
+def _has_symlink_ancestor(path, stop_at):
     cur = path
     while True:
         if cur.is_symlink():
@@ -509,36 +492,30 @@ def _has_symlink_ancestor(path: Path, stop_at: Path) -> bool:
         cur = cur.parent
 
 
-def _is_allowed_support_file(path: Path, sub_root: Path) -> bool:
-    if _has_symlink_ancestor(path, sub_root) or not path.is_file():
-        return False
-    rel_parts = path.relative_to(sub_root).parts
-    if any(p.startswith(".") or p == "__pycache__" for p in rel_parts):
-        return False
-    if path.suffix not in _SUPPORT_EXTS:
-        return False
-    try:
-        return path.stat().st_size <= _SUPPORT_MAX_BYTES
-    except OSError:
-        return False
-
-
 _O_NF = getattr(os, "O_NOFOLLOW", 0)
 _O_DIR = getattr(os, "O_DIRECTORY", 0)
-_O_NB = getattr(os, "O_NONBLOCK", 0)
+_SUPPORT_EXTS = {".py", ".yaml", ".yml", ".json", ".toml", ".txt", ".md", ".sh", ".cfg", ".ini", ".r", ".R"}
 
 
-def _iter_support_rels(root: Path):
-    for sub in _SUPPORT_DIRS:
+def _iter_support_rels(root):
+    for sub in ("scripts", "calib", "analysis"):
         sub_root = root / sub
         if sub_root.is_symlink() or not sub_root.is_dir():
             continue
         for item in sorted(sub_root.rglob("*")):
-            if _is_allowed_support_file(item, sub_root):
-                yield Path(sub) / item.relative_to(sub_root)
+            if (
+                not _has_symlink_ancestor(item, sub_root) and item.is_file()
+                and not any(p.startswith(".") or p == "__pycache__" for p in item.relative_to(sub_root).parts)
+                and item.suffix in _SUPPORT_EXTS
+            ):
+                try:
+                    if item.stat().st_size <= _SUPPORT_MAX_BYTES:
+                        yield Path(sub) / item.relative_to(sub_root)
+                except OSError:
+                    pass
 
 
-def _open_dir_confined(root: Path, parts: Sequence[str], *, create: bool) -> int:
+def _open_dir_confined(root, parts, *, create):
     """Open root/parts via chained dir_fd + O_DIRECTORY | O_NOFOLLOW; raises OSError on any symlink."""
     cur_fd = os.open(root, os.O_RDONLY | _O_DIR | _O_NF)
     try:
@@ -565,7 +542,7 @@ def _safe_copy_confined(src_root: Path, src_rel: Path, dst_root: Path, dst_rel: 
     created = False
     try:
         sdir = _open_dir_confined(src_root, src_rel.parts[:-1], create=False)
-        sfd = os.open(src_rel.name, os.O_RDONLY | _O_NF | _O_NB, dir_fd=sdir)
+        sfd = os.open(src_rel.name, os.O_RDONLY | _O_NF | getattr(os, "O_NONBLOCK", 0), dir_fd=sdir)
         st = os.fstat(sfd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > _SUPPORT_MAX_BYTES:
             return False
@@ -596,7 +573,7 @@ def _safe_copy_confined(src_root: Path, src_rel: Path, dst_root: Path, dst_rel: 
                     pass
 
 
-def _rmtree_at(parent_fd: int, name: str) -> None:
+def _rmtree_at(parent_fd, name):
     """Recursively delete name under parent_fd using dir_fd + O_NOFOLLOW (never follows symlinks)."""
     fd = os.open(name, os.O_RDONLY | _O_DIR | _O_NF, dir_fd=parent_fd)
     try:
@@ -610,33 +587,26 @@ def _rmtree_at(parent_fd: int, name: str) -> None:
     os.rmdir(name, dir_fd=parent_fd)
 
 
-def _clear_snapshot_dest(state_dir: Path, safe_dig: str) -> bool:
-    sup_fd = -1
-    try:
-        sup_fd = _open_dir_confined(state_dir, ("repair_support",), create=False)
-        _rmtree_at(sup_fd, safe_dig)
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    finally:
-        if sup_fd >= 0:
-            os.close(sup_fd)
-
-
-def _is_plain_dir(p: Path | None) -> bool:
+def _is_plain_dir(p):
     return p is not None and not p.is_symlink() and p.is_dir()
 
 
 def snapshot_repair_support(src_dir: Path, state_dir: Path, digest: str) -> Path | None:
     """Snapshot symlink-free regular calibration/analysis source files privately under state_dir."""
     safe_dig = re.sub(r"[^A-Za-z0-9_.-]+", "_", digest or "")
-    if (
-        not _is_plain_dir(src_dir) or not _is_plain_dir(state_dir)
-        or safe_dig in ("", ".", "..") or not _clear_snapshot_dest(state_dir, safe_dig)
-    ):
+    if not _is_plain_dir(src_dir) or not _is_plain_dir(state_dir) or safe_dig in ("", ".", ".."):
         return None
+    sup_fd = -1
+    try:
+        sup_fd = _open_dir_confined(state_dir, ("repair_support",), create=False)
+        _rmtree_at(sup_fd, safe_dig)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    finally:
+        if sup_fd >= 0:
+            os.close(sup_fd)
     copied = sum(
         1 for rel in _iter_support_rels(src_dir)
         if _safe_copy_confined(src_dir, rel, state_dir, Path("repair_support") / safe_dig / rel)
@@ -689,7 +659,7 @@ def run_builder_with_deadline(
         pool.shutdown(wait=done_ok, cancel_futures=True)
 
 
-def _run_preflight_probes(app_root: Path, manifest: ManifestV2, pol: PolicyThresholds, opts: Mapping[str, Any], probes_fn: Any):
+def _run_preflight_probes(app_root, manifest, pol, opts, probes_fn):
     orig, hor, act = opts.get("origin"), opts.get("horizon"), opts.get("active")
     if orig is None or hor is None or int(hor) < 1 or not act or not manifest.contract_levers:
         msg = "--probes requires --origin, --horizon (>=1), --active, and declared contract_levers"
@@ -712,7 +682,7 @@ def run_preflight(
 ) -> tuple[dict[str, Any], int]:
     """Run local manifest, digest, posterior, optional cleanroom smoke, and optional probe checks."""
     pol, app_root = PolicyThresholds(), app_dir.resolve()
-    payload: dict[str, Any] = {
+    payload = {
         "ok": False, "app_dir": str(app_root), "committed_digest": None,
         "manifest_ok": False, "posterior_ok": False, "smoke_ok": None, "probes_ok": None, "violations": [],
     }

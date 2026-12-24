@@ -10,7 +10,7 @@ import math
 import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Iterable, Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence, get_args
 
 import yaml
 
@@ -30,27 +30,11 @@ HealthDirection = Literal["benefit", "burden"]
 AggregationKind = Literal["sum", "mean", "last"]
 EstimandReducer = Literal["sum", "snapshot", "mean", "last"]
 EstimandContrast = Literal["level", "difference", "relative_reduction"]
-ParameterRole = Literal["calibrated", "marginalized", "prior_propagated", "operational_psa"]
+ParameterRole = Literal["calibrated", "marginalized", "prior_propagated", "operational_psa", "fixed_assumption"]
 FindingImpact = Literal["pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"]
 RemediationKind = Literal["model", "analysis", "external_evidence", "host_contract"]
 ClosureResolution = Literal["resolved", "evidence_limited", "wont_fix"]
 
-_INFERENCE_KINDS = frozenset({"mcmc", "smc", "abc_smc", "surrogate_smc"})
-_ENGINE_KINDS = frozenset({"deterministic_ode", "stochastic_compartmental", "stochastic_abm"})
-_DISCRETIZATION_KINDS = frozenset({"fixed_dt", "exact_ssa", "adaptive_ode"})
-_TARGET_KINDS = frozenset({"observable", "health_flow", "resource_flow", "cost_flow", "event_metric", "conservation"})
-_SOURCE_TYPES = frozenset({"measured", "modelled"})
-_FLOW_ROLES = frozenset({"treated", "billed", "wasted", "screened_negative"})
-_CONSERVATION_ROLES = frozenset({"min_state", "total_mass", "ledger_residual"})
-_COST_ROLES = frozenset({"total", "component"})
-_HEALTH_DIRECTIONS = frozenset({"benefit", "burden"})
-_AGG_KINDS = frozenset({"sum", "mean", "last"})
-_ESTIMAND_REDUCERS = frozenset({"sum", "snapshot", "mean", "last"})
-_ESTIMAND_CONTRASTS = frozenset({"level", "difference", "relative_reduction"})
-_PARAM_ROLES = frozenset({"calibrated", "marginalized", "prior_propagated", "operational_psa"})
-_IMPACTS = frozenset({"pivotal_direction", "pivotal_magnitude", "methodology_caveat", "minor"})
-_REMEDIATIONS = frozenset({"model", "analysis", "external_evidence", "host_contract"})
-_RESOLUTIONS = frozenset({"resolved", "evidence_limited", "wont_fix"})
 _VALID_FAILURE_NAMES = frozenset(c.value for c in FailureCode)
 _CALLABLE_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -63,7 +47,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
     """YAML SafeLoader rejecting duplicate mapping keys."""
 
 
-def no_dup_json_pairs(pairs: Iterable[tuple[Any, Any]], ctx: str = "JSON") -> dict[Any, Any]:
+def no_dup_json_pairs(pairs: Any, ctx: str = "JSON") -> dict[Any, Any]:
     """Build a dict from key-value pairs, raising SchemaError on duplicate keys."""
     out: dict[Any, Any] = {}
     for k, v in pairs:
@@ -96,20 +80,20 @@ def read_unique_yaml(raw_text: str) -> Any:
         raise SchemaError(f"YAML parse error: {exc}") from exc
 
 
-def _req_mapping(raw: Any, ctx: str) -> Mapping[str, Any]:
+def _req_mapping(raw, ctx):
     if not isinstance(raw, Mapping):
         raise SchemaError(f"{ctx}: expected mapping, got {type(raw).__name__}")
     return raw
 
 
-def _deny_unknown(mapping: Mapping[str, Any], dc_cls: type[Any], ctx: str) -> None:
+def _deny_unknown(mapping, dc_cls, ctx):
     allowed = {f.name for f in fields(dc_cls)}
     unknown = sorted(str(k) for k in mapping if k not in allowed)
     if unknown:
         raise SchemaError(f"{ctx}: unknown keys {unknown}")
 
 
-def _req_finite(value: Any, ctx: str) -> float:
+def _req_finite(value, ctx):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise SchemaError(f"{ctx}: expected finite number, got {type(value).__name__}")
     try:
@@ -121,17 +105,17 @@ def _req_finite(value: Any, ctx: str) -> float:
     return out
 
 
-def _opt_finite(value: Any, ctx: str) -> float | None:
+def _opt_finite(value, ctx):
     return None if value is None else _req_finite(value, ctx)
 
 
-def _req_bool(value: Any, ctx: str) -> bool:
+def _req_bool(value, ctx):
     if not isinstance(value, bool):
         raise SchemaError(f"{ctx}: expected bool, got {type(value).__name__}")
     return value
 
 
-def _req_int(value: Any, ctx: str, *, min_value: int | None = None) -> int:
+def _req_int(value, ctx, *, min_value=None):
     if isinstance(value, bool) or not isinstance(value, int):
         raise SchemaError(f"{ctx}: expected int, got {type(value).__name__}")
     if min_value is not None and value < min_value:
@@ -139,7 +123,7 @@ def _req_int(value: Any, ctx: str, *, min_value: int | None = None) -> int:
     return value
 
 
-def _req_str(value: Any, ctx: str, *, allow_empty: bool = False, strip: bool = False) -> str:
+def _req_str(value, ctx, *, allow_empty=False, strip=False):
     if not isinstance(value, str):
         raise SchemaError(f"{ctx}: expected str, got {type(value).__name__}")
     if not allow_empty and not value.strip():
@@ -147,40 +131,41 @@ def _req_str(value: Any, ctx: str, *, allow_empty: bool = False, strip: bool = F
     return value.strip() if strip else value
 
 
-def _opt_str(value: Any, ctx: str) -> str | None:
+def _opt_str(value, ctx):
     return None if value is None else _req_str(value, ctx)
 
 
-def _req_choice(value: Any, allowed: frozenset[str], ctx: str) -> Any:
+def _req_choice(value, literal_tp, ctx):
+    opts = get_args(literal_tp)
     text = _req_str(value, ctx)
-    if text not in allowed:
-        raise SchemaError(f"{ctx}: {text!r} not in {sorted(allowed)}")
+    if text not in opts:
+        raise SchemaError(f"{ctx}: {text!r} not in {sorted(opts)}")
     return text
 
 
-def _req_seq(value: Any, ctx: str) -> Sequence[Any]:
+def _req_seq(value, ctx):
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
         raise SchemaError(f"{ctx}: expected sequence, got {type(value).__name__}")
     return value
 
 
-def _req_str_tuple(value: Any, ctx: str) -> tuple[str, ...]:
+def _req_str_tuple(value, ctx):
     return tuple(_req_str(item, f"{ctx}[{i}]") for i, item in enumerate(_req_seq(value, ctx)))
 
 
-def _req_str_dict(value: Any, ctx: str) -> dict[str, str]:
+def _req_str_dict(value, ctx):
     return {_req_str(k, f"{ctx}.key"): _req_str(v, f"{ctx}[{k!r}]") for k, v in _req_mapping(value, ctx).items()}
 
 
-def _check_unique(ids: Sequence[str], ctx: str) -> None:
-    seen: set[str] = set()
+def _check_unique(ids, ctx):
+    seen = set()
     for item in ids:
         if item in seen:
             raise SchemaError(f"{ctx}: duplicate identifier {item!r}")
         seen.add(item)
 
 
-def _validate_invariants(entries: Sequence[str]) -> None:
+def _validate_invariants(entries):
     _check_unique(entries, "ManifestV2.invariants")
     for item in entries:
         text = _req_str(item, "ManifestV2.invariants")
@@ -188,7 +173,7 @@ def _validate_invariants(entries: Sequence[str]) -> None:
             raise SchemaError(f"ManifestV2.invariants: invalid FailureCode or module:func ref {text!r}")
 
 
-def _validate_scoped_params(params: Sequence[ParameterSpec], active_ids: set[str]) -> None:
+def _validate_scoped_params(params, active_ids):
     seen_by_name: dict[str, set[str]] = {}
     for p in params:
         if p.hypothesis_ids is not None:
@@ -209,7 +194,7 @@ _ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _ISO_W_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
 
 
-def _bound_cmp_key(value: Any, ctx: str) -> tuple[str, Any] | None:
+def _bound_cmp_key(value, ctx):
     if value is None:
         return None
     if isinstance(value, bool):
@@ -232,19 +217,23 @@ def _bound_cmp_key(value: Any, ctx: str) -> tuple[str, Any] | None:
     raise SchemaError(f"{ctx}: period bound must be int, float, or ISO period string, got {text!r}")
 
 
-def _validate_estimands(estimands: Sequence[EstimandSpec], targets: Sequence[TargetSpec]) -> None:
+def _check_period_bounds(ps, pe, ctx):
+    lo_k = _bound_cmp_key(ps, f"{ctx}.period_start")
+    hi_k = _bound_cmp_key(pe, f"{ctx}.period_end")
+    if lo_k is not None and hi_k is not None and lo_k[0] == hi_k[0] and lo_k[1] > hi_k[1]:
+        raise SchemaError(f"{ctx}: period_start ({ps!r}) > period_end ({pe!r})")
+
+
+def _validate_estimands(estimands, targets):
     _check_unique([e.estimand_id for e in estimands], "ManifestV2.estimands")
     by_tid = {t.target_id: t for t in targets}
-    reserved: set[str] = set(by_tid)
+    reserved = set(by_tid)
     for tid in by_tid:
         reserved.update((f"incremental_{tid}", f"{tid}_averted", f"{tid}_pct_change", f"{tid}_pct_reduction"))
     for e in estimands:
         if e.estimand_id in reserved:
-            raise SchemaError(
-                f"EstimandSpec({e.estimand_id}): estimand_id collides with target or default contrast name"
-            )
-        t = by_tid.get(e.target_id)
-        if t is None:
+            raise SchemaError(f"EstimandSpec({e.estimand_id}): estimand_id collides with target or default contrast name")
+        if (t := by_tid.get(e.target_id)) is None:
             raise SchemaError(f"EstimandSpec({e.estimand_id}): unknown target_id {e.target_id!r}")
         if e.reducer == "sum":
             additive = t.kind in ("health_flow", "resource_flow", "cost_flow") or t.aggregation == "sum"
@@ -254,7 +243,15 @@ def _validate_estimands(estimands: Sequence[EstimandSpec], targets: Sequence[Tar
                 )
 
 
-def _from_mapping(cls: type[Any], raw: Any, ctx: str, tuple_fields: tuple[str, ...] = ()) -> Any:
+def _validate_trials(trials, estimands):
+    _check_unique([t.trial_id for t in trials], "ManifestV2.trials")
+    est_ids = {e.estimand_id for e in estimands}
+    for t in trials:
+        if t.estimand_id not in est_ids:
+            raise SchemaError(f"TrialSpec({t.trial_id}): unknown estimand_id {t.estimand_id!r}")
+
+
+def _from_mapping(cls, raw, ctx, tuple_fields=()):
     data = dict(_req_mapping(raw, ctx))
     _deny_unknown(data, cls, ctx)
     for fname in tuple_fields:
@@ -266,7 +263,12 @@ def _from_mapping(cls: type[Any], raw: Any, ctx: str, tuple_fields: tuple[str, .
         raise SchemaError(f"{ctx}: {exc}") from exc
 
 
-def _to_plain(obj: Any) -> Any:
+def _seq_items(data, key, item_cls, ctx, default=()):
+    raw_seq = data.get(key) if default is None else data.get(key, default)
+    return tuple(item_cls.from_dict(x, f"{key}[{i}]") for i, x in enumerate(_req_seq(raw_seq, f"{ctx}.{key}")))
+
+
+def _to_plain(obj):
     if isinstance(obj, (tuple, list)):
         return [_to_plain(v) for v in obj]
     if isinstance(obj, dict):
@@ -274,14 +276,15 @@ def _to_plain(obj: Any) -> Any:
     return obj
 
 
-def _strip_none(d: dict[str, Any], *keys: str) -> dict[str, Any]:
+def _strip_none(d, *keys):
     for k in keys:
-        if d.get(k) is None:
+        v = d.get(k)
+        if v is None or v is False or v == [] or v == ():
             d.pop(k, None)
     return d
 
 
-def _check_attrs(obj: Any, ctx: str, attrs: tuple[str, ...], *, opt: bool = False) -> None:
+def _check_attrs(obj, ctx, attrs, *, opt=False):
     fn = _opt_str if opt else _req_str
     for attr in attrs:
         fn(getattr(obj, attr), f"{ctx}.{attr}")
@@ -314,13 +317,14 @@ class HypothesisRef(_DictDC):
 
     def __post_init__(self) -> None:
         _req_str(self.id, "HypothesisRef.id")
-        weight = _req_finite(self.weight, f"HypothesisRef({self.id}).weight")
+        ctx = f"HypothesisRef({self.id})"
+        weight = _req_finite(self.weight, f"{ctx}.weight")
         if weight <= 0.0 or weight > 1.0:
-            raise SchemaError(f"HypothesisRef({self.id}).weight must lie in (0, 1], got {weight}")
-        _req_str(self.posterior_path, f"HypothesisRef({self.id}).posterior_path")
-        _req_choice(self.inference_kind, _INFERENCE_KINDS, f"HypothesisRef({self.id}).inference_kind")
-        _req_bool(self.uses_surrogate, f"HypothesisRef({self.id}).uses_surrogate")
-        _req_str_dict(self.fold_posteriors, f"HypothesisRef({self.id}).fold_posteriors")
+            raise SchemaError(f"{ctx}.weight must lie in (0, 1], got {weight}")
+        _req_str(self.posterior_path, f"{ctx}.posterior_path")
+        _req_choice(self.inference_kind, InferenceKind, f"{ctx}.inference_kind")
+        _req_bool(self.uses_surrogate, f"{ctx}.uses_surrogate")
+        _req_str_dict(self.fold_posteriors, f"{ctx}.fold_posteriors")
 
     @property
     def effective_uses_surrogate(self) -> bool:
@@ -353,8 +357,8 @@ class EngineSpec(_DictDC):
     _CTX = "engine"
 
     def __post_init__(self) -> None:
-        _req_choice(self.kind, _ENGINE_KINDS, "EngineSpec.kind")
-        _req_choice(self.discretization, _DISCRETIZATION_KINDS, "EngineSpec.discretization")
+        _req_choice(self.kind, EngineKind, "EngineSpec.kind")
+        _req_choice(self.discretization, DiscretizationKind, "EngineSpec.discretization")
         _req_bool(self.crn_in_place_efficacy, "EngineSpec.crn_in_place_efficacy")
         _req_bool(self.crn_zero_coverage, "EngineSpec.crn_zero_coverage")
         _req_int(self.probe_replicates, "EngineSpec.probe_replicates", min_value=1)
@@ -386,27 +390,27 @@ class TargetSpec(_DictDC):
 
     def __post_init__(self) -> None:
         tid = _req_str(self.target_id, "TargetSpec.target_id")
-        _req_choice(self.kind, _TARGET_KINDS, f"TargetSpec({tid}).kind")
-        for attr, allowed, req_kinds in (
-            ("flow_role", _FLOW_ROLES, None),
-            ("conservation_role", _CONSERVATION_ROLES, ("conservation",)),
-            ("cost_role", _COST_ROLES, ("cost_flow",)),
-            ("health_direction", _HEALTH_DIRECTIONS, ("health_flow", "observable")),
-            ("aggregation", _AGG_KINDS, None),
-            ("source_type", _SOURCE_TYPES, None),
+        ctx = f"TargetSpec({tid})"
+        _req_choice(self.kind, TargetKind, f"{ctx}.kind")
+        for attr, tp, req_kinds in (
+            ("flow_role", FlowRole, None),
+            ("conservation_role", ConservationRole, ("conservation",)),
+            ("cost_role", CostRole, ("cost_flow",)),
+            ("health_direction", HealthDirection, ("health_flow", "observable")),
+            ("aggregation", AggregationKind, None),
+            ("source_type", SourceType, None),
         ):
-            val = getattr(self, attr)
-            if val is not None:
-                _req_choice(val, allowed, f"TargetSpec({tid}).{attr}")
+            if (val := getattr(self, attr)) is not None:
+                _req_choice(val, tp, f"{ctx}.{attr}")
                 if req_kinds is not None and self.kind not in req_kinds:
-                    raise SchemaError(f"TargetSpec({tid}): {attr} only allowed on {'/'.join(req_kinds)} targets")
-        _check_attrs(self, f"TargetSpec({tid})", ("lever_id", "perspective", "cost_basis", "lever_priced_id", "unit"), opt=True)
+                    raise SchemaError(f"{ctx}: {attr} only allowed on {'/'.join(req_kinds)} targets")
+        _check_attrs(self, ctx, ("lever_id", "perspective", "cost_basis", "lever_priced_id", "unit"), opt=True)
         if self.lever_id is not None and self.lever_priced_id is not None and self.lever_id != self.lever_priced_id:
-            raise SchemaError(f"TargetSpec({tid}): conflicting lever_id and lever_priced_id")
+            raise SchemaError(f"{ctx}: conflicting lever_id and lever_priced_id")
         if self.kind == "resource_flow" and (self.lever_id is None or self.flow_role is None):
-            raise SchemaError(f"TargetSpec({tid}): resource_flow requires lever_id and flow_role")
+            raise SchemaError(f"{ctx}: resource_flow requires lever_id and flow_role")
         if self.kind == "cost_flow" and self.perspective is None:
-            raise SchemaError(f"TargetSpec({tid}): cost_flow requires perspective")
+            raise SchemaError(f"{ctx}: cost_flow requires perspective")
 
 
 @dataclass(frozen=True)
@@ -428,18 +432,54 @@ class EstimandSpec(_DictDC):
 
     def __post_init__(self) -> None:
         _check_attrs(self, "EstimandSpec", ("estimand_id", "target_id", "scenario"))
-        eid = self.estimand_id
-        _req_choice(self.reducer, _ESTIMAND_REDUCERS, f"EstimandSpec({eid}).reducer")
-        _req_choice(self.contrast, _ESTIMAND_CONTRASTS, f"EstimandSpec({eid}).contrast")
-        _check_attrs(self, f"EstimandSpec({eid})", ("comparator", "stratum", "unit"), opt=True)
+        ctx = f"EstimandSpec({self.estimand_id})"
+        _req_choice(self.reducer, EstimandReducer, f"{ctx}.reducer")
+        _req_choice(self.contrast, EstimandContrast, f"{ctx}.contrast")
+        _check_attrs(self, ctx, ("comparator", "stratum", "unit"), opt=True)
         if self.contrast == "level" and self.comparator is not None:
-            raise SchemaError(f"EstimandSpec({eid}): comparator forbidden when contrast='level'")
+            raise SchemaError(f"{ctx}: comparator forbidden when contrast='level'")
         if self.direction is not None:
-            _req_choice(self.direction, _HEALTH_DIRECTIONS, f"EstimandSpec({eid}).direction")
-        lo_k = _bound_cmp_key(self.period_start, f"EstimandSpec({eid}).period_start")
-        hi_k = _bound_cmp_key(self.period_end, f"EstimandSpec({eid}).period_end")
-        if lo_k is not None and hi_k is not None and lo_k[0] == hi_k[0] and lo_k[1] > hi_k[1]:
-            raise SchemaError(f"EstimandSpec({eid}): period_start ({self.period_start!r}) > period_end ({self.period_end!r})")
+            _req_choice(self.direction, HealthDirection, f"{ctx}.direction")
+        _check_period_bounds(self.period_start, self.period_end, ctx)
+
+
+@dataclass(frozen=True)
+class TrialSpec(_DictDC):
+    """Typed external trial benchmark linked to a declared EstimandSpec."""
+
+    trial_id: str
+    estimand_id: str
+    observed_point: float | None = None
+    observed_ci_low: float | None = None
+    observed_ci_high: float | None = None
+    source_ref: str | None = None
+    is_heldout: bool = False
+    endpoint: str | None = None
+    unit: str | None = None
+    period_start: int | float | str | None = None
+    period_end: int | float | str | None = None
+    stratum: str | None = None
+    affected_claims: tuple[str, ...] = ()
+    _CTX = "trials"
+    _TUPLE_FIELDS = ("affected_claims",)
+    _OPT_KEYS = (
+        "observed_point", "observed_ci_low", "observed_ci_high", "source_ref",
+        "is_heldout", "endpoint", "unit", "period_start", "period_end", "stratum", "affected_claims",
+    )
+
+    def __post_init__(self) -> None:
+        _check_attrs(self, "TrialSpec", ("trial_id", "estimand_id"))
+        ctx = f"TrialSpec({self.trial_id})"
+        _req_bool(self.is_heldout, f"{ctx}.is_heldout")
+        obs = tuple(_opt_finite(getattr(self, k), f"{ctx}.{k}") for k in ("observed_ci_low", "observed_point", "observed_ci_high"))
+        _check_attrs(self, ctx, ("source_ref", "endpoint", "unit", "stratum"), opt=True)
+        _req_str_tuple(self.affected_claims, f"{ctx}.affected_claims")
+        _check_period_bounds(self.period_start, self.period_end, ctx)
+        if self.is_heldout:
+            if any(v is not None for v in obs):
+                raise SchemaError(f"{ctx}: heldout trial must not include observed values")
+        elif any(v is None for v in obs) or not (obs[0] <= obs[1] <= obs[2]) or self.source_ref is None:  # type: ignore[operator]
+            raise SchemaError(f"{ctx}: non-heldout trial requires source_ref and observed_ci_low <= observed_point <= observed_ci_high")
 
 
 @dataclass(frozen=True)
@@ -453,23 +493,30 @@ class ParameterSpec(_DictDC):
     hypothesis_ids: tuple[str, ...] | None = None
     unit: str | None = None
     evidence_ref: str | None = None
+    value: float | None = None
     _CTX = "parameters"
     _TUPLE_FIELDS = ("hypothesis_ids",)
-    _OPT_KEYS = ("unit", "evidence_ref")
+    _OPT_KEYS = ("unit", "evidence_ref", "value")
 
     def __post_init__(self) -> None:
         _req_str(self.name, "ParameterSpec.name")
-        _req_choice(self.role, _PARAM_ROLES, f"ParameterSpec({self.name}).role")
-        lo = _opt_finite(self.lower, f"ParameterSpec({self.name}).lower")
-        hi = _opt_finite(self.upper, f"ParameterSpec({self.name}).upper")
+        ctx = f"ParameterSpec({self.name})"
+        if self.name.strip() in ("draw_id", "hypothesis_id", "period", "scenario"):
+            raise SchemaError(f"{ctx}: reserved forecast metadata column name")
+        _req_choice(self.role, ParameterRole, f"{ctx}.role")
+        lo, hi, val = (_opt_finite(getattr(self, k), f"{ctx}.{k}") for k in ("lower", "upper", "value"))
         if lo is not None and hi is not None and lo > hi:
-            raise SchemaError(f"ParameterSpec({self.name}): lower ({lo}) > upper ({hi})")
+            raise SchemaError(f"{ctx}: lower ({lo}) > upper ({hi})")
         if self.hypothesis_ids is not None:
-            hids = _req_str_tuple(self.hypothesis_ids, f"ParameterSpec({self.name}).hypothesis_ids")
+            hids = _req_str_tuple(self.hypothesis_ids, f"{ctx}.hypothesis_ids")
             if not hids:
-                raise SchemaError(f"ParameterSpec({self.name}).hypothesis_ids must be non-empty when set")
-            _check_unique(hids, f"ParameterSpec({self.name}).hypothesis_ids")
-        _check_attrs(self, f"ParameterSpec({self.name})", ("unit", "evidence_ref"), opt=True)
+                raise SchemaError(f"{ctx}.hypothesis_ids must be non-empty when set")
+            _check_unique(hids, f"{ctx}.hypothesis_ids")
+        _check_attrs(self, ctx, ("unit", "evidence_ref"), opt=True)
+        if self.role == "fixed_assumption" and (
+            val is None or lo is None or hi is None or not (lo <= val <= hi) or self.evidence_ref is None
+        ):
+            raise SchemaError(f"{ctx}: fixed_assumption requires finite lower <= value <= upper and non-empty evidence_ref")
 
 
 @dataclass(frozen=True)
@@ -486,10 +533,10 @@ class ManifestV2:
     invariants: tuple[str, ...] = ()
     estimands: tuple[EstimandSpec, ...] = ()
     notes: str = ""
+    trials: tuple[TrialSpec, ...] = ()
 
     def __post_init__(self) -> None:
-        ver = _req_int(self.schema_version, "ManifestV2.schema_version")
-        if ver != SCHEMA_VERSION:
+        if (ver := _req_int(self.schema_version, "ManifestV2.schema_version")) != SCHEMA_VERSION:
             raise SchemaError(f"ManifestV2.schema_version must be {SCHEMA_VERSION}, got {ver}")
         if not self.active_hypotheses:
             raise SchemaError("ManifestV2.active_hypotheses must be non-empty")
@@ -497,8 +544,7 @@ class ManifestV2:
         rejected_ids = [h.id for h in self.rejected_hypotheses]
         _check_unique(active_ids, "ManifestV2.active_hypotheses")
         _check_unique(rejected_ids, "ManifestV2.rejected_hypotheses")
-        overlap = sorted(set(active_ids) & set(rejected_ids))
-        if overlap:
+        if overlap := sorted(set(active_ids) & set(rejected_ids)):
             raise SchemaError(f"ManifestV2: active and rejected hypothesis IDs overlap: {overlap}")
         total_weight = sum(h.weight for h in self.active_hypotheses)
         if total_weight <= 0.0 or abs(total_weight - 1.0) > 1e-3:
@@ -508,26 +554,25 @@ class ManifestV2:
         _check_unique(self.contract_levers, "ManifestV2.contract_levers")
         _validate_invariants(self.invariants)
         _validate_estimands(self.estimands, self.targets)
+        _validate_trials(self.trials, self.estimands)
         _req_str(self.notes, "ManifestV2.notes", allow_empty=True)
 
     @classmethod
     def from_dict(cls, raw: Any) -> ManifestV2:
         data = _req_mapping(raw, "ManifestV2")
         _deny_unknown(data, cls, "ManifestV2")
-        def _seq(key: str, item_cls: type[Any], default: Any = ()) -> tuple[Any, ...]:
-            items = _req_seq(data.get(key, default) if default is not None else data.get(key), f"ManifestV2.{key}")
-            return tuple(item_cls.from_dict(x, f"{key}[{i}]") for i, x in enumerate(items))
         return cls(
             schema_version=data.get("schema_version"),  # type: ignore[arg-type]
-            active_hypotheses=_seq("active_hypotheses", HypothesisRef, None),
-            rejected_hypotheses=_seq("rejected_hypotheses", RejectedHypothesisRef),
+            active_hypotheses=_seq_items(data, "active_hypotheses", HypothesisRef, "ManifestV2", None),
+            rejected_hypotheses=_seq_items(data, "rejected_hypotheses", RejectedHypothesisRef, "ManifestV2"),
             engine=EngineSpec.from_dict(data.get("engine"), "engine"),
-            targets=_seq("targets", TargetSpec),
-            parameters=_seq("parameters", ParameterSpec),
+            targets=_seq_items(data, "targets", TargetSpec, "ManifestV2"),
+            parameters=_seq_items(data, "parameters", ParameterSpec, "ManifestV2"),
             contract_levers=_req_str_tuple(data.get("contract_levers", ()), "ManifestV2.contract_levers"),
             invariants=_req_str_tuple(data.get("invariants", ()), "ManifestV2.invariants"),
-            estimands=_seq("estimands", EstimandSpec),
+            estimands=_seq_items(data, "estimands", EstimandSpec, "ManifestV2"),
             notes=data.get("notes", ""),  # type: ignore[arg-type]
+            trials=_seq_items(data, "trials", TrialSpec, "ManifestV2"),
         )
 
     @classmethod
@@ -543,12 +588,12 @@ class ManifestV2:
 
     def to_dict(self) -> dict[str, Any]:
         out = _to_plain(asdict(self))
-        if not self.estimands:
-            out.pop("estimands", None)
-        for k, item_cls in (("targets", TargetSpec), ("parameters", ParameterSpec)):
+        for k in ("estimands", "trials"):
+            if not getattr(self, k):
+                out.pop(k, None)
+        for k, item_cls in (("targets", TargetSpec), ("parameters", ParameterSpec), ("trials", TrialSpec)):
             for item in out.get(k, ()):
-                if isinstance(item, dict):
-                    _strip_none(item, *item_cls._OPT_KEYS)
+                _strip_none(item, *item_cls._OPT_KEYS)
         return out
 
 
@@ -576,10 +621,10 @@ class ReviewFinding(_DictDC):
             ("finding_id", "reviewer", "reviewer_family", "artifact_digest", "entity", "check", "explanation"),
         )
         object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
-        _req_choice(self.impact, _IMPACTS, "ReviewFinding.impact")
+        _req_choice(self.impact, FindingImpact, "ReviewFinding.impact")
         _req_str_tuple(self.affected_claims, "ReviewFinding.affected_claims")
         _req_str(self.requested_evidence, "ReviewFinding.requested_evidence", allow_empty=True)
-        _req_choice(self.remediation, _REMEDIATIONS, "ReviewFinding.remediation")
+        _req_choice(self.remediation, RemediationKind, "ReviewFinding.remediation")
 
 
 @dataclass(frozen=True)
@@ -599,7 +644,7 @@ class ClosureEvent(_DictDC):
         object.__setattr__(self, "reviewer_family", self.reviewer_family.strip())
         if self.reviewer.strip().lower() == "builder" or self.reviewer_family.lower() == "builder":
             raise SchemaError("ClosureEvent: builder cannot self-close review findings")
-        _req_choice(self.resolution, _RESOLUTIONS, "ClosureEvent.resolution")
+        _req_choice(self.resolution, ClosureResolution, "ClosureEvent.resolution")
 
 
 @dataclass(frozen=True)
@@ -635,14 +680,8 @@ class ReviewLedger:
         data = _req_mapping(raw, "ReviewLedger")
         _deny_unknown(data, cls, "ReviewLedger")
         return cls(
-            findings=tuple(
-                ReviewFinding.from_dict(x, f"findings[{i}]")
-                for i, x in enumerate(_req_seq(data.get("findings", ()), "ReviewLedger.findings"))
-            ),
-            closures=tuple(
-                ClosureEvent.from_dict(x, f"closures[{i}]")
-                for i, x in enumerate(_req_seq(data.get("closures", ()), "ReviewLedger.closures"))
-            ),
+            findings=_seq_items(data, "findings", ReviewFinding, "ReviewLedger"),
+            closures=_seq_items(data, "closures", ClosureEvent, "ReviewLedger"),
         )
 
     def to_dict(self) -> dict[str, Any]:

@@ -26,12 +26,11 @@ __all__ = [
     "run_perturbation_probes",
 ]
 
-_EPI = frozenset({"observable", "health_flow", "event_metric"})
-_COST = frozenset({"cost_flow"})
-_RES = frozenset({"resource_flow"})
+_EPI = {"observable", "health_flow", "event_metric"}
+_COST = {"cost_flow"}
+_RES = {"resource_flow"}
 _FLOW_KEYS = ("treated", "wasted", "screened_negative", "billed")
 _SCH = FailureCode.SCHEMA_VALIDATION_ERROR
-_NF = FailureCode.NONFINITE_OUTPUT
 _CONS = FailureCode.CONSERVATION_VIOLATION
 _SEED = FailureCode.SEED_DETERMINISM_OR_VARIATION_FAIL
 _TB = FailureCode.TREATED_BILLED_MISMATCH
@@ -151,31 +150,31 @@ def make_batch_adapter(
 # ---------------------------------------------------------------------------
 
 
-def _lever_targets(targets, lever_ids, kinds, flow_roles=None):
+def _epi_cols(manifest):
+    return [t.target_id for t in manifest.targets if t.kind in _EPI]
+
+
+def _lever_targets(targets, lever_ids, kinds, gross=False):
     lid_set = {lever_ids} if isinstance(lever_ids, str) else set(lever_ids)
-    out = []
-    for t in targets:
-        if t.kind not in kinds:
-            continue
-        if not (t.lever_id in lid_set or (t.lever_id is None and t.lever_priced_id in lid_set)):
-            continue
-        if flow_roles is not None and t.flow_role not in flow_roles:
-            continue
-        out.append(t)
-    return out
+    return [
+        t for t in targets
+        if t.kind in kinds
+        and (t.lever_id in lid_set or (t.lever_id is None and t.lever_priced_id in lid_set))
+        and not (gross and _has_basis(t, ("net", "discounted")))
+    ]
 
 
 def _check_conservation_target(df, target, pol, tag):
     col, vals = target.target_id, _arr(df, target.target_id)
     if target.conservation_role == "ledger_residual":
-        if (mx := float(np.abs(vals).max())) > pol.conservation_rel_tol:
-            return [fail_v(_CONS, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
-        return []
+        return (
+            [fail_v(_CONS, f"{tag}:{col}", "ledger_residual > tol", mx, pol.conservation_rel_tol)]
+            if (mx := float(np.abs(vals).max())) > pol.conservation_rel_tol else []
+        )
     if (lo := float(vals.min())) < pol.min_state_tol:
         return [fail_v(_CONS, f"{tag}:{col}", "state < min_state_tol", lo, pol.min_state_tol)]
     if target.conservation_role == "total_mass":
-        grp_cols = [c for c in ("scenario", "draw_id", "seed", "stratum") if c in df.columns]
-        for _, grp in df.groupby(grp_cols, sort=False):
+        for _, grp in df.groupby([c for c in ("scenario", "draw_id", "seed", "stratum") if c in df.columns], sort=False):
             s = _arr(grp.sort_values("period"), col)
             if s.size >= 2:
                 ok, w = _within_tol(s, np.full_like(s, s[0]), pol.probe_atol, pol.conservation_rel_tol)
@@ -187,14 +186,12 @@ def _check_conservation_target(df, target, pol, tag):
 def _validate_frame(df, manifest, pol, tag, exp_scenarios, exp_seeds, n_draws):
     if not isinstance(df, pd.DataFrame) or df.empty:
         return [fail_v(_SCH, tag, "empty or non-DataFrame forecast output")]
-    req_cols = {"scenario", "draw_id", "period", "seed"} | {t.target_id for t in manifest.targets}
-    missing = sorted(req_cols - set(df.columns))
-    if missing:
+    t_ids = [t.target_id for t in manifest.targets]
+    if missing := sorted(({"scenario", "draw_id", "period", "seed"} | set(t_ids)) - set(df.columns)):
         return [fail_v(_SCH, tag, f"missing required columns: {missing}")]
-    grid_viols = validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag)
-    if grid_viols:
+    if grid_viols := validate_grid_structure(df, exp_scenarios, exp_seeds, n_draws, tag):
         return grid_viols
-    viols = check_finite_numeric_cols(df, [t.target_id for t in manifest.targets], tag)
+    viols = check_finite_numeric_cols(df, t_ids, tag)
     bad = {v.subject[len(tag) + 1:] for v in viols}
     for t in manifest.targets:
         col = t.target_id
@@ -243,21 +240,14 @@ def _parity_check(df_p, df_r, cols, code, pol, rel_tol, mcse_z=None):
     return []
 
 
-def _check_replay(df_act, df_rep, all_cols):
-    m_rep, r_err = merge_strict(df_act, df_rep, all_cols)
-    if r_err or m_rep is None:
-        return r_err
-    for col in all_cols:
-        diff = np.abs(_arr(m_rep, f"{col}_l") - _arr(m_rep, f"{col}_r"))
-        if not np.isfinite(diff).all() or float(diff.max()) > 0.0:
-            return [fail_v(_SEED, f"replay:{col}", "same seed mismatch")]
-    return []
-
-
 def _check_seeds(df_act, df_rep, df_b, manifest, pol, seeds_a, seeds_b):
     all_cols = [t.target_id for t in manifest.targets]
-    epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
-    viols = _check_replay(df_act, df_rep, all_cols)
+    m_rep, viols = merge_strict(df_act, df_rep, all_cols)
+    if not viols and m_rep is not None:
+        for col in all_cols:
+            if not _within_tol(_arr(m_rep, f"{col}_l"), _arr(m_rep, f"{col}_r"), 0.0, 0.0)[0]:
+                viols = [fail_v(_SEED, f"replay:{col}", "same seed mismatch")]
+                break
     a_idx, b_idx = df_act.copy(), df_b.copy()
     for fr, sds in ((a_idx, seeds_a), (b_idx, seeds_b)):
         fr["_rep"] = fr["seed"].astype(int).map({int(s): i for i, s in enumerate(sds)})
@@ -270,7 +260,7 @@ def _check_seeds(df_act, df_rep, df_b, manifest, pol, seeds_a, seeds_b):
             if not ok:
                 viols.append(fail_v(_SEED, f"ode:{col}", "ODE varied with seed", fin_float(worst), 0.0))
                 break
-    elif max(float(np.abs(_arr(m_sb, f"{c}_l") - _arr(m_sb, f"{c}_r")).max()) for c in epi_cols) == 0.0:
+    elif max(float(np.abs(_arr(m_sb, f"{c}_l") - _arr(m_sb, f"{c}_r")).max()) for c in _epi_cols(manifest)) == 0.0:
         viols.append(fail_v(_SEED, "stoch_seed", "stochastic ignored seed", 0.0))
     return viols
 
@@ -293,7 +283,7 @@ def _resolve_unit_cost(df, draws, cfg, pol):
             return None, False, [fail_v(_SCH, uc, "invalid unit_cost col")]
         per_draw = draws.reset_index(drop=True)[uc].to_numpy(dtype=float)
         if not np.isfinite(per_draw).all():
-            return None, False, [fail_v(_NF, uc, "non-finite unit_cost")]
+            return None, False, [fail_v(FailureCode.NONFINITE_OUTPUT, uc, "non-finite unit_cost")]
         vec = per_draw[df["draw_id"].astype(int).to_numpy()]
         return vec, bool((np.abs(vec) <= pol.probe_atol).all()), []
     if isinstance(uc, bool) or not isinstance(uc, (int, float)) or not math.isfinite(float(uc)):
@@ -306,7 +296,7 @@ def _check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag):
     viols = []
     all_b = [t.target_id for t in res_t if t.flow_role == "billed"]
     all_nb = [t.target_id for t in res_t if t.flow_role != "billed"]
-    by_grp: dict[tuple[str | None, str | None], list[Any]] = {}
+    by_grp = {}
     for ct in cost_t:
         by_grp.setdefault((ct.perspective, ct.cost_basis), []).append(ct)
     for gkey, g_costs in by_grp.items():
@@ -325,7 +315,7 @@ def _check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag):
 def _check_lever_billing_one(df, uc_vec, manifest, lid, pol, tag):
     viols = []
     res_t = _lever_targets(manifest.targets, lid, _RES)
-    groups: dict[tuple[str | None, str | None], dict[str, list[str]]] = {}
+    groups = {}
     for t in res_t:
         groups.setdefault((t.perspective, t.cost_basis), {r: [] for r in _FLOW_KEYS})[str(t.flow_role)].append(t.target_id)
     for key, roles in groups.items():
@@ -335,7 +325,7 @@ def _check_lever_billing_one(df, uc_vec, manifest, lid, pol, tag):
             if not ok:
                 viols.append(fail_v(_TB, f"{tag}:{lid}:{key}", "billed != sum(flows)", fin_float(w), 1e-4))
     if uc_vec is not None and res_t:
-        if cost_t := [t for t in _lever_targets(manifest.targets, lid, _COST) if not _has_basis(t, ("net", "discounted"))]:
+        if cost_t := _lever_targets(manifest.targets, lid, _COST, gross=True):
             viols.extend(_check_cost_qty_parity(df, uc_vec, groups, res_t, cost_t, pol, tag))
     return viols
 
@@ -368,12 +358,10 @@ def _check_gross_price_scaling(merged, gross_cost, all_zero_uc, pol):
 def _check_price_probe(df_act, df_p2, draws, manifest, cfg, pol):
     lids = cfg.active_lever_ids()
     other_lids = tuple(lid for lid in lids if lid != cfg.lever_id)
-    epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
     res_cols = [t.target_id for t in _lever_targets(manifest.targets, lids, _RES)]
-    _gross = lambda ls: [t.target_id for t in _lever_targets(manifest.targets, ls, _COST) if not _has_basis(t, ("net", "discounted"))]
-    other_cost = _gross(other_lids) if other_lids else []
-    gross_cost = _gross(cfg.lever_id)
-    viols = _parity_check(df_p2, df_act, epi_cols + res_cols + other_cost, _PS, pol, 1e-6)
+    other_cost = [t.target_id for t in _lever_targets(manifest.targets, other_lids, _COST, gross=True)] if other_lids else []
+    gross_cost = [t.target_id for t in _lever_targets(manifest.targets, cfg.lever_id, _COST, gross=True)]
+    viols = _parity_check(df_p2, df_act, _epi_cols(manifest) + res_cols + other_cost, _PS, pol, 1e-6)
     _, all_zero_uc, uc_err = _resolve_unit_cost(df_act, draws, cfg, pol)
     viols.extend(uc_err)
     if gross_cost and not uc_err:
@@ -395,9 +383,9 @@ def _first_nonpos(df, cols, code, msg, atol):
 def _check_lever_bounds(df, draws, manifest, cfg, pol, code, *, expect_zero):
     lids = cfg.active_lever_ids()
     if expect_zero:
-        for col in [t.target_id for t in _lever_targets(manifest.targets, lids, _COST | _RES)]:
-            if (vmax := float(np.abs(_arr(df, col)).max())) > pol.probe_atol:
-                return [fail_v(code, col, "non-zero lever flow/cost at zero coverage", vmax, 0.0)]
+        for t in _lever_targets(manifest.targets, lids, _COST | _RES):
+            if (vmax := float(np.abs(_arr(df, t.target_id)).max())) > pol.probe_atol:
+                return [fail_v(code, t.target_id, "non-zero lever flow/cost at zero coverage", vmax, 0.0)]
         return []
     for lid in lids:
         l_res = _lever_targets(manifest.targets, lid, _RES)
@@ -407,8 +395,10 @@ def _check_lever_bounds(df, draws, manifest, cfg, pol, code, *, expect_zero):
     _, all_zero_uc, uc_err = _resolve_unit_cost(df, draws, cfg, pol)
     if uc_err or all_zero_uc:
         return uc_err
-    gross = [t.target_id for t in _lever_targets(manifest.targets, cfg.lever_id, _COST) if not _has_basis(t, ("net", "discounted"))]
-    return _first_nonpos(df, gross, code, "zero gross cost at zero efficacy", pol.probe_atol)
+    return _first_nonpos(
+        df, [t.target_id for t in _lever_targets(manifest.targets, cfg.lever_id, _COST, gross=True)],
+        code, "zero gross cost at zero efficacy", pol.probe_atol,
+    )
 
 
 def _has_schema_err(viols):
@@ -436,18 +426,18 @@ def _run_dt_probe(call_active, ctx, df_act, seeds_a):
     manifest, _, pol, _ = ctx
     if manifest.engine.discretization in ("exact_ssa", "adaptive_ode"):
         return []
-    epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
     df_dt2, v_dt = _probe_call(call_active, ctx, seeds_a, "dt_halving", ProbeOverrides(dt_scale=0.5))
     if _has_schema_err(v_dt):
         return v_dt
     dt_z = pol.probe_mcse_z if manifest.engine.kind != "deterministic_ode" else None
-    return v_dt + _parity_check(df_dt2, df_act, epi_cols, FailureCode.TIMESTEP_CONVERGENCE_FAIL, pol, pol.dt_halving_rel_tol, dt_z)
+    return v_dt + _parity_check(
+        df_dt2, df_act, _epi_cols(manifest), FailureCode.TIMESTEP_CONVERGENCE_FAIL, pol, pol.dt_halving_rel_tol, dt_z,
+    )
 
 
 def _run_lever_and_dt(call_active, draws, ctx, df_base, df_act, seeds_a):
     manifest, cfg, pol, _ = ctx
-    epi_cols = [t.target_id for t in manifest.targets if t.kind in _EPI]
-    lids = cfg.active_lever_ids()
+    epi_cols, lids = _epi_cols(manifest), cfg.active_lever_ids()
     _mz = lambda attr: None if (manifest.engine.kind == "deterministic_ode" or getattr(manifest.engine, attr)) else pol.probe_mcse_z
     viols = []
     for ovr, code, exp_zero, tag, m_z in (
@@ -486,7 +476,7 @@ def run_perturbation_probes(
     pol = policy if policy is not None else PolicyThresholds()
     lids = config.active_lever_ids()
     missing_lids = [lid for lid in lids if not _lever_targets(manifest.targets, lid, _COST | _RES)]
-    if not [t for t in manifest.targets if t.kind in _EPI] or missing_lids:
+    if not _epi_cols(manifest) or missing_lids:
         return [
             Violation(
                 FailureCode.UNVERIFIED_REQUIRED_INVARIANT,
@@ -497,18 +487,18 @@ def run_perturbation_probes(
         ]
     n_draws, sliced = len(draws), data.slice_for_origin(config.origin)
     seeds_a = config.seeds or tuple(range(101, 101 + manifest.engine.probe_replicates))
+    scen_pair = (config.baseline_scenario, config.active_scenario)
 
-    def _run_batch(scenarios, seeds, overrides=None):
+    def _call(seeds, ovr=None, scenarios=(config.active_scenario,)):
         return model.forecast_batch(
-            draws, sliced, origin=config.origin, horizon=config.horizon, scenarios=scenarios, seeds=seeds, overrides=overrides,
+            draws, sliced, origin=config.origin, horizon=config.horizon, scenarios=scenarios, seeds=seeds, overrides=ovr,
         )
 
-    df_ref = _run_batch((config.baseline_scenario, config.active_scenario), seeds_a)
-    viols = _validate_frame(df_ref, manifest, pol, "reference", (config.baseline_scenario, config.active_scenario), seeds_a, n_draws)
+    df_ref = _call(seeds_a, scenarios=scen_pair)
+    viols = _validate_frame(df_ref, manifest, pol, "reference", scen_pair, seeds_a, n_draws)
     if _has_schema_err(viols):
         return viols
     df_base = df_ref.loc[df_ref["scenario"] == config.baseline_scenario].copy()
     df_act = df_ref.loc[df_ref["scenario"] == config.active_scenario].copy()
     ctx = (manifest, config, pol, n_draws)
-    _call = lambda s, ovr=None: _run_batch((config.active_scenario,), s, ovr)
     return viols + _run_seed_probes(_call, ctx, df_act, seeds_a) + _run_lever_and_dt(_call, draws, ctx, df_base, df_act, seeds_a)
