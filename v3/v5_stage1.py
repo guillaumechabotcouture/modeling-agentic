@@ -307,7 +307,7 @@ def _load_and_scrub_drivers(drivers_dir, h_pk, driver_mode, allowed_drv, targets
     out = {}
     for csv_p in sorted(drivers_dir.glob("*.csv")):
         if not csv_p.is_file() or not _SAFE_NAME_RE.match(csv_p.stem):
-            raise SchemaError(f"Invalid or symlinked driver CSV: {csv_p}")
+            raise SchemaError(f"Invalid driver CSV name: {csv_p}")
         allow_future = driver_mode == "realized_exogenous" and (allowed_drv is None or csv_p.stem in allowed_drv)
         scrubbed = _scrub_driver_frame(csv_p, h_pk, allow_future)
         if allow_future:
@@ -430,30 +430,32 @@ def seal_stage1_acquisition(
 
 def _run_stage1_attempts(instruction, acquire_fn, dirs, require_evidence=True):
     staging_dir, app, state, vault = dirs
-    prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
-    for attempt in range(2):
+    base_prompt = build_stage1_acquisition_prompt(instruction, staging_dir)
+    prompt = base_prompt
+    for attempt in range(3):
         acquire_fn(prompt, staging_dir)
         try:
             return seal_stage1_acquisition(staging_dir, app, state, vault, require_evidence=require_evidence)
         except SchemaError as exc:
-            if attempt or (vault / "holdout.csv").exists() or any(
+            if attempt == 2 or (vault / "holdout.csv").exists() or any(
                 k in (msg := str(exc)).lower() for k in ("symlink", "already sealed", "physically outside")
             ):
                 raise
             prompt = (
                 f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\n"
-                "Fix the schema defect in place. Allowed shipped `sources.json` `file` paths are "
-                "`observations.csv`, `drivers/<name>.csv`, and `literature_evidence.csv` "
-                "(place any model-used covariate CSV under `drivers/<name>.csv`)."
+                "Fix this schema defect in place (keep valid existing CSVs) and create/audit all required files "
+                "(`study_proposal.yaml`, finite numeric `observations.csv`, `literature_evidence.csv`, `sources.json`, "
+                "plus `drivers/<name>.csv` if used) before finishing. For NaN/missing observations, drop unreported "
+                "rows or sparse columns—never impute, interpolate, or zero-fill. Do not inspect prior attempt logs.\n\n"
+                f"Original Stage-1 instructions:\n{base_prompt}"
             )
-    raise SchemaError("Stage-1 failed to emit v5_spec.yaml")
 
 
 def run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, *, acquire_fn=None, prepared_intake=False):
     """Run isolated Stage-1 acquisition (or seal prepared intake), emit v5_spec.yaml, and purge raw staging."""
     dirs_t = app, state, vault = tuple(map(Path, (app_dir, state_dir, vault_dir)))
     for p in dirs_t:
-        _no_symlink(p, str(p))
+        _no_symlink(p, p)
     verify_dir_isolation(app, state, vault)
     _check_not_already_sealed(state, vault)
     for d in dirs_t:
@@ -461,7 +463,7 @@ def run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, *, acquire_f
     if prepared_intake:
         _req_regular(dc := app / "data_collected" / "observations.csv", "prepared_intake observations.csv")
         _assert_no_symlinks_tree(dc.parent, "prepared_intake data_collected")
-        with tempfile.TemporaryDirectory(dir=str(state), prefix=".stage1_intake_") as td:
+        with tempfile.TemporaryDirectory(dir=state, prefix=".stage1_intake_") as td:
             shutil.copytree(dc.parent, Path(td) / "data_collected", symlinks=False)
             return seal_stage1_acquisition(Path(td), app, state, vault, require_evidence=False)
     if acquire_fn is None:

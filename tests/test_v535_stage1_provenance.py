@@ -91,7 +91,7 @@ def _bound_sources(*extra_entries: dict[str, Any]) -> dict[str, list[dict[str, A
 
 
 def test_stage1_attempts_seam_requires_evidence_and_recovers_via_retry(tmp_path: Path) -> None:
-    """Missing literature_evidence.csv or 'file' binding fails attempt 0 and recovers via 1-shot retry."""
+    """Missing literature_evidence.csv or 'file' binding fails attempt 0 and recovers via bounded retry."""
     # A. Missing literature_evidence.csv on attempt 0 -> retry prompt diagnoses defect -> succeeds on attempt 1
     stg_a, app_a, st_a, v_a = tmp_path / "stg_a", tmp_path / "app_a", tmp_path / "st_a", tmp_path / "v_a"
     for d in (stg_a / "data_collected", app_a, st_a, v_a):
@@ -158,6 +158,71 @@ def test_stage1_attempts_seam_requires_evidence_and_recovers_via_retry(tmp_path:
     with pytest.raises(SchemaError, match="[Ss]ymlink"):
         run_stage1_and_seal("Sym brief", tmp_path / "sy_a", tmp_path / "sy_s", tmp_path / "sy_v", acquire_fn=acq_sym_ev)
     assert sym_calls == 1
+
+    # D. Two sequential SchemaErrors (e.g. bad probe_levers then NaN observation) recover on attempt 2 (3rd try);
+    #    retry prompt carries original study brief, check-all guidance, and log-avoidance directive.
+    app_d, st_d, v_d = tmp_path / "app_d", tmp_path / "st_d", tmp_path / "v_d"
+    prompts_d: list[str] = []
+
+    def acq_two_defects_then_fix(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        prompts_d.append(prompt)
+        n = len(prompts_d)
+        obs = _OBS_10.copy()
+        if n <= 2:
+            obs.loc[0, "cases"] = float("nan")
+        prop_levers: Any = [["L1"]] if n == 1 else ["L1"]
+        _write_stage1_staging(
+            staging_dir,
+            obs_df=obs,
+            sources=_bound_sources(),
+            proposal={
+                "targets": ["cases"], "scenarios": ["baseline", "arm_a"], "baseline_scenario": "baseline",
+                "active_scenario": "arm_a", "claim_ids": ["c1"], "policy_claim_ids": ["c1"],
+                "probe_levers": prop_levers, "periods_per_year": 1.0, "discount_rate": 0.03,
+                "driver_mode": "frozen_at_origin",
+            },
+            extra_files={"literature_evidence.csv": _VALID_EV_CSV},
+        )
+        return {"rc": 0}
+
+    spec_d = run_stage1_and_seal("Sequential brief D", app_d, st_d, v_d, acquire_fn=acq_two_defects_then_fix)
+    assert spec_d.is_file() and len(prompts_d) == 3
+    assert "probe_levers[0]" in prompts_d[1] and "Sequential brief D" in prompts_d[1]
+    assert "Do not inspect prior attempt logs" in prompts_d[1] and "never impute" in prompts_d[1]
+    assert "NaN or infinite" in prompts_d[2] and "Sequential brief D" in prompts_d[2]
+
+    # E. Persistent SchemaError fails closed after 3 total attempts (bounded retries, never infinite)
+    fail_calls = 0
+
+    def acq_always_nan(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        nonlocal fail_calls
+        fail_calls += 1
+        obs = _OBS_10.copy()
+        obs.loc[0, "cases"] = float("nan")
+        _write_stage1_staging(
+            staging_dir, obs_df=obs, sources=_bound_sources(), extra_files={"literature_evidence.csv": _VALID_EV_CSV}
+        )
+        return {"rc": 0}
+
+    with pytest.raises(SchemaError, match="NaN or infinite"):
+        run_stage1_and_seal("Fail brief E", tmp_path / "fe_a", tmp_path / "fe_s", tmp_path / "fe_v", acquire_fn=acq_always_nan)
+    assert fail_calls == 3
+
+    # F. Pre-existing sealed vault/holdout.csv fails closed on attempt 0 with zero retry
+    sealed_calls = 0
+    stg_s, app_s, st_s, v_s = tmp_path / "sl_stg", tmp_path / "sl_a", tmp_path / "sl_s", tmp_path / "sl_v"
+    for d in (stg_s / "data_collected", app_s, st_s, v_s):
+        d.mkdir(parents=True, exist_ok=True)
+    (v_s / "holdout.csv").write_text("period,cases\n2024,10\n", encoding="utf-8")
+
+    def acq_sealed(prompt: str, staging_dir: Path) -> Mapping[str, Any]:
+        nonlocal sealed_calls
+        sealed_calls += 1
+        return {"rc": 0}
+
+    with pytest.raises(SchemaError, match="already sealed"):
+        _run_stage1_attempts("Sealed brief", acq_sealed, (stg_s, app_s, st_s, v_s), require_evidence=True)
+    assert sealed_calls == 1
 
 
 def test_prepared_intake_succeeds_without_literature_evidence_or_file_bindings(tmp_path: Path) -> None:
