@@ -256,8 +256,8 @@ def _default_contrast_rows(undisc_df, present, scens, baseline_scenario):
             (f"incremental_{tid}", "contrast_incremental", "difference"),
             (f"{tid}_pct_change", "contrast_pct_change", "relative_reduction"),
         ) if hi else (
-            (f"{tid}_averted", "contrast_averted", "difference"),
-            (f"{tid}_pct_reduction", "contrast_pct_reduction", "relative_reduction"),
+            (f"{tid}_averted_net", "contrast_averted", "difference"),
+            (f"{tid}_pct_reduction_net", "contrast_pct_reduction", "relative_reduction"),
         )
         for sc in scens:
             if not (al := _aligned_pair(undisc_df, keys, sc, baseline_scenario, (tid,))).empty:

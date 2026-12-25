@@ -174,7 +174,7 @@
       "mod_ast": 15110,
       "mod_branches": 585,
       "max_fn_cc": 36,
-      "max_fn_ast": 586,
+      "max_fn_ast": 542,
       "max_fn_args": 7,
       "long_code_lines": 0
     },
