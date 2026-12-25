@@ -58,8 +58,9 @@ from v3.lib.sprint_coordinator import (
     compute_v5_rank_key as _compute_rank_key,
     critic_repair_regressed as _critic_repair_regressed,
     progress_signature as _progress_signature,
+    unlock_denial_info as _unlock_denial_info,
 )
-from v3.schema import ReviewFinding, ReviewLedger, SchemaError
+from v3.schema import ReviewLedger, SchemaError
 
 CriticClosureFn = Callable[[str, Path, str], Mapping[str, Any]]
 
@@ -471,16 +472,27 @@ class V5Workflow:
     def _run_critic_repair_build(self, r_idx, cur_digest, repairable, prior_rejection_reason=None):
         cfg = self._cfg
         repair_dir = cfg.state_dir / f"critic_repair_{r_idx}"
-        clone_for_branch(cfg.app_dir, repair_dir, cfg.state_dir, exclude_roots=("scripts", "calib", "analysis"))
-        staged_sup = overlay_repair_support(
-            cfg.state_dir / f"repair_support/{cur_digest.replace(':', '_')}", repair_dir, anchor_dir=cfg.state_dir
-        )
-        dl_s = cfg.critic_repair_deadline_s
-        prompt = _compose_critic_repair_prompt(
-            repair_dir, r_idx, repairable, dl_s,
-            has_support=bool(staged_sup), prior_rejection_reason=prior_rejection_reason,
-        )
+        prev_dir = cfg.state_dir / f"critic_repair_{r_idx - 1}"
+        is_unlock_retry = bool(prior_rejection_reason and prior_rejection_reason.startswith("unlock_denied"))
+        if is_unlock_retry and prev_dir.is_symlink():
+            return None, self._repair_fail(r_idx, "symlink_rejected_repair_workspace")
+        reuse = bool(is_unlock_retry and prev_dir.is_dir())
         try:
+            clone_for_branch(
+                prev_dir if reuse else cfg.app_dir, repair_dir, cfg.state_dir,
+                exclude_roots=("data_collected",) if reuse else ("scripts", "calib", "analysis"),
+            )
+            if reuse and (dc := cfg.app_dir / "data_collected").is_dir() and not dc.is_symlink():
+                clone_for_branch(dc, repair_dir / "data_collected", cfg.state_dir)
+            staged_sup = overlay_repair_support(
+                cfg.state_dir / f"repair_support/{cur_digest.replace(':', '_')}", repair_dir, anchor_dir=cfg.state_dir
+            )
+            dl_s = cfg.critic_repair_deadline_s
+            prompt = _compose_critic_repair_prompt(
+                repair_dir, r_idx, repairable, dl_s,
+                has_support=bool(staged_sup) or reuse, prior_rejection_reason=prior_rejection_reason,
+                reused_workspace=reuse,
+            )
             meta, timed_out, terminated = run_builder_with_deadline(
                 self._call_builder, prompt, repair_dir, f"critic_repair_{r_idx}", dl_s,
                 has_cancel=accepts_kwarg(self._builder_fn, "cancel_event"),
@@ -489,37 +501,14 @@ class V5Workflow:
                 return None, self._repair_fail(
                     r_idx, "critic_repair_deadline" if terminated else "critic_repair_unterminated", terminated=terminated
                 )
+            if isinstance(meta, Mapping) and meta.get("reap_quiesced") is False:
+                return None, self._repair_fail(r_idx, "critic_repair_unterminated", terminated=False)
             return repair_dir, self._eval_stage2a(repair_dir, meta)
         except Exception as exc:
             return None, self._repair_fail(r_idx, f"builder_or_eval_error: {_short_err(exc)}")
 
-    def _run_one_critic_repair(self, r_idx, cur_receipt, cur_digest, cur_ledger, repairable, *, prior_rejection_reason=None):
+    def _promote_repair_tx(self, r_idx, repair_dir, receipt_b, digest_b, merged):
         cfg = self._cfg
-        repair_dir, built = self._run_critic_repair_build(
-            r_idx, cur_digest, repairable, prior_rejection_reason=prior_rejection_reason
-        )
-        if repair_dir is None:
-            return built
-        receipt_b, digest_b = built, str(getattr(built, "committed_digest", ""))
-        if not receipt_b.decision.stage2a_unlock_allowed or not digest_b or digest_b == cur_digest:
-            return self._repair_fail(r_idx, "unlock_denied" if not receipt_b.decision.stage2a_unlock_allowed else "digest_unchanged")
-        if (reg_why := _critic_repair_regressed(cur_receipt, receipt_b)) is not None:
-            return self._repair_fail(r_idx, reg_why, rejected_on_regression=True)
-        s2a_b_path = self._write_s2a(f"stage2a_receipt_repair_{r_idx}.json", receipt_b)
-        open_f = cur_ledger.open_findings(cur_digest)
-        open_ids = {f.finding_id for f in open_f}
-        prior_res = tuple(f for f in cur_ledger.findings if f.finding_id not in open_ids)
-        cl_prompt = _compose_critic_closure_prompt(
-            repair_dir, (cur_digest, digest_b), s2a_b_path, open_f,
-            _claim_tuple(cfg.holdout_config), prior_resolved=prior_res,
-        )
-        try:
-            merged = merge_critic_closure(
-                self._critic_closure_fn(cl_prompt, repair_dir, digest_b),
-                ledger_a=cur_ledger, committed_digest=digest_b, critic_family=cfg.critic_family,
-            )
-        except Exception as exc:
-            return self._repair_fail(r_idx, f"closure_error: {_short_err(exc)}")
         tx_bak = cfg.state_dir / f".repair_tx_{r_idx}_bak"
         snapshot_repair_tx(cfg.app_dir, cfg.state_dir, tx_bak)
         keep_bak = False
@@ -540,6 +529,39 @@ class V5Workflow:
             if not keep_bak:
                 shutil.rmtree(tx_bak, ignore_errors=True)
 
+    def _run_one_critic_repair(self, r_idx, cur_receipt, cur_digest, cur_ledger, repairable, *, prior_rejection_reason=None):
+        cfg = self._cfg
+        repair_dir, built = self._run_critic_repair_build(
+            r_idx, cur_digest, repairable, prior_rejection_reason=prior_rejection_reason
+        )
+        if repair_dir is None:
+            return built
+        receipt_b, digest_b = built, str(getattr(built, "committed_digest", ""))
+        s2a_b_path = self._write_s2a(f"stage2a_receipt_repair_{r_idx}.json", receipt_b)
+        rp = str(s2a_b_path)
+        if not receipt_b.decision.stage2a_unlock_allowed:
+            reason, retryable = _unlock_denial_info(receipt_b)
+            return self._repair_fail(r_idx, reason, rejected_on_unlock_denied=retryable, receipt_path=rp)
+        if not digest_b or digest_b == cur_digest:
+            return self._repair_fail(r_idx, "digest_unchanged", receipt_path=rp)
+        if (reg_why := _critic_repair_regressed(cur_receipt, receipt_b)) is not None:
+            return self._repair_fail(r_idx, reg_why, rejected_on_regression=True, receipt_path=rp)
+        open_f = cur_ledger.open_findings(cur_digest)
+        open_ids = {f.finding_id for f in open_f}
+        prior_res = tuple(f for f in cur_ledger.findings if f.finding_id not in open_ids)
+        cl_prompt = _compose_critic_closure_prompt(
+            repair_dir, (cur_digest, digest_b), s2a_b_path, open_f,
+            _claim_tuple(cfg.holdout_config), prior_resolved=prior_res,
+        )
+        try:
+            merged = merge_critic_closure(
+                self._critic_closure_fn(cl_prompt, repair_dir, digest_b),
+                ledger_a=cur_ledger, committed_digest=digest_b, critic_family=cfg.critic_family,
+            )
+        except Exception as exc:
+            return self._repair_fail(r_idx, f"closure_error: {_short_err(exc)}", receipt_path=rp)
+        return self._promote_repair_tx(r_idx, repair_dir, receipt_b, digest_b, merged)
+
     def _maybe_run_critic_repair(self, s2a_receipt, committed_digest, ledger, has_cross_family):
         cfg = self._cfg
         info = {"attempted": False, "promoted": False, "rounds": []}
@@ -558,7 +580,9 @@ class V5Workflow:
             if r_rec.get("terminated") is False:
                 info["unterminated"] = True
             if nxt is None:
-                if r_rec.get("rejected_on_regression") is True and r_idx < cfg.max_critic_repair_rounds:
+                if r_idx < cfg.max_critic_repair_rounds and (
+                    r_rec.get("rejected_on_regression") is True or r_rec.get("rejected_on_unlock_denied") is True
+                ):
                     prior_reg_reason = str(r_rec.get("reason") or "")
                     continue
                 break

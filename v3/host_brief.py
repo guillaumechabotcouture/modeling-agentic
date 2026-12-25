@@ -383,16 +383,24 @@ def compose_critic_repair_prompt(
     *,
     has_support: bool = False,
     prior_rejection_reason: str | None = None,
+    reused_workspace: bool = False,
 ) -> str:
     """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
     sup = "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n" if has_support else ""
     dl = _deadline_note(deadline_s)
-    rej = (
-        f"Prior repair round rejected on rolling OOS regression ({prior_rejection_reason}); "
-        "resolve findings without degrading rolling OOS fit.\n"
-        if prior_rejection_reason
-        else ""
-    )
+    if not prior_rejection_reason:
+        rej = ""
+    elif prior_rejection_reason.startswith("unlock_denied"):
+        ws = "workspace starts from the rejected round—" if reused_workspace else "workspace starts from the incumbent—"
+        rej = (
+            f"Prior repair round failed Stage-2a unlock ({prior_rejection_reason}); "
+            f"{ws}fix these blocking violations while preserving your repairs.\n"
+        )
+    else:
+        rej = (
+            f"Prior repair round rejected on rolling OOS regression ({prior_rejection_reason}); "
+            "resolve findings without degrading rolling OOS fit.\n"
+        )
     return (
         f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n"
         f"{sup}{dl}{rej}{_json_block([f.to_dict() for f in findings])}"

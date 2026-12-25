@@ -9,7 +9,6 @@ emits a verified `v5_spec.yaml`, and purges raw staging data. Zero domain litera
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import os
 import re
@@ -17,16 +16,14 @@ import secrets
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Mapping
 
-import numpy as np
 import pandas as pd
 import yaml
 
 from v3.host_cleanroom import read_text_nofollow, write_json_atomic, write_text_atomic
 from v3.host_data import check_finite_numeric_cols, parse_period_key, period_cmp_key, period_le
-from v3.host_ledger import hash_bytes, verify_dir_isolation
-from v3.lib.dmb_format import build_stage1_data_manifest, dump_json_strict
+from v3.host_ledger import _rm_path, hash_bytes, verify_dir_isolation
+from v3.lib.dmb_format import _json_safe_period, build_stage1_data_manifest, dump_json_strict
 from v3.lib.stage1_helpers import build_stage1_docs, prepare_stage1_splits
 from v3.lib.v5_audit_helpers import (
     STAGE1_VISIBLE_SOURCE_KEYS,
@@ -61,6 +58,7 @@ __all__ = [
 _KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_AUX_FILE_RE = re.compile(r"^auxiliary/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\.csv$")
 _TEXT_SOURCE_KEYS = tuple(
     k for k in (*STAGE1_VISIBLE_SOURCE_KEYS, "title", "publisher", "retrieved_at", "retrieval_note")
     if k not in ("file", "vintage_year")
@@ -76,9 +74,10 @@ STAGE1_ACQUISITION_PROMPT = """Collect empirical study data into `<staging_dir>/
 Write these files with verified empirical data (do not build models or split holdouts):
 1. `data_collected/observations.csv`: `period` (int year or ISO `YYYY`, `YYYY-MM`,
    `YYYY-MM-DD`, `YYYY-Www`), optional `stratum`, and >=1 finite numeric target column
-   (keep distinct-unit series as separate target columns; never mix units within a target);
+   (separate target columns per unit; never mix units);
    unique `(period, stratum)` keys and >=5 distinct periods.
-2. `data_collected/drivers/<name>.csv` (optional): `period`, optional `stratum`, finite numeric cols.
+2. `data_collected/drivers/<name>.csv` (optional): `period`, optional `stratum`, finite numeric cols
+   (put model covariates here; `auxiliary/*.csv` is host-only, never shipped).
 3. `data_collected/sources.json`: `{"sources": [...]}` with non-empty `url` or `citation`,
    `retrieval_note` (sealed host-side), `"file"` (`observations.csv`, `drivers/<name>.csv`,
    or `literature_evidence.csv`) binding every staged CSV, and optional 4-digit `vintage_year`.
@@ -120,20 +119,6 @@ def _assert_no_symlinks_tree(root, label):
                 _no_symlink(Path(dp) / name, label)
 
 
-def _safe_rmtree_nofollow(path):
-    if path.is_symlink() or (path.exists() and not path.is_dir()):
-        path.unlink()
-    elif path.is_dir():
-        shutil.rmtree(path)
-
-
-def _clear_dir_contents_nofollow(root):
-    _no_symlink(root, "directory")
-    if root.is_dir():
-        for p in list(root.iterdir()):
-            _safe_rmtree_nofollow(p)
-
-
 def _check_not_already_sealed(state, vault):
     for p in (state / "stage1_seal_receipt.json", vault / "holdout.csv"):
         if p.is_symlink() or p.exists():
@@ -148,12 +133,6 @@ def _assert_vault_isolated(vault_dir, forbidden):
         o_res = other.resolve()
         if v_res.is_relative_to(o_res) or o_res.is_relative_to(v_res):
             raise SchemaError(f"vault_dir ({v_res}) must be physically outside {label} ({o_res})")
-
-
-def _native_period(val):
-    return val.isoformat() if isinstance(val, (dt.datetime, dt.date)) else (
-        int(val) if isinstance(val, np.integer) else (float(val) if isinstance(val, np.floating) else val)
-    )
 
 
 def _req_regular(path, label):
@@ -195,19 +174,28 @@ def _validate_sources(sources_path, *, valid_files=None, data_root=None, require
     entries = parsed if isinstance(parsed, list) else (parsed.get("sources") if isinstance(parsed, dict) else None)
     if not isinstance(entries, list) or not entries:
         raise SchemaError("sources.json must be a non-empty list or object with non-empty 'sources' list")
-    clean_entries = []
+    root_res = Path(data_root).resolve() if data_root is not None else None
+    clean_entries, aux_files = [], []
     for idx, item in enumerate(entries):
         obj = _req_mapping(item, f"sources.json entry[{idx}]")
         clean = {k: v.strip() for k in _TEXT_SOURCE_KEYS if isinstance((v := obj.get(k)), str) and v.strip()}
         if (raw_f := obj.get("file")) is not None:
-            clean["file"] = raw_f.strip() if isinstance(raw_f, str) else raw_f
+            f_val = raw_f.strip() if isinstance(raw_f, str) else raw_f
+            if root_res is not None and isinstance(f_val, str) and _AUX_FILE_RE.fullmatch(f_val):
+                tgt = _req_regular(Path(data_root) / f_val, f"auxiliary file {f_val!r}")
+                _no_symlink(tgt.parent, "auxiliary dir")
+                if not tgt.resolve().is_relative_to(root_res):
+                    raise SchemaError(f"Auxiliary file outside data_root: {f_val!r}")
+                aux_files.append({"file": f_val, "sha256": hash_bytes(tgt.read_bytes()), "source_index": idx})
+            else:
+                clean["file"] = f_val
         if (yr := parse_vintage_year(obj.get("vintage_year"), strict=True, ctx=f"sources.json entry[{idx}].vintage_year")) is not None:
             clean["vintage_year"] = yr
         if "url" not in clean and "citation" not in clean:
             raise SchemaError(f"sources.json entry[{idx}] requires non-empty 'url' or 'citation'")
         clean_entries.append(clean)
     validate_source_file_bindings(clean_entries, valid_files=valid_files, base_dir=data_root, require_bindings=require_file_bindings)
-    return {"sources": clean_entries}, len(clean_entries)
+    return {"sources": clean_entries}, len(clean_entries), tuple(aux_files)
 
 
 def _parse_proposal_scenarios(doc):
@@ -235,7 +223,7 @@ def _validate_proposal(prop_path):
     d_mode = doc.get("driver_mode", "frozen_at_origin")
     if not isinstance(d_mode, str) or d_mode not in _DRIVER_MODES:
         raise SchemaError(f"driver_mode must be in {sorted(_DRIVER_MODES)}, got {d_mode!r}")
-    if (cutoff := _native_period(rc) if (rc := doc.get("policy_information_cutoff")) is not None else None) is not None:
+    if (cutoff := _json_safe_period(rc) if (rc := doc.get("policy_information_cutoff")) is not None else None) is not None:
         parse_period_key(cutoff)
     return {
         "targets": _req_str_list(doc["targets"], "targets", allow_empty=False) if "targets" in doc else None,
@@ -279,7 +267,7 @@ def _index_obs_periods(df, has_stratum):
             raise SchemaError(f"Duplicate observation key in observations.csv: {rk!r}")
         seen_keys.add(rk)
         row_cmps.append(ck)
-        period_by_cmp.setdefault(ck, _native_period(raw_p))
+        period_by_cmp.setdefault(ck, _json_safe_period(raw_p))
     if len(ordered_cmps := sorted(period_by_cmp)) < 5:
         raise SchemaError(f"observations.csv requires at least 5 distinct ordered periods, got {len(ordered_cmps)}")
     return row_cmps, ordered_cmps, period_by_cmp
@@ -330,7 +318,8 @@ def _load_and_scrub_drivers(drivers_dir, h_pk, driver_mode, allowed_drv, targets
 
 def _write_vault_and_host_spec(state_dir, vault_dir, frames, drivers, spec_doc, host_sources=None):
     vault_dir.mkdir(parents=True, exist_ok=True)
-    _clear_dir_contents_nofollow(hs := state_dir / "host_spec")
+    _no_symlink(hs := state_dir / "host_spec", "host_spec")
+    _rm_path(hs)
     hs.mkdir(parents=True, exist_ok=True)
     items = [
         ("vault_holdout_csv", vault_dir / "holdout.csv", frames["holdout"].to_csv(index=False)),
@@ -384,7 +373,7 @@ def _replace_app_data_atomic(app_dir, vis_files):
             raise
     finally:
         for tmp in (stage, bak):
-            _safe_rmtree_nofollow(tmp)
+            _rm_path(tmp)
     return digs
 
 
@@ -420,7 +409,7 @@ def seal_stage1_acquisition(
     )
     ev_df = validate_literature_evidence(data_root / "literature_evidence.csv", required=require_evidence)
     valid_files = {"observations.csv", *(f"drivers/{n}.csv" for n in drivers), *(["literature_evidence.csv"] if ev_df is not None else [])}
-    sources_doc, n_sources = _validate_sources(
+    sources_doc, n_sources, aux_files = _validate_sources(
         data_root / "sources.json", valid_files=valid_files, data_root=data_root, require_file_bindings=require_evidence
     )
     docs = _assemble_stage1_docs(prop, targets, split, vault_csv := (vault / "holdout.csv").resolve(), drivers, sources_doc)
@@ -428,11 +417,14 @@ def seal_stage1_acquisition(
     scan_visible_for_holdout_leak(frames["holdout"], frames["visible"], targets, vis_texts, drivers, h_cmp, evidence_df=ev_df)
     spec_path, digests = _write_vault_and_host_spec(state, vault, frames, drivers, docs["spec"], host_sources=sources_doc)
     load_v5_study_bundle(spec_path, app_dir=app, state_dir=state)
-    write_json_atomic(state / "stage1_seal_receipt.json", {
+    receipt = {
         "schema_version": 1, "spec_path": str(spec_path.resolve()), "holdout_vault_path": str(vault_csv),
         **split, **meta, "targets": list(targets), "n_sources": n_sources,
         "sha256": {**digests, **_replace_app_data_atomic(app, vis_files)},
-    })
+    }
+    if aux_files:
+        receipt["host_only_auxiliary_files"] = list(aux_files)
+    write_json_atomic(state / "stage1_seal_receipt.json", receipt)
     return spec_path
 
 
@@ -448,7 +440,12 @@ def _run_stage1_attempts(instruction, acquire_fn, dirs, require_evidence=True):
                 k in (msg := str(exc)).lower() for k in ("symlink", "already sealed", "physically outside")
             ):
                 raise
-            prompt = f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\nFix the schema defect in place."
+            prompt = (
+                f"Stage-1 validation failed on `{staging_dir}/data_collected/`: {msg}\n"
+                "Fix the schema defect in place. Allowed shipped `sources.json` `file` paths are "
+                "`observations.csv`, `drivers/<name>.csv`, and `literature_evidence.csv` "
+                "(place any model-used covariate CSV under `drivers/<name>.csv`)."
+            )
     raise SchemaError("Stage-1 failed to emit v5_spec.yaml")
 
 
@@ -473,11 +470,12 @@ def run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, *, acquire_f
     (staging_dir / "data_collected").mkdir(parents=True, exist_ok=True)
     try:
         spec_path = _run_stage1_attempts(instruction, acquire_fn, (staging_dir, app, state, vault), require_evidence=True)
-        _clear_dir_contents_nofollow(staging_dir)
+        _rm_path(staging_dir)
     except SchemaError as exc:
         if any(k in str(exc).lower() for k in ("symlink", "sealed", "outside")):
-            _clear_dir_contents_nofollow(staging_dir)
+            _rm_path(staging_dir)
         raise
+    staging_dir.mkdir(parents=True, exist_ok=True)
     write_json_atomic(
         staging_dir / "stage1_seal_receipt.json",
         {**json.loads(raw := (state / "stage1_seal_receipt.json").read_bytes()), "receipt_sha256": hash_bytes(raw)},
@@ -524,7 +522,7 @@ def make_stage1_acquire_fn(args, vault_dir, state_dir=None):
         finally:
             ok_q = _reap_ok(tok)
             for rt_dir in (tmp_dir, cfg_dir):
-                _safe_rmtree_nofollow(rt_dir)
+                _rm_path(rt_dir)
         return _check_stage1_cli_result(res, staging_dir, log_path, ok_q=ok_q)
 
     return _acquire

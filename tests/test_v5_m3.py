@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -2874,3 +2875,353 @@ def test_m32_probe_reuse_concurrency_and_isolation_regressions(tmp_path: Path, m
     rcpt_ser = evaluate_stage2a_bundle(app_c, s2_cfg)
     assert rcpt_par.to_dict() == rcpt_ser.to_dict()
     assert rcpt_par.decision.stage2a_unlock_allowed is True and rcpt_par.probe_summary["levers"]["L1"]["passed"] is True
+
+
+def test_m33a_critic_repair_unlock_denied_salvage_and_terminal_guards(tmp_path: Path) -> None:
+    """M3.3a: persist denied repair receipts; retry fixable unlock_denied safely; halt on integrity/symlink breaches."""
+    from v3.error_codes import fail_v
+    from v3.host_cleanroom import compute_bundle_digest
+    from v3.v5_workflow import V5Workflow, V5WorkflowConfig
+
+    def _setup(base: Path) -> tuple[Path, Path, Path]:
+        app_d, st_d, v_d = base / "app", base / "state", base / "vault"
+        _build_valid_bundle(app_d)
+        (app_d / "data_collected").mkdir(parents=True, exist_ok=True)
+        (app_d / "data_collected" / "observations.csv").write_text("period,cases\n1,10\n", encoding="utf-8")
+        v_d.mkdir(parents=True)
+        return app_d, st_d, v_d
+
+    def _mk_rcpt(dig: str, *, unlock: bool = True, viols: tuple[Violation, ...] = ()) -> SimpleNamespace:
+        dec = SimpleNamespace(
+            stage2a_unlock_allowed=unlock, verdict=StudyVerdict.SCOPED if unlock else StudyVerdict.WITHHELD,
+            claim_tiers={"c1": ClaimTier.DIRECTIONAL}, blocking_violations=viols, restricting_violations=(),
+            open_pivotal_findings=(), reasons=(),
+        )
+        return SimpleNamespace(
+            manifest_ok=True, committed_digest=dig, decision=dec, violations=viols,
+            posterior_summary={"all_passed": unlock, "hypotheses": {}},
+            train_report={"pooled_wape": 0.08},
+            rolling_report={"independent_out_of_sample": True, "n_rows": 20, "equal_group_wape": 0.12,
+                            "equal_group_scaled_crps": 0.044, "coverage_95": 0.92},
+            probe_summary={"ran": True, "levers": {}}, invariant_states={},
+            to_dict=lambda: {"committed_digest": dig, "unlock": unlock, "n_viols": len(viols)},
+        )
+
+    def _critic(p: str, d: Path, dig: str) -> list[dict[str, Any]]:
+        return [{"finding_id": "F1", "entity": "m", "check": "chk", "impact": "pivotal_magnitude",
+                 "remediation": "model", "affected_claims": ["c1"], "explanation": "fix", "requested_evidence": "fix"}]
+
+    def _closure(p: str, d: Path, dig: str) -> dict[str, Any]:
+        return {"closures": [{"finding_id": "F1", "resolution": "resolved", "evidence_note": "ok"}], "new_findings": []}
+
+    def _ho(d: Path, vd: Path, lp: Path, cfg: Any, *, policy: Any = None) -> SimpleNamespace:
+        dig = str(getattr(getattr(cfg, "stage2a_receipt", None), "committed_digest", ""))
+        return SimpleNamespace(
+            committed_digest=dig, holdout_looks=1, holdout_report={"pooled_wape": 0.08},
+            scenarios_csv_path="", cea_summary={}, decision=_mk_rcpt(dig).decision, violations=(),
+            scenarios_rows=(), scenarios_sha256="", policy_information_cutoff=None,
+            to_dict=lambda: {"committed_digest": dig, "holdout_looks": 1},
+        )
+
+    def _wf_cfg(app_d: Path, st_d: Path, v_d: Path) -> V5WorkflowConfig:
+        return V5WorkflowConfig(
+            app_d, st_d, v_d,
+            stage2a_config=Stage2aEvalConfig(origin=4, horizon=2, claim_ids=("c1",), policy_claim_ids=("c1",)),
+            holdout_config=HoldoutEvalConfig(origin=4, horizon=2, scenarios=("baseline",), claim_ids=("c1",), policy_claim_ids=("c1",)),
+            max_critic_repair_rounds=2, builder_family="anthropic", critic_family="openai",
+        )
+
+    # 1. Fixable unlock_denied -> persists R1 receipt, retries R2 from R1 workspace with clean data_collected
+    a1, s1, v1 = _setup(tmp_path / "fixable")
+    seen_r2_r1_edit: list[bool] = []
+    seen_r2_clean_obs: list[bool] = []
+    r_prompts: list[str] = []
+
+    def build_fix(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag == "critic_repair_1":
+            r_prompts.append(prompt)
+            (work_dir / "model" / "interface.py").write_text("# v0\n# R1_FIX\n", encoding="utf-8")
+            (work_dir / "data_collected" / "observations.csv").write_text("TAMPERED\n", encoding="utf-8")
+        elif tag == "critic_repair_2":
+            r_prompts.append(prompt)
+            txt = (work_dir / "model" / "interface.py").read_text(encoding="utf-8")
+            seen_r2_r1_edit.append("# R1_FIX" in txt)
+            obs_txt = (work_dir / "data_collected" / "observations.csv").read_text(encoding="utf-8")
+            seen_r2_clean_obs.append(obs_txt == "period,cases\n1,10\n")
+            (work_dir / "model" / "interface.py").write_text(txt + "# R2_ESS_FIX\n", encoding="utf-8")
+        return {"tag": tag}
+
+    def eval_fix(work_dir: Path, cfg: Any, *, policy: Any = None) -> SimpleNamespace:
+        txt = (work_dir / "model" / "interface.py").read_text(encoding="utf-8")
+        dig = compute_bundle_digest(work_dir)
+        if "# R1_FIX" in txt and "# R2_ESS_FIX" not in txt:
+            return _mk_rcpt(dig, unlock=False, viols=(fail_v(FailureCode.POSTERIOR_ESS_FAIL, "h1:beta", "min_ess=120 < 300"),))
+        return _mk_rcpt(dig, unlock=True)
+
+    res1 = V5Workflow(_wf_cfg(a1, s1, v1), builder_fn=build_fix, critic_fn=_critic, critic_closure_fn=_closure,
+                      stage2a_evaluator=eval_fix, holdout_evaluator=_ho).run()
+    assert (s1 / "stage2a_receipt_repair_1.json").is_file()
+    assert seen_r2_r1_edit == [True] and seen_r2_clean_obs == [True]
+    assert "POSTERIOR_ESS_FAIL(h1:beta): min_ess=120 < 300" in r_prompts[1]
+    assert "workspace starts from the rejected round" in r_prompts[1]
+    assert "# R1_FIX" in (a1 / "model" / "interface.py").read_text(encoding="utf-8")
+    assert "# R2_ESS_FIX" in (a1 / "model" / "interface.py").read_text(encoding="utf-8")
+    assert res1.stage2a_receipt.committed_digest == compute_bundle_digest(a1)
+
+    # 2. Integrity/seal breach (HOLDOUT_EXPOSURE_BREACH) persists receipt and terminates without Round 2
+    a2, s2, v2 = _setup(tmp_path / "seal_breach")
+    tags2: list[str] = []
+
+    def build_breach(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag.startswith("critic_repair_"):
+            tags2.append(tag)
+            (work_dir / "model" / "interface.py").write_text("# v0\n# BAD\n", encoding="utf-8")
+        return {"tag": tag}
+
+    def eval_breach(work_dir: Path, cfg: Any, *, policy: Any = None) -> SimpleNamespace:
+        txt = (work_dir / "model" / "interface.py").read_text(encoding="utf-8")
+        dig = compute_bundle_digest(work_dir)
+        if "# BAD" in txt:
+            return _mk_rcpt(dig, unlock=False, viols=(fail_v(FailureCode.HOLDOUT_EXPOSURE_BREACH, "vault", "touched vault"),))
+        return _mk_rcpt(dig, unlock=True)
+
+    V5Workflow(_wf_cfg(a2, s2, v2), builder_fn=build_breach, critic_fn=_critic, critic_closure_fn=_closure,
+               stage2a_evaluator=eval_breach, holdout_evaluator=_ho).run()
+    assert tags2 == ["critic_repair_1"]
+    assert (s2 / "stage2a_receipt_repair_1.json").is_file()
+    assert "# BAD" not in (a2 / "model" / "interface.py").read_text(encoding="utf-8")
+
+    # 3. Symlinked critic_repair_1 root is rejected fail-closed without cloning vault files
+    a3, s3, v3 = _setup(tmp_path / "symlink_r1")
+    (v3 / "holdout.csv").write_text("period,cases\n2025,999999\n", encoding="utf-8")
+    tags3: list[str] = []
+
+    def build_sym(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag.startswith("critic_repair_"):
+            tags3.append(tag)
+            (work_dir / "model" / "interface.py").write_text("# v0\n# R1_SYM\n", encoding="utf-8")
+        return {"tag": tag}
+
+    def eval_sym(work_dir: Path, cfg: Any, *, policy: Any = None) -> SimpleNamespace:
+        txt = (work_dir / "model" / "interface.py").read_text(encoding="utf-8")
+        dig = compute_bundle_digest(work_dir)
+        if "# R1_SYM" in txt:
+            shutil.rmtree(work_dir)
+            work_dir.symlink_to(v3)
+            return _mk_rcpt(dig, unlock=False, viols=(fail_v(FailureCode.POSTERIOR_ESS_FAIL, "h1", "ess low"),))
+        return _mk_rcpt(dig, unlock=True)
+
+    V5Workflow(_wf_cfg(a3, s3, v3), builder_fn=build_sym, critic_fn=_critic, critic_closure_fn=_closure,
+               stage2a_evaluator=eval_sym, holdout_evaluator=_ho).run()
+    assert tags3 == ["critic_repair_1"]
+    assert not (s3 / "critic_repair_2").exists()
+    wf_rcpt3 = json.loads((s3 / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    assert wf_rcpt3["critic_repair"]["rounds"][1]["reason"] == "symlink_rejected_repair_workspace"
+
+    # 4. Deleted critic_repair_1 falls back to incumbent with truthful prompt; reap_quiesced=False terminates
+    a4, s4, v4 = _setup(tmp_path / "deleted_r1")
+    prompts4: list[str] = []
+
+    def build_del(prompt: str, work_dir: Path, tag: str) -> Mapping[str, Any]:
+        if tag.startswith("critic_repair_"):
+            prompts4.append(prompt)
+            (work_dir / "model" / "interface.py").write_text("# v0\n# R1_DEL\n", encoding="utf-8")
+            if tag == "critic_repair_2":
+                return {"tag": tag, "reap_quiesced": False}
+        return {"tag": tag}
+
+    def eval_del(work_dir: Path, cfg: Any, *, policy: Any = None) -> SimpleNamespace:
+        txt = (work_dir / "model" / "interface.py").read_text(encoding="utf-8")
+        dig = compute_bundle_digest(work_dir)
+        if "# R1_DEL" in txt:
+            shutil.rmtree(work_dir)
+            return _mk_rcpt(dig, unlock=False, viols=(fail_v(FailureCode.POSTERIOR_ESS_FAIL, "h1", "ess low"),))
+        return _mk_rcpt(dig, unlock=True)
+
+    V5Workflow(_wf_cfg(a4, s4, v4), builder_fn=build_del, critic_fn=_critic, critic_closure_fn=_closure,
+               stage2a_evaluator=eval_del, holdout_evaluator=_ho).run()
+    assert len(prompts4) == 2 and "workspace starts from the incumbent" in prompts4[1]
+    wf_rcpt4 = json.loads((s4 / "v5_workflow_receipt.json").read_text(encoding="utf-8"))
+    assert wf_rcpt4["critic_repair"]["unterminated"] is True
+
+    # 5. Direct unlock_denial_info check on real decide() receipts: all terminal codes, mixed blockers, truncation
+    from v3.lib.sprint_coordinator import unlock_denial_info
+
+    ev = ExperimentEvidence(
+        ("c1",), ("c1",), "sha256:test", True,
+        invariant_states={c: CheckState.PASS for c in DEFAULT_REQUIRED_INVARIANTS},
+    )
+    for code in (
+        FailureCode.HOLDOUT_EXPOSURE_BREACH, FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL,
+        FailureCode.FROZEN_INTEGRITY_VIOLATION, FailureCode.PERMUTED_OR_SHUFFLED_DRAWS,
+        FailureCode.SELF_DECLARED_NOT_READY,
+    ):
+        dec_m = decide(PolicyThresholds(), ev, [fail_v(FailureCode.POSTERIOR_ESS_FAIL, "h1", "x"), fail_v(code, "s", "d" * 300)])
+        reason_m, retryable_m = unlock_denial_info(SimpleNamespace(decision=dec_m))
+        assert retryable_m is False and code.value in reason_m and len(reason_m) < 400
+    dec_ok_retry = decide(PolicyThresholds(), ev, [fail_v(FailureCode.POSTERIOR_ESS_FAIL, "h1", "ess=" + "9" * 300)])
+    reason_r, retryable_r = unlock_denial_info(SimpleNamespace(decision=dec_ok_retry))
+    assert retryable_r is True and "POSTERIOR_ESS_FAIL(h1):" in reason_r and len(reason_r) < 260
+
+
+def test_m33a_self_audit_multi_lever_distinct_prices() -> None:
+    """M3.3a: self_audit_model scopes half_lever_cost_parity to config.lever_id and matches host split-cost parity."""
+    from v3.eval_protocol import ProbeConfig
+    from v3.host_data import HostData
+    from v3.lib.quickstart import self_audit_model
+
+    man = ManifestV2.from_dict({
+        "schema_version": 2,
+        "active_hypotheses": [{"id": "h1", "weight": 1.0, "posterior_path": "output/h1.nc", "inference_kind": "mcmc"}],
+        "engine": {"kind": "deterministic_ode", "discretization": "adaptive_ode", "probe_replicates": 2},
+        "targets": [
+            {"target_id": "cases", "kind": "observable", "health_direction": "burden", "unit": "cases"},
+            {"target_id": "L1_billed", "kind": "resource_flow", "lever_id": "L1", "flow_role": "billed"},
+            {"target_id": "L1_cost_a", "kind": "cost_flow", "lever_id": "L1", "perspective": "health_system",
+             "cost_basis": "gross_undiscounted"},
+            {"target_id": "L1_cost_b", "kind": "cost_flow", "lever_id": "L1", "perspective": "health_system",
+             "cost_basis": "gross_undiscounted"},
+            {"target_id": "L2_billed", "kind": "resource_flow", "lever_id": "L2", "flow_role": "billed"},
+            {"target_id": "L2_cost", "kind": "cost_flow", "lever_id": "L2", "perspective": "health_system",
+             "cost_basis": "gross_undiscounted"},
+        ],
+        "parameters": [{"name": "beta", "role": "calibrated", "lower": 0.1, "upper": 5.0}],
+        "contract_levers": ["L1", "L2"],
+    })
+
+    class _TwoLeverModel:
+        def __init__(self, *, corrupt_l1: bool = False):
+            self.corrupt_l1 = corrupt_l1
+
+        def forecast_batch(self, draws, data, *, origin, horizon, scenarios, seeds, overrides=None):
+            ls = (overrides.lever_scale or {}) if overrides else {}
+            es = (overrides.effect_scale or {}) if overrides else {}
+            pm = (overrides.unit_price_mult or {}) if overrides else {}
+            rows = []
+            for did in range(len(draws)):
+                for sc in scenarios:
+                    for seed in seeds:
+                        for step in range(1, int(horizon) + 1):
+                            act = sc != "baseline"
+                            eff = (
+                                0.15 * ls.get("L1", 1.0) * es.get("L1", 1.0)
+                                + 0.10 * ls.get("L2", 1.0) * es.get("L2", 1.0)
+                            ) if act else 0.0
+                            q1 = 10.0 * ls.get("L1", 1.0) if act else 0.0
+                            q2 = 20.0 * ls.get("L2", 1.0) if act else 0.0
+                            c1_mult = 1.5 if (self.corrupt_l1 and ls.get("L1") == 0.5) else 1.0
+                            c1_tot = q1 * 5.0 * pm.get("L1", 1.0) * c1_mult
+                            rows.append({
+                                "scenario": sc, "draw_id": did, "seed": int(seed), "period": int(origin) + step,
+                                "cases": 100.0 * (1.0 - eff),
+                                "L1_billed": q1, "L1_cost_a": 0.6 * c1_tot, "L1_cost_b": 0.4 * c1_tot,
+                                "L2_billed": q2, "L2_cost": q2 * 17.0 * pm.get("L2", 1.0),
+                            })
+            return pd.DataFrame(rows)
+
+    cfg = ProbeConfig(4, 2, "baseline", "arm_a", "L1", 5.0, lever_ids=("L1", "L2"))
+    draws = pd.DataFrame({"beta": [1.0, 1.2]})
+    hd = HostData(pd.DataFrame({"period": [1]}))
+    ok = self_audit_model(_TwoLeverModel(corrupt_l1=False), man, draws, hd, config=cfg)
+    assert ok["ok"] is True and ok["extra_checks"]["intermediate_lever_scale"] == "PASS"
+    bad = self_audit_model(_TwoLeverModel(corrupt_l1=True), man, draws, hd, config=cfg)
+    assert bad["ok"] is False and bad["extra_checks"]["intermediate_lever_scale"] == "FAIL"
+    assert any(v["subject"] == "self_audit:half_lever_cost_parity:L1_cost_a+L1_cost_b" for v in bad["violations"])
+
+
+def test_m33a_stage1_host_only_auxiliary_provenance_and_calibration_keys(tmp_path: Path) -> None:
+    """M3.3a: Stage-1 auxiliary stays host-only with receipt hash & #597 scan; calibration keys survive JSON export."""
+    from v3.host_ledger import hash_bytes
+    from v3.lib.dmb_format import build_calibration_json, dump_json_strict
+    from v3.schema import SchemaError
+    from v3.v5_stage1 import seal_stage1_acquisition
+
+    def _stage_base(root: Path, *, aux_citation: str = "Aux survey ref", aux_file_ref: str = "auxiliary/u5_prev.csv",
+                    create_aux: bool = True, symlink_aux: bool = False) -> Path:
+        dc = root / "data_collected"
+        (dc / "drivers").mkdir(parents=True)
+        (dc / "auxiliary").mkdir(parents=True)
+        obs = pd.DataFrame({
+            "period": list(range(2016, 2026)),
+            "cases": [100 + i * 7 if i < 9 else 918273 for i in range(10)],
+        })
+        obs.to_csv(dc / "observations.csv", index=False)
+        drv = pd.DataFrame({"period": list(range(2016, 2026)), "cov": [0.5 + 0.01 * i for i in range(10)]})
+        drv.to_csv(dc / "drivers" / "cov.csv", index=False)
+        (dc / "literature_evidence.csv").write_text(
+            "parameter,value,low,high,unit,population,endpoint,follow_up_window,source_url_or_doi\n"
+            "eff,0.5,0.3,0.7,ratio,all,cases,1y,https://example.org/p1\n", encoding="utf-8",
+        )
+        if create_aux:
+            aux_p = dc / "auxiliary" / "u5_prev.csv"
+            if symlink_aux:
+                ext = root / "ext.csv"
+                ext.write_text("period,v\n2025,918273\n", encoding="utf-8")
+                aux_p.symlink_to(ext)
+            else:
+                aux_p.write_text("period,v\n2025,918273\n", encoding="utf-8")
+        (dc / "sources.json").write_text(json.dumps({"sources": [
+            {"url": "https://example.org/obs", "citation": "Obs", "file": "observations.csv", "vintage_year": 2025},
+            {"url": "https://example.org/drv", "citation": "Drv", "file": "drivers/cov.csv", "vintage_year": 2025},
+            {"url": "https://example.org/aux", "citation": aux_citation, "file": aux_file_ref, "vintage_year": 2025},
+        ]}), encoding="utf-8")
+        (dc / "study_proposal.yaml").write_text(
+            "targets: [cases]\nscenarios: [baseline, arm_a]\nbaseline_scenario: baseline\n"
+            "claim_ids: [c1]\npolicy_claim_ids: [c1]\nholdout_periods: 2\nrolling_periods: 1\n", encoding="utf-8",
+        )
+        return root
+
+    # 1. Valid flat auxiliary CSV: seals cleanly, bytes never enter app/data_collected, hash+index logged in receipt
+    stg1 = _stage_base(tmp_path / "ok_stg")
+    app1, st1, v1 = tmp_path / "ok_app", tmp_path / "ok_st", tmp_path / "ok_v"
+    seal_stage1_acquisition(stg1, app1, st1, v1, require_evidence=True)
+    assert not (app1 / "data_collected" / "auxiliary").exists()
+    assert "918273" not in (app1 / "data_collected" / "sources.json").read_text(encoding="utf-8")
+    rcpt = json.loads((st1 / "stage1_seal_receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["host_only_auxiliary_files"] == [{
+        "file": "auxiliary/u5_prev.csv",
+        "sha256": hash_bytes(b"period,v\n2025,918273\n"),
+        "source_index": 2,
+    }]
+
+    # 2. Sentinel holdout value in auxiliary citation still fails #597 leak scan
+    stg2 = _stage_base(tmp_path / "leak_stg", aux_citation="Peak value was 918273 in 2025")
+    with pytest.raises(SchemaError, match="leak|holdout"):
+        seal_stage1_acquisition(stg2, tmp_path / "leak_app", tmp_path / "leak_st", tmp_path / "leak_v", require_evidence=True)
+
+    # 3. Missing, traversal, nested, or symlinked auxiliary file fails closed
+    for tag, kw in (
+        ("missing", {"create_aux": False}),
+        ("nested", {"aux_file_ref": "auxiliary/sub/u5_prev.csv"}),
+        ("trav", {"aux_file_ref": "auxiliary/../observations.csv"}),
+        ("symlink", {"symlink_aux": True}),
+    ):
+        stg_b = _stage_base(tmp_path / f"bad_{tag}", **kw)
+        with pytest.raises(SchemaError):
+            seal_stage1_acquisition(stg_b, tmp_path / f"app_{tag}", tmp_path / f"st_{tag}", tmp_path / f"v_{tag}", require_evidence=True)
+
+    # 4. Calibration JSON after dump_json_strict round-trip: exact {metric}_{period} keys, no mean_*
+    cal = json.loads(dump_json_strict(build_calibration_json(
+        {"train_report": {"fit_rows": [
+            {"period": 2000, "stratum": "national", "metric": "cov_pct", "observed": 0.0, "modeled": 0.006},
+            {"period": 2018, "stratum": "national", "metric": "cov_pct", "observed": 72.0, "modeled": 71.0},
+        ]}},
+        {"holdout_report": {"fit_rows": [
+            {"period": 2024, "stratum": "national", "metric": "cov_pct", "observed": 81.0, "modeled": 83.4},
+        ]}},
+        {}, published=True,
+    )))
+    eb = cal["empirical_benchmarks"]
+    assert set(eb.keys()) == {"cov_pct_2000", "cov_pct_2018", "cov_pct_2024"}
+    assert eb["cov_pct_2024"]["modeled"] == pytest.approx(83.4)
+    assert "mean_cov_pct" not in eb
+
+    # 5. Mixed blank + named stratum stays collision-free multi-stratum format
+    cal_mix = json.loads(dump_json_strict(build_calibration_json(
+        {"train_report": {"fit_rows": [
+            {"period": 2024, "stratum": "", "metric": "cov_pct", "observed": 80.0, "modeled": 79.0},
+            {"period": 2024, "stratum": "north", "metric": "cov_pct", "observed": 85.0, "modeled": 84.0},
+        ]}},
+        None, {}, published=False,
+    )))
+    assert set(cal_mix["empirical_benchmarks"].keys()) == {"2024|cov_pct", "2024|north|cov_pct"}

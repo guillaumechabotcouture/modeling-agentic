@@ -376,22 +376,15 @@ def build_calibration_json(
             dk: fin_or_none(host_nums.get(hk))
             for dk, hk in (("pooled_wape", "R:holdout_wape"), ("coverage_95", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"))
         }
-    emp_bench, bench_raw, by_metric = {}, {}, {}
-    for r in build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published):
-        obs, mod, mt = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled")), str(r.get("metric") or "")
+    fit_rows = build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published)
+    multi_st = len({r["stratum"] for r in fit_rows}) > 1
+    emp_bench, bench_raw = {}, {}
+    for r in fit_rows:
+        obs, mod = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled"))
+        per, st, mt = r["period"], r["stratum"], r["metric"]
         if obs is not None and mod is not None and mt:
-            per, st = str(r.get("period") or ""), str(r.get("stratum") or "")
-            by_metric.setdefault(mt, []).append((obs, mod))
-            _put_unique_key(
-                emp_bench, bench_raw, "|".join(filter(None, (per, st, mt))),
-                f"{per}\x00{st}\x00{mt}", {"observed": obs, "modeled": mod},
-            )
-    for mt, pairs in sorted(by_metric.items()):
-        ob_l, md_l = zip(*pairs)
-        _put_unique_key(
-            emp_bench, bench_raw, f"mean_{mt}", f"mean\x00{mt}",
-            {"observed": float(np.mean(ob_l)), "modeled": float(np.mean(md_l))},
-        )
+            base_k = "|".join(filter(None, (per, st, mt))) if multi_st else "_".join(filter(None, (mt, per)))
+            _put_unique_key(emp_bench, bench_raw, base_k, f"{per}\x00{st}\x00{mt}", {"observed": obs, "modeled": mod})
     holdout_val = {
         sk: {
             "wape": (
