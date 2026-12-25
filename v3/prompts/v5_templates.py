@@ -11,21 +11,22 @@ Use SciPy/JAX/Starsim or `v3.lib`. Defer reports to Stage-5; emit ONLY:
    denominators/estimands, and emit declared targets + `min_state`/`ledger_residual`.
 2. `output/posterior_{hyp_id}.nc`: save `(chain, draw)` arrays via
    `v3.posterior_io.save_posterior_netcdf(...)` (`sample_stats`, `surrogate_audit`,
-   `fold_posteriors` keyed as `rolling`). Never split one run into fake chains.
+   `fold_posteriors` keyed as `rolling`). Never fake chains.
 3. `output/manifest.yaml`: `ManifestV2` (`schema_version: 2`) with hypotheses, engine, targets
-   (`aggregation: sum|mean|last`, optional `unit`, `source_type: measured|modelled`),
-   `estimands`, `trials` (`TrialSpec` reusing `estimand_id`), `parameters` (ground priors in
+   (`aggregation: sum|mean|last`, `health_direction: burden|benefit` + `aggregation: sum` on
+   cumulative observables, `unit`, `source_type: measured|modelled`), `estimands`, `trials`
+   (`TrialSpec` reusing `estimand_id`), `parameters` (ground priors in
    `data_collected/literature_evidence.csv` with `unit`, `evidence_ref` URL/DOI/PMID or
-   `"assumption"`; `role: fixed_assumption` requires `value`, `lower`, `upper`, `evidence_ref`),
-   contract levers, and invariants.
+   `"assumption"`; `fixed_assumption` needs `value`, `lower`, `upper`, `evidence_ref`),
+   levers, invariants.
 
 Run `python -m v3.host_runner preflight <app_dir> --smoke`; notes -> `output/notes.md`.
 Scratch -> `$TMPDIR`; never `pkill -f` or touch sealed holdout.
 """
 
-V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below (`code`, `subject`, `observed`,
-`limit`, `detail`). Fix scientific, numerical, accounting, or interface root causes in `model/`
-and regenerate `model/interface.py`, `output/posterior_{hyp_id}.nc`, and `output/manifest.yaml`.
+V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below. Fix scientific, numerical, accounting,
+or interface root causes in `model/` and regenerate `model/interface.py`,
+`output/posterior_{hyp_id}.nc`, and `output/manifest.yaml`.
 
 Never suppress evidence, bypass probes, drop diagnostics, or touch sealed holdout.
 Verify with `python -m v3.host_runner preflight <app_dir> --smoke`.
@@ -44,7 +45,7 @@ Impact rubric:
 
 Return ONLY a JSON array of `ReviewFinding` objects (no prose) with exact keys: `finding_id`,
 `entity`, `check`, `impact`, `remediation` (`model | analysis | external_evidence | host_contract`),
-`affected_claims`, `explanation`, `requested_evidence`. Return `[]` if no genuine defects exist.
+`affected_claims`, `explanation`, `requested_evidence`. Return `[]` if none.
 """
 
 V5_CRITIC_REPAIR_PROMPT = """Cross-family pre-holdout audit found repairable pivotal issues (`remediation` in `model` or
@@ -76,8 +77,8 @@ Cite figures/decisions via exact `{{R:...}}` keys from `output/host_numbers.json
 `R:est:*`/`R:scen:*` contrasts; no literal `{{R:...}}` in prose), respecting tiers/verdict,
 `NOT_PRODUCED`/`WITHHELD` statuses, and `review_findings_status` in `output/host_decision.json`.
 
-Write `output/publication_brief.md` only. Never alter numbers, upgrade verdicts/tiers, or edit
-host outputs or `model/`.
+Write `output/publication_brief.md` only. Never alter numbers/verdicts/tiers or edit host
+outputs or `model/`.
 """
 
 __all__ = [

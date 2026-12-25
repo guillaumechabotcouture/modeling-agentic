@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, ClaimTier, FailureCode, Violation, fail_v, fin_float, viol_to_dict
-from v3.host_cea import _q3, _run_estimand, _sf, estimand_horizon, summarize_scenarios
+from v3.host_cea import _q3, _run_estimand, _sf, estimand_horizon, summarize_scenarios, validate_estimand_windows
 from v3.host_data import pick_evenly_spaced_draws
 from v3.lib.v5_audit_helpers import filter_scenarios_after_origin, is_valid_evidence_ref
 from v3.schema import ManifestV2, SchemaError, TrialSpec
@@ -446,7 +446,7 @@ def run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle, *, horizon
     eval_hor = (
         int(horizon)
         if horizon is not None
-        else max(int(c.horizon), estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year))
+        else estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year, min_horizon=c.horizon)
     )
     s_df, cea, sv = _sum_cfg(scen_df, ctx.manifest, c, tuple(dict.fromkeys((c.baseline_scenario, *c.scenarios))))
     tv = _run_trial_m3b(ctx, scen_df, trial_bundle, cea, sv)

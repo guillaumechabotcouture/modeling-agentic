@@ -194,14 +194,9 @@ _ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _ISO_W_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
 
 
-def _bound_cmp_key(value, ctx):
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise SchemaError(f"{ctx}: period bound cannot be bool")
-    if isinstance(value, (int, float)):
-        return ("num", _req_finite(value, ctx))
-    text = _req_str(value, ctx)
+def parse_iso_calendar_end(text: str, ctx: str = "") -> tuple[str, dt.date]:
+    """Parse strict zero-padded ISO-8601 period into (granularity_tag, end_date)."""
+    pfx = f"{ctx}: " if ctx else ""
     try:
         if m := _ISO_YMD_RE.match(text):
             return ("iso:D", dt.date(*map(int, m.groups())))
@@ -213,8 +208,18 @@ def _bound_cmp_key(value, ctx):
         if m := _ISO_Y_RE.match(text):
             return ("iso:Y", dt.date(int(m.group(1)), 12, 31))
     except ValueError as exc:
-        raise SchemaError(f"{ctx}: invalid ISO calendar period bound {text!r}: {exc}") from exc
-    raise SchemaError(f"{ctx}: period bound must be int, float, or ISO period string, got {text!r}")
+        raise SchemaError(f"{pfx}Invalid ISO calendar period {text!r}: {exc}") from exc
+    raise SchemaError(f"{pfx}Unparseable or non-zero-padded ISO period string: {text!r}")
+
+
+def _bound_cmp_key(value, ctx):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise SchemaError(f"{ctx}: period bound cannot be bool")
+    if isinstance(value, (int, float)):
+        return ("num", _req_finite(value, ctx))
+    return parse_iso_calendar_end(_req_str(value, ctx), ctx)
 
 
 def _check_period_bounds(ps, pe, ctx):

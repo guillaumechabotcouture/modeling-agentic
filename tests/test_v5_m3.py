@@ -3225,3 +3225,135 @@ def test_m33a_stage1_host_only_auxiliary_provenance_and_calibration_keys(tmp_pat
         None, {}, published=False,
     )))
     assert set(cal_mix["empirical_benchmarks"].keys()) == {"2024|cov_pct", "2024|north|cov_pct"}
+
+
+def test_m33b_estimand_window_validation_and_real_seams(tmp_path: Path) -> None:
+    """M3.3b: v5_spec -> Stage2aEvalConfig -> evaluate_stage2a_bundle window gate, step_period, and prompt budget."""
+    from v3.host_cea import validate_estimand_windows
+    from v3.host_data import infer_pre_period, parse_iso_calendar_span, step_period
+    from v3.prompts.v5_templates import V5_STAGE2A_BUILD_PROMPT
+    from v3.schema import EstimandSpec, ManifestV2, SchemaError
+    from v3.v5_spec import load_v5_study_bundle
+
+    # 1. Unified step_period / infer_pre_period / parse_iso_calendar_span across all granularities & boundaries
+    assert step_period(2023, 1) == 2024 and step_period(2023, -1) == 2022 and step_period(-2, 1) == -1
+    assert step_period("2022", 1) == "2023" and step_period("1000", -1) == "0999" and step_period("0099", 1) == "0100"
+    assert step_period("2022-12", 1) == "2023-01" and step_period("0099-01", 1) == "0099-02"
+    assert step_period("2024-02-28", 1) == "2024-02-29" and step_period("0099-01-01", 1) == "0099-01-02"
+    assert step_period("2020-W53", 1) == "2021-W01" and step_period("2021-W01", -1) == "2020-W53"
+    assert step_period(pd.Period("2022Q4", "Q"), 1) == pd.Period("2023Q1", "Q")
+    assert step_period(2022.5, 1) is None and infer_pre_period([2022.5, 2023.0]) == pytest.approx(2022.0)
+    assert infer_pre_period([pd.Timestamp("2022-01-02"), pd.Timestamp("2022-01-04")]) == pd.Timestamp("2021-12-31")
+    for bad_iso in ("2024-02-30", "2023-W53", "2022-1"):
+        with pytest.raises(SchemaError):
+            parse_iso_calendar_span(bad_iso)
+    with pytest.raises(SchemaError):
+        step_period("0001-01-01", -1)
+    with pytest.raises(SchemaError, match="EstimandSpec\\(bad_ctx\\)\\.period_start"):
+        EstimandSpec("bad_ctx", "cases", "arm_a", period_start="2022-1")
+
+    # 2. Direct validate_estimand_windows & estimand_horizon matrix
+    def _mk_man(ests: tuple[EstimandSpec, ...], trials: tuple[dict[str, Any], ...] = ()) -> ManifestV2:
+        return ManifestV2.from_dict({
+            "schema_version": 2,
+            "active_hypotheses": [{"id": "h1", "weight": 1.0, "posterior_path": "output/h1.nc", "inference_kind": "mcmc"}],
+            "engine": {"kind": "deterministic_ode", "discretization": "adaptive_ode", "probe_replicates": 2},
+            "targets": [{"target_id": "cases", "kind": "observable", "health_direction": "burden", "aggregation": "sum"}],
+            "parameters": [{"name": "beta", "role": "calibrated", "lower": 0.1, "upper": 5.0}],
+            "estimands": [e.to_dict() for e in ests],
+            "trials": list(trials),
+        })
+
+    man_mix = _mk_man(
+        (
+            EstimandSpec("e_straddle", "cases", "arm_a", period_start="2022-01", period_end="2024-12"),
+            EstimandSpec("e_open_end_bad", "cases", "arm_a", period_start="2022-12", period_end=None),
+            EstimandSpec("e_kind_bad", "cases", "arm_a", period_start=2023, period_end=2025),
+            EstimandSpec("e_retro", "cases", "arm_a", period_start="2022-01", period_end="2022-12"),
+            EstimandSpec("e_prosp_ok", "cases", "arm_a", period_start="2023-01", period_end="2026-12"),
+            EstimandSpec("e_open_start_ok", "cases", "arm_a", period_start=None, period_end="2026-12"),
+            EstimandSpec("e_open_both_ok", "cases", "arm_a", period_start=None, period_end=None),
+        ),
+        trials=({
+            "trial_id": "t_vis", "estimand_id": "e_straddle", "is_heldout": False,
+            "observed_ci_low": 0.5, "observed_point": 1.0, "observed_ci_high": 1.5, "source_ref": "https://example.org/t",
+        },),
+    )
+    viols_m, retro_m = validate_estimand_windows(man_mix, "2022-12")
+    by_subj = {v.subject: v for v in viols_m}
+    assert set(by_subj) == {"estimand:e_straddle", "estimand:e_open_end_bad", "estimand:e_kind_bad"}
+    assert "'2023-01'" in by_subj["estimand:e_straddle"].detail and "TrialSpec" in by_subj["estimand:e_straddle"].detail
+    assert "'2023-01'" in by_subj["estimand:e_kind_bad"].detail
+    assert retro_m == ("e_retro",)
+
+    # Fractional bounds on integer origin block; open-ended late start extends estimand_horizon; bad origin fails closed
+    man_int = _mk_man((
+        EstimandSpec("e_frac_start", "cases", "arm_a", period_start=6.5, period_end=8),
+        EstimandSpec("e_frac_end", "cases", "arm_a", period_start=7, period_end=8.5),
+        EstimandSpec("e_late_open", "cases", "arm_a", period_start=10, period_end=None),
+    ))
+    viols_i, _ = validate_estimand_windows(man_int, 6)
+    assert {v.subject for v in viols_i} == {"estimand:e_frac_start", "estimand:e_frac_end"}
+    assert estimand_horizon(man_int, 6, min_horizon=2) == 4
+    viols_bad_o, _ = validate_estimand_windows(man_int, "not-a-period")
+    assert len(viols_bad_o) == 1 and viols_bad_o[0].subject == "stage2a:holdout_origin"
+
+    # Float holdout_origin uses "> 2022.5" hint cleanly
+    viols_f, retro_f = validate_estimand_windows(
+        _mk_man((
+            EstimandSpec("ef_bad", "cases", "arm_a", period_start=2022.5, period_end=2024.0),
+            EstimandSpec("ef_retro", "cases", "arm_a", period_start=2020.0, period_end=2022.5),
+        )),
+        2022.5,
+    )
+    assert len(viols_f) == 1 and "> 2022.5" in viols_f[0].detail and retro_f == ("ef_retro",)
+
+    # 3. Real seam: load_v5_study_bundle -> Stage2aEvalConfig.holdout_origin -> evaluate_stage2a_bundle
+    app_d, st_d, v_d = tmp_path / "app", tmp_path / "state", tmp_path / "vault"
+    v_d.mkdir(parents=True)
+    obs_tr, obs_ro, obs_ho = _build_valid_bundle(app_d, use_netcdf=False)
+    tr_p, ro_p, ho_p = st_d / "obs_train.csv", st_d / "obs_roll.csv", v_d / "holdout.csv"
+    st_d.mkdir(parents=True)
+    obs_tr.to_csv(tr_p, index=False)
+    obs_ro.to_csv(ro_p, index=False)
+    obs_ho.to_csv(ho_p, index=False)
+    spec_p = st_d / "v5_spec.yaml"
+    spec_p.write_text(yaml.safe_dump({
+        "origin": 4, "horizon": 3, "holdout_origin": 6, "holdout_horizon": 2,
+        "obs_train_csv": str(tr_p), "obs_rolling_csv": str(ro_p), "obs_holdout_csv": str(ho_p),
+        "baseline_scenario": "baseline", "active_scenario": "arm_a", "scenarios": ["baseline", "arm_a"],
+        "probe_levers": [["L1", "unit_cost"]], "claim_ids": ["c_pol"], "policy_claim_ids": ["c_pol"],
+        "max_ppc_draws": 4,
+    }), encoding="utf-8")
+    bundle = load_v5_study_bundle(spec_p, app_dir=app_d, state_dir=st_d)
+    assert bundle.stage2a_config.holdout_origin == 6
+
+    man_p = app_d / "output" / "manifest.yaml"
+    man_doc = yaml.safe_load(man_p.read_text(encoding="utf-8"))
+    obs_tid = next(t["target_id"] for t in man_doc["targets"] if t["kind"] == "observable")
+    # 3a. Straddling window (period_start=5 <= holdout_origin=6 < period_end=8) blocks Stage-2a unlock
+    man_doc["estimands"] = [
+        {"estimand_id": "est_strad", "target_id": obs_tid, "scenario": "arm_a", "reducer": "mean", "period_start": 5, "period_end": 8}
+    ]
+    man_p.write_text(yaml.safe_dump(man_doc, sort_keys=False), encoding="utf-8")
+    rcpt_blk = evaluate_stage2a_bundle(app_d, bundle.stage2a_config)
+    assert rcpt_blk.decision.stage2a_unlock_allowed is False
+    assert any(
+        v.code == FailureCode.SCHEMA_VALIDATION_ERROR and v.subject == "estimand:est_strad" and "7" in v.detail
+        for v in rcpt_blk.decision.blocking_violations
+    )
+
+    # 3b. Strictly retrospective (5..6) + valid prospective (7..8) unlocks Stage-2a & tags retro non-blocking
+    man_doc["estimands"] = [
+        {"estimand_id": "est_retro", "target_id": obs_tid, "scenario": "arm_a", "reducer": "mean", "period_start": 5, "period_end": 6},
+        {"estimand_id": "est_ok", "target_id": obs_tid, "scenario": "arm_a", "reducer": "mean", "period_start": 7, "period_end": 8},
+    ]
+    man_p.write_text(yaml.safe_dump(man_doc, sort_keys=False), encoding="utf-8")
+    rcpt_ok = evaluate_stage2a_bundle(app_d, bundle.stage2a_config)
+    assert rcpt_ok.decision.stage2a_unlock_allowed is True
+    assert rcpt_ok.probe_summary.get("retrospective_window_unsupported") == ["est_retro"]
+
+    # 4. Prompt wording & <= 5,000 B file budget
+    assert "health_direction: burden|benefit" in V5_STAGE2A_BUILD_PROMPT
+    assert "aggregation: sum" in V5_STAGE2A_BUILD_PROMPT
+    assert len((REPO_ROOT / "v3" / "prompts" / "v5_templates.py").read_bytes()) <= 5000
