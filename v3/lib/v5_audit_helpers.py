@@ -1212,10 +1212,6 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
             _put_scalar(scalars, used_raw, f"{{sc}}_{{tid}}", f"scen:{{sc}}\\x00{{tid}}", ent)
         return pt, lo, hi
 
-    for sc in sc_list:
-        sub = udf.loc[udf["scenario"] == sc]
-        for t in targets:
-            _add_srow(sc, t["target_id"], sub[t["target_id"]].to_numpy(dtype=float), str(t.get("kind") or "count"))
     if base_sc in sc_list:
         dkeys = ["draw_id"] + (["seed"] if "seed" in udf.columns else [])
         ex_tids = {{t["target_id"] for t in targets}}
@@ -1247,6 +1243,10 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
                     _add_srow(sc, dn, diff, dk)
                 if pn not in ex_tids and np.all(np.abs(bv) > 1e-12):
                     _add_srow(sc, pn, 100.0 * diff / np.abs(bv), pk)
+    for sc in sc_list:
+        sub = udf.loc[udf["scenario"] == sc]
+        for t in targets:
+            _add_srow(sc, t["target_id"], sub[t["target_id"]].to_numpy(dtype=float), str(t.get("kind") or "count"))
     t_by_id = {{t["target_id"]: t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id")}}
     est_records = []
     all_eids = set()

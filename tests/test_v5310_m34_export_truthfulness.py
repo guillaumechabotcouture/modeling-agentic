@@ -215,7 +215,7 @@ def test_m34a_signed_contrasts_collisions_and_round_trip_float_bits(tmp_path: Pa
     (ws / "data_collected").mkdir(parents=True)
     pd.DataFrame({"period": [2020], "burden": [100.0]}).to_csv(ws / "data_collected" / "observations.csv", index=False)
 
-    # Pick IEEE-754 floats verified to suffer 1-ULP drift under pandas' default C CSV parser (without round_trip)
+    # Pick IEEE-754 floats that suffer 1-ULP drift under pandas 2.x default C CSV parser (pandas 3+ defaults to round_trip)
     rng = np.random.default_rng(2026)
     cand_vals = rng.uniform(0.05, 0.95, size=256).tolist()
     probe_csv = tmp_path / "probe_default.csv"
@@ -225,8 +225,9 @@ def test_m34a_signed_contrasts_collisions_and_round_trip_float_bits(tmp_path: Pa
         float(v) for v, dv in zip(cand_vals, default_parsed)
         if int(np.float64(v).view(np.uint64)) != int(np.float64(dv).view(np.uint64))
     ]
-    assert drifted, "Expected pandas default CSV parser to drift >=1 IEEE-754 float without round_trip"
-    tricky_vals = drifted[:4]
+    if int(pd.__version__.split(".", 1)[0]) < 3:
+        assert drifted, "Expected pandas 2.x default CSV parser to drift >=1 IEEE-754 float without round_trip"
+    tricky_vals = drifted[:4] if drifted else cand_vals[:4]
     expected_bits = [int(np.float64(v).view(np.uint64)) for v in tricky_vals]
     draws_df = pd.DataFrame({"theta": tricky_vals})
     for fn in ("draws.csv", "train_draws.csv", "rolling_draws.csv"):
@@ -249,8 +250,10 @@ def test_m34a_signed_contrasts_collisions_and_round_trip_float_bits(tmp_path: Pa
         "    return pd.DataFrame(rows)\n",
         encoding="utf-8",
     )
+    repro_src = render_host_reproduce_source(True)
+    assert 'float_precision="round_trip"' in repro_src
     repro_p = ws / "model" / "reproduce.py"
-    repro_p.write_text(render_host_reproduce_source(True), encoding="utf-8")
+    repro_p.write_text(repro_src, encoding="utf-8")
     assert is_host_authored_reproduce_py(repro_p, ws / "model")
 
     (ws / "model" / "_dmb_repro" / "manifest.yaml").write_text(yaml.safe_dump(man.to_dict(), sort_keys=False), encoding="utf-8")
@@ -287,7 +290,10 @@ def test_m34a_signed_contrasts_collisions_and_round_trip_float_bits(tmp_path: Pa
     ans_std = json.loads((out_std / "answer.json").read_text(encoding="utf-8"))
     assert ans_std["scalar_outputs"] == ans_lib["scalar_outputs"]
     with (out_std / "scenarios.csv").open(encoding="utf-8") as fh:
-        std_rows = {(r["scenario"], r["metric"]): float(r["point"]) for r in csv.DictReader(fh)}
+        std_list = list(csv.DictReader(fh))
+    std_keys = [(r["scenario"], r["metric"]) for r in std_list]
+    assert std_keys.index(("worse_arm", "burden_averted_net")) < std_keys.index(("worse_arm", "burden"))
+    std_rows = {(r["scenario"], r["metric"]): float(r["point"]) for r in std_list}
     assert std_rows[("worse_arm", "burden_averted_net")] == pytest.approx(-40.0)
     assert std_rows[("worse_arm", "burden_pct_reduction_net")] == pytest.approx(-40.0)
 
