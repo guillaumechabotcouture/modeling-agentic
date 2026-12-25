@@ -24,9 +24,9 @@ Run `python -m v3.host_runner preflight <app_dir> --smoke`; notes -> `output/not
 Scratch -> `$TMPDIR`; never `pkill -f` or touch sealed holdout.
 """
 
-V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below (`code`, `subject`, `observed`,
-`limit`, `detail`). Fix scientific, numerical, accounting, or interface root causes in `model/`
-and regenerate `model/interface.py`, `output/posterior_{hyp_id}.nc`, and `output/manifest.yaml`.
+V5_STAGE2A_REPAIR_PROMPT = """Host Stage-2a emitted typed `Violation` records below. Fix scientific, numerical, accounting,
+or interface root causes in `model/` and regenerate `model/interface.py`,
+`output/posterior_{hyp_id}.nc`, and `output/manifest.yaml`.
 
 Never suppress evidence, bypass probes, drop diagnostics, or touch sealed holdout.
 Verify with `python -m v3.host_runner preflight <app_dir> --smoke`.
@@ -66,7 +66,7 @@ Return ONLY a JSON object (no prose): `{"closures": [...], "new_findings": [...]
 - `new_findings`: newly introduced `ReviewFinding` objects (same schema).
 
 Missing findings NEVER imply resolution; re-verify prior resolved findings (`resolved` only if
-unregressed, else `wont_fix`). Prose/sensitivity never resolve limits: for
+unregressed, else `wont_fix`). Prose or sensitivity runs never resolve open limits: for
 `remediation=model`, use `evidence_limited` only after code repair (else `wont_fix`), or emit an
 open `methodology_caveat`.
 """

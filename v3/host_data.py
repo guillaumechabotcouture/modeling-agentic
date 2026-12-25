@@ -13,10 +13,21 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import FailureCode, Violation, fail_v
-from v3.schema import ManifestV2, SchemaError, parse_iso_calendar_span
+from v3.schema import ManifestV2, SchemaError, parse_iso_calendar_end
 
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
 _OBS_KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
+
+
+def parse_iso_calendar_span(text: str) -> tuple[str, tuple[dt.date, dt.date]]:
+    """Parse strict zero-padded ISO-8601 period into (granularity_tag, (start_date, end_date))."""
+    kind, end_d = parse_iso_calendar_end(text)
+    start_d = (
+        end_d.replace(day=1) if kind == "iso:M"
+        else (end_d - dt.timedelta(days=6) if kind == "iso:W"
+              else (dt.date(end_d.year, 1, 1) if kind == "iso:Y" else end_d))
+    )
+    return (kind, (start_d, end_d))
 
 
 def parse_period_key(val: Any) -> tuple[str, Any]:
@@ -305,10 +316,13 @@ def period_step_delta(origin: Any, end: Any, *, periods_per_year: float = 1.0) -
 def period_span(periods: Sequence[Any]) -> int:
     """Compute inclusive period span across ordered periods (handling gapped integer/ISO-year/month series)."""
     ordered = sorted(set(periods), key=parse_period_key)
-    if len(ordered) <= 1 or parse_period_key(ordered[0])[0] not in ("int", "iso:Y", "iso:M"):
-        return len(ordered)
-    delta = period_step_delta(ordered[0], ordered[-1])
-    return max(len(ordered), delta + 1) if delta is not None else len(ordered)
+    if (
+        len(ordered) > 1
+        and parse_period_key(ordered[0])[0] in ("int", "iso:Y", "iso:M")
+        and (delta := period_step_delta(ordered[0], ordered[-1])) is not None
+    ):
+        return max(len(ordered), delta + 1)
+    return len(ordered)
 
 
 def before_period(origin: Any, min_p: Any) -> bool:

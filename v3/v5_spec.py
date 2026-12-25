@@ -14,7 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
+import pandas as pd
+
 from v3.error_codes import ClaimTier, PolicyThresholds
+from v3.host_data import HostData, parse_period_key, period_step_delta
 from v3.schema import (
     SchemaError,
     TrialSpec,
@@ -94,7 +97,10 @@ def _req_float(raw, label, lo=None, hi=None, *, lo_strict=False, hi_strict=False
 
 
 def _req_str_list(raw, label, *, default=(), allow_empty=True):
-    out = default if raw is None else tuple(_req_str(x, f"{label}[{i}]") for i, x in enumerate(_s_seq(raw, label)))
+    try:
+        out = default if raw is None else tuple(_req_str(x, f"{label}[{i}]") for i, x in enumerate(_s_seq(raw, label)))
+    except SchemaError as exc:
+        raise SchemaError(f"{label} must be a list of strings: {exc}") from exc
     if not allow_empty and not out:
         raise SchemaError(f"{label} must be a non-empty list of strings")
     return out
@@ -161,8 +167,6 @@ def _resolve_spec_path(raw, base_dir, label, *, opt=False):
 def _load_driver_csvs(raw_map, base_dir):
     if not raw_map:
         return {}
-    import pandas as pd
-
     return {
         str(n): pd.read_csv(_resolve_spec_path(p, base_dir, f"driver_csvs[{n}]"), dtype={"stratum": str})
         for n, p in _s_map(raw_map, "driver_csvs").items()
@@ -238,11 +242,11 @@ def _trial_forbidden_paths(holdout_path, trial_csv_path):
 def _check_holdout_distinct(doc, base_dir, holdout_path, trial_csv_path):
     if holdout_path is not None and holdout_path == trial_csv_path:
         raise SchemaError(f"heldout_trial_csv ({trial_csv_path}) must be distinct from obs_holdout_csv")
-    if holdout_path is None and trial_csv_path is None:
+    if not (sealed := {holdout_path, trial_csv_path} - {None}):
         return
     drvs = doc["driver_csvs"].values() if isinstance(doc.get("driver_csvs"), Mapping) else ()
     for vr in (doc.get("obs_train_csv"), doc.get("obs_rolling_csv"), *drvs):
-        if vr and (vp := _resolve_spec_path(vr, base_dir, "visible_csv", opt=True)) in (holdout_path, trial_csv_path) and vp is not None:
+        if vr and (vp := _resolve_spec_path(vr, base_dir, "visible_csv", opt=True)) in sealed:
             lbl = "obs_holdout_csv" if vp == holdout_path else "heldout_trial_csv"
             raise SchemaError(f"{lbl} ({vp}) cannot also be used as visible pre-holdout data")
 
@@ -258,9 +262,6 @@ def _vals_equal(a, b):
 
 
 def _merge_row(rows_by_k, rec, data_cols, p_kind):
-    import pandas as pd
-    from v3.host_data import parse_period_key
-
     pk = parse_period_key(rec["period"])
     if p_kind is not None and pk[0] != p_kind:
         raise SchemaError(f"obs_train_csv and obs_rolling_csv mix period kinds {p_kind!r} vs {pk[0]!r}")
@@ -278,8 +279,6 @@ def _merge_row(rows_by_k, rec, data_cols, p_kind):
 
 
 def _canonicalize_pre_holdout(df, cols):
-    import pandas as pd
-
     out = df.reset_index(drop=True)
     for dc in cols:
         if dc not in ("period", "stratum") and not pd.api.types.is_bool_dtype(out[dc]) and not any(
@@ -295,9 +294,6 @@ def _canonicalize_pre_holdout(df, cols):
 def _merge_pre_holdout(obs_train, obs_rolling, h_origin=None):
     if not (frames := [df for df in (obs_train, obs_rolling) if df is not None]):
         return None
-    import pandas as pd
-    from v3.host_data import HostData
-
     if any("period" not in df.columns for df in frames):
         raise SchemaError("obs_train_csv and obs_rolling_csv must declare a 'period' column")
     if len(frames) == 2 and set(frames[0].columns) != set(frames[1].columns):
@@ -335,8 +331,6 @@ def _parse_shared_cfg(doc, is_deep, drivers):
 
 
 def _compute_preview_horizon(s2a_orig, horizon, h_orig, h_horizon, ppy):
-    from v3.host_cea import period_step_delta
-
     delta = 0 if h_orig is None else period_step_delta(s2a_orig, h_orig, periods_per_year=ppy)
     if delta is None or delta < 0:
         return None
@@ -345,7 +339,6 @@ def _compute_preview_horizon(s2a_orig, horizon, h_orig, h_horizon, ppy):
 
 
 def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
-    from v3.host_data import parse_period_key
     from v3.host_runner import Stage2aEvalConfig
 
     obs_tr, obs_ro, *_, h_orig, _, _ = frames
@@ -414,8 +407,6 @@ def _build_eval_bundle(doc, frames, is_deep, timeout_s, *, rolling_csv_path=None
 
 def load_v5_study_bundle(spec_path, *, app_dir=None, state_dir=None, is_deep=True, timeout_s=180):
     """Load validated V5StudySpec including policy thresholds (deferring holdout CSV read until commit)."""
-    import pandas as pd
-
     doc = _read_spec_mapping(spec_path)
     if "origin" not in doc or "horizon" not in doc:
         raise SchemaError("--v5-spec requires 'origin' and 'horizon' keys")
@@ -424,8 +415,6 @@ def load_v5_study_bundle(spec_path, *, app_dir=None, state_dir=None, is_deep=Tru
     trial_csv_path = _validate_holdout_path(doc.get("heldout_trial_csv"), base_dir, app_dir, state_dir, label="heldout_trial_csv")
     _check_holdout_distinct(doc, base_dir, holdout_path, trial_csv_path)
     tr_path, ro_path = (_resolve_spec_path(doc.get(k), base_dir, k, opt=True) for k in ("obs_train_csv", "obs_rolling_csv"))
-    from v3.host_data import parse_period_key
-
     obs_tr, obs_ro = (pd.read_csv(p, dtype={"stratum": str}) if p else None for p in (tr_path, ro_path))
     parse_period_key(h_orig := _normalize_origin(doc.get("holdout_origin", doc["origin"]), obs_tr, obs_ro))
     frames = (
