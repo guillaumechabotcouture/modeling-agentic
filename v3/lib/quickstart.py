@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation
-from v3.eval_protocol import AgentModel, ProbeConfig, ProbeOverrides, run_perturbation_probes
+from v3.eval_protocol import AgentModel, ProbeConfig, ProbeOverrides, _check_lever_billing_one, run_perturbation_probes
 from v3.host_data import HostData, merge_strict, parse_period_key
 from v3.host_scoring import (
     PPCReplayConfig,
@@ -412,23 +412,13 @@ def self_audit_model(
                             )
                         )
                         h_ok = False
-            # Verify cost == qty * unit_cost parity at lever_scale=0.5 when unit_cost is known
+            # Verify cost == qty * unit_cost & billed flow parity at lever_scale=0.5 for config.lever_id only
             uc_vec = _resolve_uc_vec(df_half, draws, config.unit_cost)
-            if h_ok and uc_vec is not None and billed_res_cols and gross_cost_cols:
-                qty_half = sum(df_half[c].to_numpy(dtype=float) for c in billed_res_cols)
-                for c_col in gross_cost_cols:
-                    cost_half = df_half[c_col].to_numpy(dtype=float)
-                    exp_half = qty_half * uc_vec
-                    diff_c = np.abs(cost_half - exp_half)
-                    if not bool(np.all(diff_c <= pol.probe_atol + 1e-4 * np.abs(exp_half))):
-                        viols.append(
-                            Violation(
-                                FailureCode.TREATED_BILLED_MISMATCH, CheckState.FAIL,
-                                f"self_audit:half_lever_cost_parity:{c_col}",
-                                detail="gross cost != billed_qty * unit_cost at lever_scale=0.5",
-                            )
-                        )
-                        h_ok = False
+            if h_ok and (b_viols := _check_lever_billing_one(
+                df_half, uc_vec, manifest, config.lever_id, pol, "self_audit:half_lever_cost_parity",
+            )):
+                viols.extend(b_viols)
+                h_ok = False
             extra_checks["intermediate_lever_scale"] = "PASS" if h_ok else "FAIL"
 
     # 3. Optional pre-policy history invariance across ALL probe seeds (for fixed-calendar policy start models)

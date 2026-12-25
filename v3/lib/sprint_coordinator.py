@@ -37,7 +37,7 @@ import pandas as pd
 import yaml
 
 from v3._contract_utils import sha256_file as _sha256_file
-from v3.error_codes import fin_float
+from v3.error_codes import FailureCode, fin_float
 from v3.host_data import parse_period_key, period_le
 from v3.lib.sprint_evaluator import (
     EvaluatorDecision,
@@ -56,6 +56,7 @@ __all__ = [
     "restore_quarantined_data",
     "sprint_proper_score",
     "tight_rhat_rank",
+    "unlock_denial_info",
     "wrap_sprint_builder",
 ]
 
@@ -184,6 +185,27 @@ def critic_repair_regressed(prev_receipt: Any, next_receipt: Any) -> str | None:
     return None
 
 
+# Integrity, seal, provenance, and abstention denials never retry in critic repair;
+# fixable quality/schema/replay denials may attempt a bounded salvage round.
+_NON_RETRYABLE_REPAIR_CODES = frozenset({
+    FailureCode.HOLDOUT_EXPOSURE_BREACH,
+    FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL,
+    FailureCode.FROZEN_INTEGRITY_VIOLATION,
+    FailureCode.PERMUTED_OR_SHUFFLED_DRAWS,
+    FailureCode.SELF_DECLARED_NOT_READY,
+})
+
+
+def unlock_denial_info(receipt: Any) -> tuple[str, bool]:
+    """Summarize blocking unlock violations and report whether bounded critic-repair retry is safe."""
+    blocking = tuple(_gfield(_gfield(receipt, "decision"), "blocking_violations", ()) or ())
+    if not blocking:
+        return "unlock_denied", False
+    parts = [f"{v.code.value}({v.subject}): {str(v.detail or '').strip()[:200]}".rstrip(": ") for v in blocking[:5]]
+    retryable = _NON_RETRYABLE_REPAIR_CODES.isdisjoint(v.code for v in blocking)
+    return f"unlock_denied: {'; '.join(parts)}", retryable
+
+
 # ---------------------------------------------------------------------------
 # Simple Non-Gameable Proper-Score Sprint Rank
 # ---------------------------------------------------------------------------
@@ -200,7 +222,7 @@ def _min_group_cov(rep: Mapping[str, Any] | None) -> float | None:
                 v = _extract_finite(entry, "coverage_95")
                 if v is not None:
                     covs.append(v)
-    return min(covs) if covs else None
+    return min(covs, default=None)
 
 
 def sprint_proper_score(receipt: Any, *, prefer_rolling: bool = False) -> tuple[int, int, int, float]:
@@ -235,11 +257,9 @@ def sprint_proper_score(receipt: Any, *, prefer_rolling: bool = False) -> tuple[
         return (inv_fail, conv_fail, n_restrict, float("inf"))
     cov = _extract_finite(rep, "coverage_95")
     min_cov = _min_group_cov(rep)
-    pen = 0.0
-    if cov is not None and cov < 0.80:
-        pen += 2.0 * (0.80 - cov)
-    if min_cov is not None and min_cov < 0.65:
-        pen += 1.0 * (0.65 - min_cov)
+    pen = (2.0 * max(0.0, 0.80 - cov) if cov is not None else 0.0) + (
+        max(0.0, 0.65 - min_cov) if min_cov is not None else 0.0
+    )
     score = base * (1.0 + pen) if base > 0.0 else pen
     return (inv_fail, conv_fail, n_restrict, round(score, 6))
 
