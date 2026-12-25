@@ -216,7 +216,7 @@ def extract_holdout_metrics(
     hl, ho = _map(holdout_ledger), _map(holdout_rcpt)
     rm = _map(ho.get("holdout_report"))
     looks = _first_int(hl.get("holdout_looks"), ho.get("holdout_looks"), host_nums.get("R:meta:holdout_looks"))
-    def _pick(rk: str, hk: str = "") -> float | None:
+    def _pick(rk, hk=""):
         v = fin_or_none(rm.get(rk))
         return v if v is not None else (fin_or_none(host_nums.get(hk)) if hk else None)
     return {
@@ -263,7 +263,7 @@ def extract_export_spec_config(spec: Any) -> dict[str, Any]:
 
 def cal_fit_row(split: str, target: str, metrics: Mapping[str, Any]) -> dict[str, Any]:
     """Format one aggregate calibration summary record from a split/target score mapping."""
-    wape, pers = _first_fin(metrics, ("wape", "pooled_wape", "equal_group_wape")), fin_or_none(metrics.get("persistence_wape"))
+    wape, pers = _first_fin(metrics, ("wape", *_WAPE_KEYS)), fin_or_none(metrics.get("persistence_wape"))
     host_bp = metrics.get("beats_persistence")
     bp_b = host_bp if isinstance(host_bp, bool) else (None if (wape is None or pers is None) else wape <= pers)
     n_rows = int_or_none(metrics.get("n_rows"))
@@ -310,19 +310,23 @@ def _fmt_report_decimal(val):
     return f"{sign}{f'{int(ip):,}' if len(ip) >= 4 else ip}{dot}{fp}"
 
 
-def _extract_obs_fit_rows(report, out_split):
-    out = []
-    for r in _seq_maps(_map(report).get("fit_rows")):
-        obs, mod = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled"))
-        if obs is None or mod is None:
-            continue
-        out.append({
-            "split": out_split, "period": str(r.get("period", "")), "stratum": str(r.get("stratum", "")),
-            "metric": str(r.get("metric") or r.get("target") or ""),
-            "observed": _fmt_num(obs), "modeled": _fmt_num(mod),
-            "ci_low": _fmt_num(r.get("ci_low")), "ci_high": _fmt_num(r.get("ci_high")),
-        })
-    return out
+def _collect_obs_fit(split_reps):
+    tups, seen, raw_st_m = [], set(), {}
+    for sname, rep in split_reps:
+        for r in _seq_maps(_map(rep).get("fit_rows")):
+            per, st, mt = str(r.get("period", "")).strip(), _s(r, "stratum"), _s(r, "metric") or _s(r, "target")
+            if st and mt:
+                raw_st_m.setdefault(mt, set()).add(st)
+            if (obs := fin_or_none(r.get("observed"))) is not None and (mod := fin_or_none(r.get("modeled"))) is not None:
+                if (key := (per, st, mt)) in seen:
+                    raise SchemaError(f"Overlapping calibration split key {key} in split {sname!r}")
+                seen.add(key)
+                tups.append((sname, per, st, mt, obs, mod, r.get("ci_low"), r.get("ci_high")))
+    return tups, raw_st_m
+
+
+def _fmt_obs_rows(tups):
+    return [dict(zip(DMB_CAL_FIT_HEADER, (*t[:4], *map(_fmt_num, t[4:])))) for t in tups]
 
 
 def build_calibration_fit_rows(
@@ -331,17 +335,8 @@ def build_calibration_fit_rows(
     *,
     published: bool,
 ) -> list[dict[str, str]]:
-    """Build disjoint per-observation calibration_fit.csv rows for train, val (rolling), and unlocked holdout."""
-    rows, seen_keys = [], set()
-    for sname, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published):
-        sp_lbl = "val" if sname == "rolling" else sname
-        for r in _extract_obs_fit_rows(rep, sp_lbl):
-            key = (r["period"].strip(), r["stratum"].strip(), r["metric"].strip())
-            if key in seen_keys:
-                raise SchemaError(f"Overlapping calibration split key {key} in split {sp_lbl!r}")
-            seen_keys.add(key)
-            rows.append(r)
-    return rows
+    """Build disjoint per-observation calibration_fit.csv rows for train, rolling, and unlocked holdout."""
+    return _fmt_obs_rows(_collect_obs_fit(_collect_split_reports(s2a_rcpt, ho_rcpt, published))[0])
 
 
 def render_calibration_fit_csv(rows: Sequence[Mapping[str, Any]]) -> str:
@@ -359,44 +354,67 @@ def _put_unique_key(target, raw_map, base_key, raw_id, val):
     target[key] = val
 
 
+_WAPE_KEYS = ("pooled_wape", "equal_group_wape")
+
+
+def _proj_rec(rec, keys):
+    return dict(zip(keys, map(rec.get, keys)))
+
+
+def _build_empirical_benchmarks(split_reps, manifest_dict, expected_strata):
+    tups, raw_st_m = _collect_obs_fit(split_reps)
+    exp_st = set(filter(None, map(str.strip, expected_strata)))
+    add_t = {_s(t, "target_id") for t in _seq_maps(_map(manifest_dict).get("targets")) if _s(t, "aggregation") == "sum"}
+    multi_st = len({t[2] for t in tups}.union(exp_st, *raw_st_m.values())) > 1
+    emp_bench, bench_raw, by_grp = {}, {}, {}
+    for sp, per, st, mt, obs, mod, *_ in tups:
+        if mt:
+            sep, parts = ("|", (per, st, mt)) if multi_st else ("_", (mt, per))
+            _put_unique_key(
+                emp_bench, bench_raw, sep.join(filter(None, parts)), f"{per}\x00{st}\x00{mt}", {"observed": obs, "modeled": mod},
+            )
+            if st and mt in add_t:
+                by_grp.setdefault((mt, sp, per), {})[st] = (obs, mod)
+    for (mt, _, per), smap in by_grp.items():
+        req_st = raw_st_m[mt] | exp_st
+        if len(req_st) > 1 and smap.keys() == req_st:
+            obs_s, mod_s = map(sum, zip(*smap.values()))
+            _put_unique_key(emp_bench, bench_raw, f"{mt}_{per}", f"agg\x00{per}\x00{mt}", {
+                "observed": obs_s, "modeled": mod_s, "aggregation": "sum_of_stratum_medians",
+            })
+    return emp_bench
+
+
 def build_calibration_json(
     s2a_rcpt: Mapping[str, Any] | None,
     ho_rcpt: Mapping[str, Any] | None,
     host_nums: Mapping[str, Any],
     *,
     published: bool,
+    manifest_dict: Mapping[str, Any] | None = None,
+    expected_strata: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build aggregate output/calibration.json containing split summaries and collision-free benchmarks."""
+    split_reps = _collect_split_reports(s2a_rcpt, ho_rcpt, published)
     splits = {
         sname: {**{k: v for k, v in rep.items() if k != "fit_rows"}, "summary_rows": rows_for_split(sname, rep)}
-        for sname, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published)
+        for sname, rep in split_reps
     }
-    if "holdout" not in splits and published and not {"R:holdout_wape", "R:holdout_coverage", "R:holdout_crps"}.isdisjoint(host_nums):
-        splits["holdout"] = {
-            dk: fin_or_none(host_nums.get(hk))
-            for dk, hk in (("pooled_wape", "R:holdout_wape"), ("coverage_95", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"))
-        }
-    fit_rows = build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published)
-    multi_st = len({r["stratum"] for r in fit_rows}) > 1
-    emp_bench, bench_raw = {}, {}
-    for r in fit_rows:
-        obs, mod = fin_or_none(r.get("observed")), fin_or_none(r.get("modeled"))
-        per, st, mt = r["period"], r["stratum"], r["metric"]
-        if obs is not None and mod is not None and mt:
-            base_k = "|".join(filter(None, (per, st, mt))) if multi_st else "_".join(filter(None, (mt, per)))
-            _put_unique_key(emp_bench, bench_raw, base_k, f"{per}\x00{st}\x00{mt}", {"observed": obs, "modeled": mod})
-    holdout_val = {
-        sk: {
-            "wape": (
-                splits[sk].get("equal_group_wape")
-                if splits[sk].get("pooled_wape") is None
-                else splits[sk].get("pooled_wape")
-            ),
-            **{k: splits[sk].get(k) for k in ("coverage_95", "mean_crps", "persistence_wape")},
-        }
-        for sk in ("holdout", "rolling") if sk in splits
+    ho_pairs = (("pooled_wape", "R:holdout_wape"), ("coverage_95", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"))
+    if "holdout" not in splits and published and any(hk in host_nums for _, hk in ho_pairs):
+        splits["holdout"] = {dk: fin_or_none(host_nums.get(hk)) for dk, hk in ho_pairs}
+    return {
+        "schema_version": 2,
+        "splits": splits,
+        "empirical_benchmarks": _build_empirical_benchmarks(split_reps, manifest_dict, expected_strata),
+        "holdout_validation": (
+            {"holdout": {
+                "wape": _first_fin(ho_s, _WAPE_KEYS),
+                **_proj_rec(ho_s, ("coverage_95", "mean_crps", "persistence_wape")),
+            }}
+            if (ho_s := splits.get("holdout")) else {}
+        ),
     }
-    return {"schema_version": 2, "splits": splits, "empirical_benchmarks": emp_bench, "holdout_validation": holdout_val}
 
 
 def _slug_key(raw):
@@ -407,14 +425,12 @@ def _seq_maps(obj):
     return [x for x in _seq(obj) if isinstance(x, Mapping)]
 
 
-def _estimand_sets(cea_summary):
-    all_ids, diag_ids = set(), set()
-    for r in _seq_maps(_map(cea_summary).get("estimands")):
-        if eid := _s(r, "estimand_id"):
-            all_ids.add(eid)
-            if str(r.get("source_kind") or "") in _SCALAR_SKIP_KINDS or str(r.get("target_id") or "") in _SCALAR_SKIP_TARGETS:
-                diag_ids.add(eid)
-    return frozenset(all_ids), frozenset(diag_ids)
+def _diag_estimand_ids(cea_summary):
+    return frozenset(
+        eid for r in _seq_maps(_map(cea_summary).get("estimands"))
+        if (eid := _s(r, "estimand_id"))
+        and (_s(r, "source_kind") in _SCALAR_SKIP_KINDS or _s(r, "target_id") in _SCALAR_SKIP_TARGETS)
+    )
 
 
 def _is_hidden_wh_token(k):
@@ -440,7 +456,7 @@ def build_dmb_scalar_outputs(
     """Deterministically build collision-free DMB answer.json `scalar_outputs` from policy outcomes & CEA."""
     if withheld:
         return {}
-    scalars, used_raw, (_, diag_eids) = {}, {}, _estimand_sets(cea_summary)
+    scalars, used_raw, diag_eids = {}, {}, _diag_estimand_ids(cea_summary)
 
     def _emit(base: str, raw_id: str, pt: Any, lo: Any, hi: Any, unit: str) -> None:
         if (fv := fin_or_none(pt)) is not None:
@@ -477,10 +493,6 @@ _FA_KEEP_KEYS = (
     "name", "value", "lower", "upper", "evidence_ref", "grounded",
     "swept", "reason", "frontier_flipped", "contrast_sign_flipped",
 )
-
-
-def _proj_rec(rec, keys):
-    return dict(zip(keys, map(rec.get, keys)))
 
 
 def _project_trial_confrontation(cea_summary, *, hide):
@@ -542,7 +554,7 @@ def build_dmb_decisions(
     spec_doc: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build deterministic DMB `decisions` and `scope_declarations` from locked host outputs."""
-    verdict = str(host_dec.get("verdict") or "WITHHELD") if published else "BLOCKED"
+    verdict = (_s(host_dec, "verdict") or "WITHHELD") if published else "BLOCKED"
     tiers, cea_m = dict(host_dec.get("claim_tiers") or {}), _map(cea_summary)
     f_strats = (
         list(filter(str.strip, map(str, _seq(cea_m.get("frontier_strategies")))))
@@ -642,17 +654,23 @@ def summarize_draws_quantiles(draws_df: pd.DataFrame | None) -> dict[str, dict[s
     return out
 
 
+_REF_ID_KEYS = ("doi", "pmid", "url")
+
+
+def _norm_ref_keys(rec):
+    return [f"{k}:{rec[k].lower().rstrip('/')}" for k in _REF_ID_KEYS if rec.get(k)]
+
+
 def _add_paper(rec, papers, seen):
-    rec_m = rec or {}
-    key = next((f"{p}:{rec_m[p].lower().rstrip('/')}" for p in ("doi", "pmid", "url") if rec_m.get(p)), "")
-    if key and key not in seen:
-        seen.add(key)
-        papers.append(rec_m)
+    keys = _norm_ref_keys(rec or {})
+    if keys and keys[0] not in seen:
+        seen.add(keys[0])
+        papers.append(rec)
 
 
 def _attach_verified_ref(rec, raw_ref, add_fn, *, allow_citation=False, strict=False):
     info = _classify_ref_str(raw_ref, strict=strict)
-    if ver := {f"source_{k}": info[k] for k in ("doi", "pmid", "url") if info.get(k)}:
+    if ver := {f"source_{k}": info[k] for k in _REF_ID_KEYS if info.get(k)}:
         rec.update(ver)
         add_fn(_parse_paper_entry(info))
         return True
@@ -664,9 +682,7 @@ def _attach_verified_ref(rec, raw_ref, add_fn, *, allow_citation=False, strict=F
 def _ref_keys(raw_ref, *, strict=False):
     if not (s := raw_ref.strip()):
         return []
-    info = _classify_ref_str(s, strict=strict)
-    norm = [f"{k}:{info[k].lower().rstrip('/')}" for k in ("doi", "pmid", "url") if info.get(k)]
-    return norm or [s.lower()]
+    return _norm_ref_keys(_classify_ref_str(s, strict=strict)) or [s.lower()]
 
 
 def _manifest_param_bib_rec(mp, draws_summary, ev_src, ev_unit, seen_m_names, add_fn):
@@ -676,10 +692,8 @@ def _manifest_param_bib_rec(mp, draws_summary, ev_src, ev_unit, seen_m_names, ad
     dstat = draws_summary.get(pname) or {}
     lo_b, hi_b = _first_fin(mp, ("lower", "lower_bound")), _first_fin(mp, ("upper", "upper_bound"))
     val = fin_or_none(dstat.get("median"))
-    if val is None:
-        if lo_b is None or hi_b is None:
-            return None
-        val = 0.5 * (lo_b + hi_b)
+    if val is None and (val := fin_or_none(mp.get("value"))) is None:
+        return None
     seen_m_names.add(pl)
     ev_ref = _s(mp, "evidence_ref")
     is_a = (not ev_ref) or (ev_ref.lower() == "assumption")
@@ -824,10 +838,7 @@ def build_dmb_sensitivity_json(
     }
     probes, cea_m = _map(_map(s2a_rcpt).get("probe_summary")), _map(cea_summary)
     split_val = {
-        sk: {
-            "wape": fin_or_none(rep.get("equal_group_wape") if rep.get("pooled_wape") is None else rep.get("pooled_wape")),
-            "coverage_95": fin_or_none(rep.get("coverage_95")),
-        }
+        sk: {"wape": _first_fin(rep, _WAPE_KEYS), "coverage_95": fin_or_none(rep.get("coverage_95"))}
         for sk, rep in _collect_split_reports(s2a_rcpt, ho_rcpt, published)
     }
     tc_proj = _project_trial_confrontation(cea_m, hide=hide)
@@ -1028,14 +1039,14 @@ def _wr(path, text):
 
 
 def _rd_draws(path):
-    return pd.read_csv(path, dtype={"hypothesis_id": str})
+    return pd.read_csv(path, dtype={"hypothesis_id": str}, float_precision="round_trip")
 
 
 def _write_repro_cal_fit(runner, manifest, split_draws, hd, obs_df, cfg, out_dir):
     from v3.host_scoring import resolve_obs_target_cols, resolve_train_ppc_window, score_predictions
 
     tr_draws, rl_draws = split_draws
-    rows = []
+    split_reps = []
     if obs_df is not None and not obs_df.empty and cfg.get("train_origin") is not None:
         t_orig, t_hor = cfg["train_origin"], int(cfg.get("train_horizon") or 1)
         base_sc = _s(cfg, "baseline_scenario") or "baseline"
@@ -1045,25 +1056,23 @@ def _write_repro_cal_fit(runner, manifest, split_draws, hd, obs_df, cfg, out_dir
         if not train_obs.empty and t_cols:
             ppc_o, ppc_h = resolve_train_ppc_window(train_obs, t_orig, t_hor)
             val_obs = obs_df.loc[~obs_df.index.isin(train_obs.index)].copy()
-            for dr_df, d_hd, orig, hor, sub, sp_in, sp_out in (
-                (tr_draws, hd.slice_for_origin(ppc_o), ppc_o, ppc_h, train_obs, "train", "train"),
-                (rl_draws, train_hd, t_orig, t_hor, val_obs, "rolling", "val"),
+            for dr_df, d_hd, orig, hor, sub, sp in (
+                (tr_draws, hd.slice_for_origin(ppc_o), ppc_o, ppc_h, train_obs, "train"),
+                (rl_draws, train_hd, t_orig, t_hor, val_obs, "rolling"),
             ):
                 if not sub.empty:
                     pred = runner(dr_df, d_hd, origin=orig, horizon=int(hor), scenarios=(base_sc,), seeds=(0,), overrides=None)
                     if "scenario" in pred.columns:
                         pred = pred.loc[pred["scenario"] == base_sc].copy()
-                    rows.extend(_extract_obs_fit_rows(
-                        score_predictions(pred, sub, split=sp_in, target_cols=t_cols, policy=pol).to_dict(), sp_out,
-                    ))
-    _wr(out_dir / "calibration_fit.csv", render_calibration_fit_csv(rows))
+                    split_reps.append((sp, score_predictions(pred, sub, split=sp, target_cols=t_cols, policy=pol).to_dict()))
+    _wr(out_dir / "calibration_fit.csv", render_calibration_fit_csv(_fmt_obs_rows(_collect_obs_fit(split_reps)[0])))
 
 
 def _answer_projection_fields(scen_map, cea, host_dec, host_nums, spec_doc, *, published, is_wh):
     proj_scen, proj_est, proj_nums = _project_answer_estimands(scen_map, cea, host_nums, published=published, withheld=is_wh)
     proj_tc = _project_trial_confrontation(cea, hide=(not published) or is_wh)
     decisions, scope_decls = build_dmb_decisions(host_dec, proj_scen, cea, published=published, spec_doc=spec_doc)
-    verdict = str(decisions.get("verdict") or ("WITHHELD" if is_wh else "BLOCKED"))
+    verdict = _s(decisions, "verdict") or ("WITHHELD" if is_wh else "BLOCKED")
     prim_rec = decisions.get("primary_recommendation")
     rec = None if (not published or is_wh or verdict in _ABSTAIN_VERDICTS) else prim_rec
     return {
@@ -1161,6 +1170,7 @@ def _pick_baseline_scenario(src_cfg, cea_summary, scens_list):
 
 def _build_repro_cfg(src_cfg, answer, cea_summary, host_dec, scens_list, *, published, is_deep):
     dr, ppy = _dr_ppy(src_cfg)
+    t_hor = int_or_none(src_cfg.get("horizon"))
     h_orig, h_hor = src_cfg.get("holdout_origin"), int_or_none(src_cfg.get("holdout_horizon"))
     allow = src_cfg.get("allowed_realized_drivers")
     cea_m = _map(cea_summary)
@@ -1173,9 +1183,9 @@ def _build_repro_cfg(src_cfg, answer, cea_summary, host_dec, scens_list, *, publ
     return {
         "schema_version": 2, "published": published, "is_deep": is_deep,
         "train_origin": _json_safe_period(src_cfg.get("origin")),
-        "train_horizon": int_or_none(src_cfg.get("horizon")) or 1,
+        "train_horizon": t_hor or 1,
         "holdout_origin": _json_safe_period(src_cfg.get("origin", 0) if h_orig is None else h_orig),
-        "holdout_horizon": (int_or_none(src_cfg.get("horizon")) if h_hor is None else h_hor) or 1,
+        "holdout_horizon": (t_hor if h_hor is None else h_hor) or 1,
         "scenarios": scens_list, "baseline_scenario": _pick_baseline_scenario(src_cfg, cea_summary, scens_list),
         "discount_rate": dr, "periods_per_year": ppy,
         "driver_mode": _s(src_cfg, "driver_mode") or "frozen_at_origin",
@@ -1197,7 +1207,7 @@ def _build_repro_cfg(src_cfg, answer, cea_summary, host_dec, scens_list, *, publ
 def _build_answer_bundle(ctx, cea_summary, *, published, verdict, digest, next_evidence=None, holdout_seal_audit=None):
     host_dec, host_nums = ctx["host_dec"], _map(ctx.get("host_nums"))
     scenarios_map, scen_existed = ctx["scen_info"]
-    spec_doc, prop_doc = _map(ctx.get("spec_doc")), _map(ctx.get("prop_doc"))
+    spec_or_prop = _map(ctx.get("spec_doc")) or _map(ctx.get("prop_doc"))
     hm = extract_holdout_metrics(ctx.get("ho_rcpt") if published else None, host_nums if published else {}, ctx.get("holdout_ledger"))
     seal_audit = dict(
         _map(holdout_seal_audit) or _map(ctx.get("holdout_seal_audit")) or {"schema_version": 2, "holdout_looks": hm["holdout_looks"]},
@@ -1206,13 +1216,13 @@ def _build_answer_bundle(ctx, cea_summary, *, published, verdict, digest, next_e
     ne = list(next_evidence if next_evidence is not None else _seq(ctx.get("next_evidence")))
     answer = {
         "schema_version": 2, "pipeline": "v5", "final_state": str(ctx["final_state"]), "verdict": verdict,
-        "study_verdict": str(host_dec.get("verdict") or "WITHHELD"), "committed_digest": digest,
+        "study_verdict": _s(host_dec, "verdict") or "WITHHELD", "committed_digest": digest,
         "post_export_bundle_digest": ctx.get("post_digest"), "claim_tiers": dict(host_dec.get("claim_tiers") or {}),
         "holdout_looks": hm["holdout_looks"], "holdout_metrics": hm,
         "blocking_violations": list(host_dec.get("blocking_violations") or []),
         "open_pivotal_count": len(_seq(host_dec.get("open_pivotal_findings"))), "next_evidence": ne,
         **_answer_projection_fields(
-            scenarios_map, cea_summary, host_dec, host_nums, spec_doc or prop_doc,
+            scenarios_map, cea_summary, host_dec, host_nums, spec_or_prop,
             published=published, is_wh=(verdict == "WITHHELD"),
         ),
     }
@@ -1233,7 +1243,7 @@ def assemble_dmb_export_bundle(
     scenarios_map = ctx["scen_info"][0]
     cea_summary = _map(ho_rcpt).get("cea_summary") if published else None
     spec_doc, prop_doc = _map(ctx.get("spec_doc")), _map(ctx.get("prop_doc"))
-    verdict = str(host_dec.get("verdict") or "WITHHELD") if published else "BLOCKED"
+    verdict = (_s(host_dec, "verdict") or "WITHHELD") if published else "BLOCKED"
     digest = str(
         host_dec.get("committed_digest")
         or _map(ho_rcpt if published else None).get("committed_digest")
@@ -1244,11 +1254,10 @@ def assemble_dmb_export_bundle(
         ctx, cea_summary, published=published, verdict=verdict, digest=digest,
         next_evidence=next_evidence, holdout_seal_audit=holdout_seal_audit,
     )
-    ev_rows, draws_sum = ctx.get("evidence_rows") or [], ctx.get("draws_summary") or {}
-    bib_json = build_dmb_bibliography(ctx.get("sources_doc"), ev_rows, ctx.get("manifest_dict"), draws_sum)
-    model_spec = build_dmb_model_spec(
-        ctx.get("manifest_dict"), prop_doc, spec_doc, host_dec, scenarios_map, ev_rows, ctx.get("strata") or (),
-    )
+    ev_rows, draws_sum, man_dict = ctx.get("evidence_rows") or [], ctx.get("draws_summary") or {}, ctx.get("manifest_dict")
+    strata = ctx.get("strata") or ()
+    bib_json = build_dmb_bibliography(ctx.get("sources_doc"), ev_rows, man_dict, draws_sum)
+    model_spec = build_dmb_model_spec(man_dict, prop_doc, spec_doc, host_dec, scenarios_map, ev_rows, strata)
     src_cfg = {**prop_doc, **spec_doc}
     scens_list = list(src_cfg.get("scenarios") or sorted(scenarios_map) or ["baseline"])
     sens_json = build_dmb_sensitivity_json(
@@ -1258,7 +1267,9 @@ def assemble_dmb_export_bundle(
     return {
         "answer": answer, "holdout_seal_audit": seal_audit,
         "calibration_fit_csv": render_calibration_fit_csv(build_calibration_fit_rows(s2a_rcpt, ho_rcpt, published=published)),
-        "calibration_json": build_calibration_json(s2a_rcpt, ho_rcpt, host_nums, published=published),
+        "calibration_json": build_calibration_json(
+            s2a_rcpt, ho_rcpt, host_nums, published=published, manifest_dict=man_dict, expected_strata=strata,
+        ),
         "bibliography_json": bib_json, "model_spec_yaml": yaml.safe_dump(model_spec, sort_keys=False),
         "sensitivity_json": sens_json,
         "report_md": (

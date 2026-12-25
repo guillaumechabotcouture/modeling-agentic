@@ -183,7 +183,7 @@ def test_issue_605_full_dmb_contract_and_isolated_cleanroom_reproduction(tmp_pat
     assert len(scen_rows) >= 4
     assert all(r["metric"] == r["target_id"] and r["metric"] for r in scen_rows)
 
-    # Item 2: calibration_fit.csv has per-observation train/val/holdout rows + calibration.json has aggregates
+    # Item 2: calibration_fit.csv has per-observation train/rolling/holdout rows + calibration.json has aggregates
     with (out_dir / "calibration_fit.csv").open("r", encoding="utf-8", newline="") as fh:
         cal_reader = csv.DictReader(fh)
         assert list(cal_reader.fieldnames or ()) == [
@@ -191,11 +191,12 @@ def test_issue_605_full_dmb_contract_and_isolated_cleanroom_reproduction(tmp_pat
         ]
         cal_rows = list(cal_reader)
     splits = {r["split"] for r in cal_rows}
-    assert {"train", "val", "holdout"} <= splits
+    assert {"train", "rolling", "holdout"} <= splits
+    assert "val" not in splits
     train_periods = {r["period"] for r in cal_rows if r["split"] == "train"}
-    val_periods = {r["period"] for r in cal_rows if r["split"] == "val"}
+    rolling_periods = {r["period"] for r in cal_rows if r["split"] == "rolling"}
     hold_periods = {r["period"] for r in cal_rows if r["split"] == "holdout"}
-    assert train_periods.isdisjoint(val_periods) and train_periods.isdisjoint(hold_periods)
+    assert train_periods.isdisjoint(rolling_periods) and train_periods.isdisjoint(hold_periods)
     for r in cal_rows:
         assert float(r["observed"]) > 0 and float(r["modeled"]) > 0
         assert float(r["ci_low"]) <= float(r["modeled"]) <= float(r["ci_high"])
@@ -282,8 +283,9 @@ def test_issue_605_full_dmb_contract_and_isolated_cleanroom_reproduction(tmp_pat
 
         with (sub_out / "calibration_fit.csv").open("r", encoding="utf-8", newline="") as fh:
             rep_cal = list(csv.DictReader(fh))
-        assert "val" in {r["split"] for r in rep_cal}
-        assert "holdout" not in {r["split"] for r in rep_cal}
+        rep_splits = {r["split"] for r in rep_cal}
+        assert "rolling" in rep_splits
+        assert "val" not in rep_splits and "holdout" not in rep_splits
 
 
 def test_issue_605_harbor_agent_default_model_and_v53_flags() -> None:
@@ -591,9 +593,9 @@ def test_codex_5_6_17_external_spec_split_draws_and_string_hypothesis_ids(tmp_pa
         assert proc.returncode == 0, f"standalone={standalone}: {proc.stdout}\n{proc.stderr}"
         cal_rows = list(csv.DictReader((out_iso / "calibration_fit.csv").open(encoding="utf-8")))
         tr_vals = [float(r["modeled"]) for r in cal_rows if r["split"] == "train"]
-        val_vals = [float(r["modeled"]) for r in cal_rows if r["split"] == "val"]
+        rl_vals = [float(r["modeled"]) for r in cal_rows if r["split"] == "rolling"]
         assert tr_vals and all(v == pytest.approx(15.0) for v in tr_vals)
-        assert val_vals == [pytest.approx(150.0)]
+        assert rl_vals == [pytest.approx(150.0)]
 
 
 def test_codex_7_8_9_10_11_16_standalone_and_library_parity(tmp_path: Path) -> None:
@@ -697,9 +699,9 @@ def test_codex_7_8_9_10_11_16_standalone_and_library_parity(tmp_path: Path) -> N
             assert ans_std["scalar_outputs"][sk]["point"] == pytest.approx(ans_lib["scalar_outputs"][sk]["point"], rel=1e-6)
         if disc_rate == 0.0:
             assert ans_std["scalar_outputs"]["best_inc_cost"]["point"] == pytest.approx(110.0, rel=1e-6)
-        # #8: Standalone calibration includes BOTH train & val and sums strata (10 + 20 = 30, NOT 15!)
+        # #8: Standalone calibration includes BOTH train & rolling and sums strata (10 + 20 = 30, NOT 15!)
         cal_std = list(csv.DictReader((out_std / "calibration_fit.csv").open(encoding="utf-8")))
-        assert {"train", "val"} == {r["split"] for r in cal_std}
+        assert {"train", "rolling"} == {r["split"] for r in cal_std}
         assert all(float(r["modeled"]) == pytest.approx(30.0) for r in cal_std)
 
     # #11: Invalid NaN forecasts MUST fail in BOTH library and standalone (never succeed as CERTIFIED or emit NaN JSON!)

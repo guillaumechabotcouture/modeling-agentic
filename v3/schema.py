@@ -163,6 +163,7 @@ def _check_unique(ids, ctx):
         if item in seen:
             raise SchemaError(f"{ctx}: duplicate identifier {item!r}")
         seen.add(item)
+    return seen
 
 
 def _validate_invariants(entries):
@@ -232,9 +233,10 @@ def _check_period_bounds(ps, pe, ctx):
 def _validate_estimands(estimands, targets):
     _check_unique([e.estimand_id for e in estimands], "ManifestV2.estimands")
     by_tid = {t.target_id: t for t in targets}
-    reserved = set(by_tid)
-    for tid in by_tid:
-        reserved.update((f"incremental_{tid}", f"{tid}_averted", f"{tid}_pct_change", f"{tid}_pct_reduction"))
+    reserved = _check_unique(
+        [n for tid in by_tid for n in (f"incremental_{tid}", f"{tid}_averted_net", f"{tid}_pct_change", f"{tid}_pct_reduction_net")],
+        "ManifestV2.targets",
+    ) | set(by_tid)
     for e in estimands:
         if e.estimand_id in reserved:
             raise SchemaError(f"EstimandSpec({e.estimand_id}): estimand_id collides with target or default contrast name")
@@ -545,17 +547,15 @@ class ManifestV2:
             raise SchemaError(f"ManifestV2.schema_version must be {SCHEMA_VERSION}, got {ver}")
         if not self.active_hypotheses:
             raise SchemaError("ManifestV2.active_hypotheses must be non-empty")
-        active_ids = [h.id for h in self.active_hypotheses]
-        rejected_ids = [h.id for h in self.rejected_hypotheses]
-        _check_unique(active_ids, "ManifestV2.active_hypotheses")
-        _check_unique(rejected_ids, "ManifestV2.rejected_hypotheses")
-        if overlap := sorted(set(active_ids) & set(rejected_ids)):
+        active_ids = _check_unique([h.id for h in self.active_hypotheses], "ManifestV2.active_hypotheses")
+        rejected_ids = _check_unique([h.id for h in self.rejected_hypotheses], "ManifestV2.rejected_hypotheses")
+        if overlap := sorted(active_ids & rejected_ids):
             raise SchemaError(f"ManifestV2: active and rejected hypothesis IDs overlap: {overlap}")
         total_weight = sum(h.weight for h in self.active_hypotheses)
         if total_weight <= 0.0 or abs(total_weight - 1.0) > 1e-3:
             raise SchemaError(f"ManifestV2: active hypothesis weights must sum to ~1.0, got {total_weight}")
         _check_unique([t.target_id for t in self.targets], "ManifestV2.targets")
-        _validate_scoped_params(self.parameters, set(active_ids))
+        _validate_scoped_params(self.parameters, active_ids)
         _check_unique(self.contract_levers, "ManifestV2.contract_levers")
         _validate_invariants(self.invariants)
         _validate_estimands(self.estimands, self.targets)

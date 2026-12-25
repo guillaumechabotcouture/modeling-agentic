@@ -527,8 +527,9 @@ def test_stage1_to_real_v5_workflow_and_dmb_export_published(tmp_path: Path) -> 
         "split", "period", "stratum", "metric", "observed", "modeled", "ci_low", "ci_high"
     ]
     splits_seen = {(r["split"], r["metric"]) for r in cal_rows}
-    for req_pair in (("train", "cases"), ("val", "cases"), ("holdout", "cases")):
+    for req_pair in (("train", "cases"), ("rolling", "cases"), ("holdout", "cases")):
         assert req_pair in splits_seen
+    assert ("val", "cases") not in splits_seen
     cal_json = json.loads((app_dir / "output" / "calibration.json").read_text(encoding="utf-8"))
     assert {"train", "rolling", "holdout"} <= set(cal_json["splits"])
 

@@ -330,18 +330,18 @@ def test_v534_default_draw_paired_contrasts_and_row_order_invariance() -> None:
 
     # 1. Baseline self-contrasts MUST be identically 0.0 across point/ci_low/ci_high.
     for tid in (
-        "deaths_averted", "deaths_pct_reduction",
+        "deaths_averted_net", "deaths_pct_reduction_net",
         "incremental_qalys_gained", "qalys_gained_pct_change",
         "incremental_health_score", "health_score_pct_change",
-        "zero_burden_averted",
+        "zero_burden_averted_net",
     ):
         r = _row_lookup(summary_df, "baseline", tid)
         assert r["point"] == 0.0 and r["ci_low"] == 0.0 and r["ci_high"] == 0.0
 
     # 2. Observable without health_direction emits NO default contrasts; zero baseline draw suppresses pct_reduction.
     present_tids = set(summary_df["target_id"].tolist())
-    assert "raw_coverage_averted" not in present_tids and "incremental_raw_coverage" not in present_tids
-    assert "zero_burden_averted" in present_tids and "zero_burden_pct_reduction" not in present_tids
+    assert "raw_coverage_averted_net" not in present_tids and "incremental_raw_coverage" not in present_tids
+    assert "zero_burden_averted_net" in present_tids and "zero_burden_pct_reduction_net" not in present_tids
 
     # 3. Independent pandas draw-paired reference check BEFORE quantile summarization.
     collapsed = scen_df.groupby(["scenario", "draw_id", "seed"], as_index=False).agg({
@@ -360,8 +360,8 @@ def test_v534_default_draw_paired_contrasts_and_row_order_invariance() -> None:
     hs_inc = (paired["health_score_s"] - paired["health_score_b"]).to_numpy(dtype=float)
 
     for tid, arr in (
-        ("deaths_averted", d_averted),
-        ("deaths_pct_reduction", d_pct_red),
+        ("deaths_averted_net", d_averted),
+        ("deaths_pct_reduction_net", d_pct_red),
         ("incremental_qalys_gained", q_inc),
         ("qalys_gained_pct_change", q_pct),
         ("incremental_health_score", hs_inc),
@@ -374,8 +374,8 @@ def test_v534_default_draw_paired_contrasts_and_row_order_invariance() -> None:
     # Confirm correlated-draw separation: paired median (~5) vs naive marginal difference (~25).
     naive_diff = float(np.median(paired["deaths_b"]) - np.median(paired["deaths_s"]))
     naive_pct = 100.0 * naive_diff / float(np.median(paired["deaths_b"]))
-    paired_diff_pt = _row_lookup(summary_df, "strategy_a", "deaths_averted")["point"]
-    paired_pct_pt = _row_lookup(summary_df, "strategy_a", "deaths_pct_reduction")["point"]
+    paired_diff_pt = _row_lookup(summary_df, "strategy_a", "deaths_averted_net")["point"]
+    paired_pct_pt = _row_lookup(summary_df, "strategy_a", "deaths_pct_reduction_net")["point"]
     assert abs(paired_diff_pt - naive_diff) > 15.0
     assert abs(paired_pct_pt - naive_pct) > 10.0
 
@@ -646,8 +646,8 @@ def test_v534_host_numbers_dmb_scalars_and_report_traceability(tmp_path: Path) -
         "strategy_a_total_cost",
         "strategy_a_coverage_pct",
         "strategy_a_peak_val",
-        "strategy_a_deaths_averted",
-        "strategy_a_deaths_pct_reduction",
+        "strategy_a_deaths_averted_net",
+        "strategy_a_deaths_pct_reduction_net",
         "averted_total_deaths",
         "strategy_a_icer",
         "strategy_a_inc_cost",
@@ -777,7 +777,7 @@ def test_v534_audit_hardening_stratum_withheld_and_standalone_parity(tmp_path: P
 
     # 1. ManifestV2 rejects estimand_id colliding with target_id or default contrast names.
     t_deaths = TargetSpec("deaths", "health_flow", health_direction="burden")
-    for bad_eid in ("deaths", "deaths_averted", "deaths_pct_reduction", "incremental_deaths", "deaths_pct_change"):
+    for bad_eid in ("deaths", "deaths_averted_net", "deaths_pct_reduction_net", "incremental_deaths", "deaths_pct_change"):
         with pytest.raises(SchemaError, match="collides"):
             _make_manifest(
                 targets=(t_deaths,),

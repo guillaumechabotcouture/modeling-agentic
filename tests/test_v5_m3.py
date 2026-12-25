@@ -674,10 +674,15 @@ def test_m3a_unit_aware_scoring_and_rolling_coverage() -> None:
     assert rep_d["signed_bias"] is not None
     assert rep_d["collapse_frac"] == pytest.approx(0.0)
 
-    # build_calibration_json & build_dmb_sensitivity_json fall back cleanly to equal_group_wape preserving 0.0
+    # build_calibration_json & build_dmb_sensitivity_json fall back cleanly to equal_group_wape preserving 0.0;
+    # rolling stays in splits["rolling"] and never leaks into holdout_validation.
     s2a_stub = {"rolling_report": rep_d}
-    cal = build_calibration_json(s2a_stub, None, {}, published=True)
-    assert cal["holdout_validation"]["rolling"]["wape"] == pytest.approx(0.0)
+    cal_no_ho = build_calibration_json(s2a_stub, None, {}, published=True)
+    assert cal_no_ho["holdout_validation"] == {}
+    assert cal_no_ho["splits"]["rolling"]["equal_group_wape"] == pytest.approx(0.0)
+    cal_ho = build_calibration_json(s2a_stub, {"holdout_report": {k: v for k, v in rep_d.items() if k != "fit_rows"}}, {}, published=True)
+    assert set(cal_ho["holdout_validation"]) == {"holdout"}
+    assert cal_ho["holdout_validation"]["holdout"]["wape"] == pytest.approx(0.0)
     sens = build_dmb_sensitivity_json(s2a_stub, None, {}, None, {}, published=True)
     split_an = next(a for a in sens["analyses"] if a["name"] == "temporal_split_validation_sensitivity")
     assert split_an["splits"]["rolling"]["wape"] == pytest.approx(0.0)

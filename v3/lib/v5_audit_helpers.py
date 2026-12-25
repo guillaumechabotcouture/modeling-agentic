@@ -1018,7 +1018,7 @@ def _load_iface(app_dir: Path):
 
 
 def _load_draws_csv(path: Path) -> pd.DataFrame:
-    return pd.read_csv(path, dtype={{"hypothesis_id": str}})
+    return pd.read_csv(path, dtype={{"hypothesis_id": str}}, float_precision="round_trip")
 
 
 def _collapse_for_obs(p_df: pd.DataFrame, obs_df: pd.DataFrame, t_cols: list[str]) -> pd.DataFrame:
@@ -1212,13 +1212,10 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
             _put_scalar(scalars, used_raw, f"{{sc}}_{{tid}}", f"scen:{{sc}}\\x00{{tid}}", ent)
         return pt, lo, hi
 
-    for sc in sc_list:
-        sub = udf.loc[udf["scenario"] == sc]
-        for t in targets:
-            _add_srow(sc, t["target_id"], sub[t["target_id"]].to_numpy(dtype=float), str(t.get("kind") or "count"))
     if base_sc in sc_list:
         dkeys = ["draw_id"] + (["seed"] if "seed" in udf.columns else [])
         ex_tids = {{t["target_id"] for t in targets}}
+        seen_c = set()
         bdf = udf.loc[udf["scenario"] == base_sc].set_index(dkeys)
         for t in targets:
             if t.get("kind") != "health_flow" and not (t.get("kind") == "observable" and t.get("health_direction")):
@@ -1227,8 +1224,12 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
             if hi_b is None:
                 continue
             tid = t["target_id"]
-            dn = f"incremental_{{tid}}" if hi_b else f"{{tid}}_averted"
-            pn = f"{{tid}}_pct_change" if hi_b else f"{{tid}}_pct_reduction"
+            dn = f"incremental_{{tid}}" if hi_b else f"{{tid}}_averted_net"
+            pn = f"{{tid}}_pct_change" if hi_b else f"{{tid}}_pct_reduction_net"
+            for cn in (dn, pn):
+                if cn in seen_c:
+                    raise RuntimeError(f"Colliding default contrast name: {{cn!r}}")
+                seen_c.add(cn)
             dk = "contrast_incremental" if hi_b else "contrast_averted"
             pk = "contrast_pct_change" if hi_b else "contrast_pct_reduction"
             for sc in sc_list:
@@ -1242,6 +1243,10 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
                     _add_srow(sc, dn, diff, dk)
                 if pn not in ex_tids and np.all(np.abs(bv) > 1e-12):
                     _add_srow(sc, pn, 100.0 * diff / np.abs(bv), pk)
+    for sc in sc_list:
+        sub = udf.loc[udf["scenario"] == sc]
+        for t in targets:
+            _add_srow(sc, t["target_id"], sub[t["target_id"]].to_numpy(dtype=float), str(t.get("kind") or "count"))
     t_by_id = {{t["target_id"]: t for t in (man.get("targets") or []) if isinstance(t, dict) and t.get("target_id")}}
     est_records = []
     all_eids = set()
@@ -1417,7 +1422,7 @@ def _run_standalone_repro(app_dir: Path, out_dir: Path, data_dir: Path) -> dict:
             p_v = runner(rl_draws, tr_hd, origin=t_orig, horizon=t_hor, scenarios=(base_sc,), seeds=(0,), overrides=None)
             if "scenario" in p_v.columns:
                 p_v = p_v.loc[p_v["scenario"] == base_sc]
-            _append_cal_rows(cal_rows, "val", p_v, val_obs, t_cols)
+            _append_cal_rows(cal_rows, "rolling", p_v, val_obs, t_cols)
     with (out_dir / "calibration_fit.csv").open("w", encoding="utf-8", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=cal_hdr, lineterminator="\\n")
         w.writeheader()
@@ -1585,6 +1590,8 @@ _CANONICAL_REPRODUCE_SHA256S: frozenset[str] = frozenset({
     "a124569ff8adf2ce324200545e281965486ddc5cd504568119201420c9f8ce13",
     "1daf5cfc2b7fbc51dda2cabca683e5938ea8c9c0eec9bc49a490fd585d06689e",
     "9db913be5f7758a6d79b1f408ff7aa5653e7ab368050cd9e4931b2085d3b50be",
+    "00305b69e2f08f6ce6c445262c4b389d4cd315cc564c00df0fb12a51d08895c5",
+    "c7b62eb63f211819fa4ceb6c99a06229a2a5eed1f4c29ab8c014cfc85085a8d6",
 })
 
 

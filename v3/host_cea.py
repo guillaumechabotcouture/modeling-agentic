@@ -256,8 +256,8 @@ def _default_contrast_rows(undisc_df, present, scens, baseline_scenario):
             (f"incremental_{tid}", "contrast_incremental", "difference"),
             (f"{tid}_pct_change", "contrast_pct_change", "relative_reduction"),
         ) if hi else (
-            (f"{tid}_averted", "contrast_averted", "difference"),
-            (f"{tid}_pct_reduction", "contrast_pct_reduction", "relative_reduction"),
+            (f"{tid}_averted_net", "contrast_averted", "difference"),
+            (f"{tid}_pct_reduction_net", "contrast_pct_reduction", "relative_reduction"),
         )
         for sc in scens:
             if not (al := _aligned_pair(undisc_df, keys, sc, baseline_scenario, (tid,))).empty:
@@ -457,10 +457,10 @@ def summarize_scenarios(
     if col_v or undisc_df is None or disc_df is None:
         return _empty("period_error", col_v)
     scens = sorted(str(s) for s in undisc_df["scenario"].unique())
-    rows = [
+    rows = _default_contrast_rows(undisc_df, present, scens, baseline_scenario) + [
         _q_row(sc, t.target_id, undisc_df.loc[undisc_df["scenario"] == sc, t.target_id].to_numpy(float), t.kind)
         for sc in scens for t in present
-    ] + _default_contrast_rows(undisc_df, present, scens, baseline_scenario)
+    ]
     est_records = _append_estimands(scen_df, manifest, baseline_scenario, rows)
     mort_t, daly_t = _find_tagged(present, _MORT_TOK), _find_tagged(present, _DALY_TOK)
     viols.extend(_check_daly_mort(disc_df, scens, baseline_scenario, mort_t, daly_t))
