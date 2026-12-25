@@ -324,3 +324,32 @@ def test_m34a_signed_contrasts_collisions_and_round_trip_float_bits(tmp_path: Pa
     env_col = {**env, "DMB_OUT_DIR": str(out_col)}
     p_col = subprocess.run([sys.executable, str(repro_p)], cwd=str(ws), env=env_col, capture_output=True, text=True, timeout=60, check=False)
     assert p_col.returncode != 0 and "Colliding default contrast name" in (p_col.stderr + p_col.stdout)
+
+
+def test_m34b_scientific_prompt_contract_and_size_budget() -> None:
+    """PR B encodes all 4 M3.4 domain-free scientific rules strictly within the 5,000 B cap."""
+    from v3.prompts import v5_templates
+
+    tpl_path = Path(__file__).resolve().parents[1] / "v3" / "prompts" / "v5_templates.py"
+    raw = tpl_path.read_bytes()
+    assert len(raw) <= 5000, f"v5_templates.py is {len(raw)} bytes > 5000"
+
+    build_p = " ".join(v5_templates.V5_STAGE2A_BUILD_PROMPT.split())
+    # 1. Like-for-like policy comparators
+    assert "inherit comparator background" in build_p
+    assert "observed series is not a policy comparator" in build_p
+    # 2. Verbatim commissioned estimands & dual absolute/relative contrasts
+    assert "verbatim task output names" in build_p
+    assert "`difference` and `relative_reduction`" in build_p
+    # 3. Full remaining discounted lifetime outcome accrual
+    assert "remaining discounted lifetime loss" in build_p
+    # 4. Descriptive manifest parameter names + prior grounding + deterministic (draw_id, seed) RNG hygiene
+    assert "descriptive names; ground priors in" in build_p
+    assert "`(draw_id, seed)`, never raw float bits" in build_p
+    # Preserve existing critic & closure guardrails
+    critic_p = " ".join(v5_templates.V5_CROSS_FAMILY_CRITIC_PROMPT.split())
+    closure_p = " ".join(v5_templates.V5_CRITIC_CLOSURE_PROMPT.split())
+    assert "invalidates direction, ranking, or policy" in critic_p
+    assert "Return `[]` if none." in critic_p
+    assert "citing concrete repaired evidence" in closure_p
+    assert "sensitivity runs never resolve" in closure_p
