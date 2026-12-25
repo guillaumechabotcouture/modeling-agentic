@@ -19,7 +19,13 @@ from v3.decide import DEFAULT_REQUIRED_INVARIANTS, ExperimentEvidence, StudyDeci
 from v3.error_codes import CheckState, ClaimTier, FailureCode, PolicyThresholds, Violation, fail_v, viol_to_dict
 from v3.eval_protocol import ProbeConfig, run_multi_lever_probes
 from v3.host_brief import run_preflight
-from v3.host_confront import derive_cea_caps, run_holdout_m3b, run_stage2a_preview_cea
+from v3.host_confront import (
+    _sf,
+    derive_cea_caps,
+    run_holdout_m3b,
+    run_stage2a_preview_cea,
+    validate_estimand_windows,
+)
 from v3.host_cleanroom import (
     CleanroomError,
     CleanroomForecastProxy,
@@ -118,6 +124,7 @@ class Stage2aEvalConfig:
     periods_per_year: float = 1.0
     preview_horizon: int | None = None
     has_host_heldout_trial: bool | None = None
+    holdout_origin: Any = None
 
 
 @dataclass(frozen=True)
@@ -282,10 +289,6 @@ def _vault_snap(ctx, fn):
 
 def _scens(base, extra):
     return tuple(dict.fromkeys((base, *(s for s in extra if s))))
-
-
-def _sf(subj, exc):
-    return fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, str(exc))
 
 
 def _req_codes(manifest):
@@ -456,7 +459,7 @@ def _run_stage2a_cr(app_root, manifest, draws, cfg, pol, post_sum):
             smoke_df = _fc(proxy, draws.iloc[:1].reset_index(drop=True), sliced, cfg, (cfg.baseline_scenario,))
             ran_cr = True
             if smoke_df.empty:
-                viols.append(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:smoke", "empty smoke forecast"))
+                viols.append(_sf("stage2a:smoke", "empty smoke forecast"))
         except CleanroomError as exc:
             viols.append(fail_v(exc.failure_code, "stage2a:smoke", str(exc)))
     if ran_cr:
@@ -472,6 +475,13 @@ def _s2a_ev(cfg, dig, ist, req=DEFAULT_REQUIRED_INVARIANTS):
         cfg.claim_ids, cfg.policy_claim_ids, dig, cfg.is_deep, cfg.self_abstain,
         required_invariants=tuple(req), invariant_states=dict(ist),
     )
+
+
+def _check_s2a_manifest(manifest, config):
+    viols, retro_ids = validate_estimand_windows(manifest, config.holdout_origin)
+    if config.has_host_heldout_trial is False and any(t.is_heldout for t in manifest.trials):
+        viols.append(_sf("stage2a:trials", "manifest declares is_heldout trial without host trial CSV"))
+    return viols, retro_ids
 
 
 def evaluate_stage2a_bundle(
@@ -492,11 +502,8 @@ def evaluate_stage2a_bundle(
             {"all_passed": False, "hypotheses": {}}, {}, {}, dict(_NO_PROBES), ist,
         )
     post_v, post_sum = audit_all_posteriors(app_root, manifest, pol, config.is_deep)
-    viols, t_rep, r_dict, p_sum, flags_t = list(post_v), None, {}, dict(_NO_PROBES), (False, False, False)
-    if config.has_host_heldout_trial is False and any(t.is_heldout for t in manifest.trials):
-        viols.append(
-            fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "stage2a:trials", "manifest declares is_heldout trial without host trial CSV")
-        )
+    est_v, retro_ids = _check_s2a_manifest(manifest, config)
+    viols, t_rep, r_dict, p_sum, flags_t = [*post_v, *est_v], None, {}, dict(_NO_PROBES), (False, False, False)
     draws = pd.DataFrame()
     try:
         draws = load_ensemble_draws(app_root, manifest, max(config.max_ppc_draws, 8))
@@ -505,6 +512,8 @@ def evaluate_stage2a_bundle(
     if not draws.empty:
         t_rep, r_dict, p_sum, cr_v, flags_t = _run_stage2a_cr(app_root, manifest, draws, config, pol, post_sum)
         viols.extend(cr_v)
+    if retro_ids:
+        p_sum["retrospective_window_unsupported"] = list(retro_ids)
     req_inv, has_custom = _req_codes(manifest)
     flags = _CheckFlags(
         True, True, True, flags_t[0], t_rep is not None, *flags_t[1:],
@@ -544,11 +553,6 @@ def _invalid_holdout(code, detail, cfg, pol, digest="invalid:holdout", looks=0):
     return _empty_holdout_receipt(cfg, pol, digest, (viol,), compute_invariant_states([viol], _CheckFlags()), looks=looks)
 
 
-def _holdout_eval_horizon(ctx):
-    c = ctx.cfg
-    return max(int(c.horizon), estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year))
-
-
 def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
     c = ctx.cfg
     viols, _ = audit_all_posteriors(ctx.app_root, ctx.manifest, ctx.pol, c.is_deep)
@@ -563,7 +567,7 @@ def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
         str(Path(r).resolve()) for r in (c.holdout_csv_path, c.heldout_trial_csv) if r and str(r).strip()
     ))
     scens, proxy = _scens(c.baseline_scenario, c.scenarios), _proxy(ctx.app_root, (*c.forbidden_roots, *extra), c.timeout_s)
-    eval_hor = _holdout_eval_horizon(ctx)
+    eval_hor = estimand_horizon(ctx.manifest, c.origin, periods_per_year=c.periods_per_year, min_horizon=c.horizon)
     try:
         scen_df = _fc(proxy, draws, sliced, c, scens, eval_hor)
     except Exception as exc:
@@ -576,7 +580,7 @@ def _run_holdout_cr(ctx, obs_h, trial_bundle, *, scored=None):
     else:
         b_df = scen_df[scen_df["scenario"] == c.baseline_scenario] if "scenario" in scen_df.columns else scen_df
         h_rep = _score_split(b_df, obs_h, "holdout", ctx.manifest, sliced, c, policy=ctx.pol)
-        hv = list(h_rep.violations)
+        hv = h_rep.violations
     s_df, cea, m3b_v = run_holdout_m3b(ctx, proxy, scen_df, draws, sliced, trial_bundle, horizon=eval_hor)
     return h_rep, s_df, cea, [*viols, *hv, *m3b_v], True
 

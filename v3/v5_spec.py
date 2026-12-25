@@ -12,7 +12,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping
 
 from v3.error_codes import ClaimTier, PolicyThresholds
 from v3.schema import (
@@ -68,10 +68,6 @@ class V5StudySpec:
     critic_repair_deadline_s: float | None = None
 
 
-def _no_dup_pairs(pairs, kind="JSON"):
-    return no_dup_json_pairs(pairs, ctx=kind)
-
-
 def _req_str(raw, label):
     return _schema_req_str(raw, label, strip=True)
 
@@ -98,12 +94,7 @@ def _req_float(raw, label, lo=None, hi=None, *, lo_strict=False, hi_strict=False
 
 
 def _req_str_list(raw, label, *, default=(), allow_empty=True):
-    if raw is None:
-        out = default
-    elif isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
-        raise SchemaError(f"{label} must be a list of strings, not {type(raw).__name__}")
-    else:
-        out = tuple(_req_str(x, f"{label}[{i}]") for i, x in enumerate(raw))
+    out = default if raw is None else tuple(_req_str(x, f"{label}[{i}]") for i, x in enumerate(_s_seq(raw, label)))
     if not allow_empty and not out:
         raise SchemaError(f"{label} must be a non-empty list of strings")
     return out
@@ -115,10 +106,6 @@ def _opt_timeout(doc, key, *, allow_zero=False):
 
 def _doc_pos_int(doc, key, default):
     return _req_pos_int(doc.get(key, default), key)
-
-
-def _opt_bool(raw, label, default=False):
-    return default if raw is None else _s_bool(raw, label)
 
 
 def _parse_one_threshold(key, val, defaults):
@@ -200,9 +187,10 @@ def parse_probe_levers(raw):
     return tuple(out)
 
 
-def _normalize_origin(raw, obs_df):
+def _normalize_origin(raw, obs_tr, obs_ro=None):
     if isinstance(raw, (dt.datetime, dt.date)):
         return raw.isoformat()
+    obs_df = obs_tr if obs_tr is not None else obs_ro
     if (
         obs_df is not None and "period" in obs_df.columns and not obs_df.empty
         and isinstance(obs_df["period"].iloc[0], str) and not isinstance(raw, str)
@@ -214,10 +202,8 @@ def _normalize_origin(raw, obs_df):
 def _read_spec_mapping(spec_path):
     resolved = _resolve_spec_path(spec_path, Path("."), "--v5-spec")
     raw_text = resolved.read_text(encoding="utf-8")
-    doc = json.loads(raw_text, object_pairs_hook=_no_dup_pairs) if resolved.suffix.lower() == ".json" else read_unique_yaml(raw_text)
-    if not isinstance(doc, dict):
-        raise SchemaError(f"--v5-spec must parse to a mapping, got {type(doc).__name__}")
-    return doc
+    doc = json.loads(raw_text, object_pairs_hook=no_dup_json_pairs) if resolved.suffix.lower() == ".json" else read_unique_yaml(raw_text)
+    return _s_map(doc, "--v5-spec")
 
 
 def _validate_holdout_path(raw, base_dir, app_dir, state_dir, *, label="obs_holdout_csv"):
@@ -278,7 +264,7 @@ def _merge_row(rows_by_k, rec, data_cols, p_kind):
     pk = parse_period_key(rec["period"])
     if p_kind is not None and pk[0] != p_kind:
         raise SchemaError(f"obs_train_csv and obs_rolling_csv mix period kinds {p_kind!r} vs {pk[0]!r}")
-    if "stratum" in rec and pd.isna(sv := rec.get("stratum")):
+    if "stratum" in rec and pd.isna(rec.get("stratum")):
         raise SchemaError("obs_train_csv/obs_rolling_csv contains null stratum")
     norm_k = (pk[0], pk[1][1] if pk[0].startswith("iso:") else pk[1], rec.get("stratum"))
     if (cur := rows_by_k.setdefault(norm_k, rec)) is not rec:
@@ -359,15 +345,17 @@ def _compute_preview_horizon(s2a_orig, horizon, h_orig, h_horizon, ppy):
 
 
 def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
+    from v3.host_data import parse_period_key
     from v3.host_runner import Stage2aEvalConfig
 
     obs_tr, obs_ro, *_, h_orig, _, _ = frames
     s2a_forb, roll_forb = roots
-    s2a_orig = _normalize_origin(doc["origin"], obs_tr if obs_tr is not None else obs_ro)
+    parse_period_key(s2a_orig := _normalize_origin(doc["origin"], obs_tr, obs_ro))
     horizon = _req_pos_int(doc["horizon"], "horizon")
     prev_h = _compute_preview_horizon(
         s2a_orig, horizon, h_orig, _doc_pos_int(doc, "holdout_horizon", horizon), shared["periods_per_year"],
     )
+    req_fp = doc.get("require_fold_posterior")
     return Stage2aEvalConfig(
         origin=s2a_orig,
         horizon=horizon,
@@ -377,9 +365,10 @@ def _build_s2a_cfg(doc, frames, shared, scens, timeout_s, roots):
         forbidden_roots=s2a_forb, rolling_forbidden_roots=roll_forb,
         timeout_s=_doc_pos_int(doc, "stage2a_timeout_s", timeout_s),
         max_ppc_draws=_doc_pos_int(doc, "max_ppc_draws", 32),
-        require_fold_posterior=_opt_bool(doc.get("require_fold_posterior"), "require_fold_posterior"),
+        require_fold_posterior=False if req_fp is None else _s_bool(req_fp, "require_fold_posterior"),
         preview_scenarios=tuple(s for s in scens if s != shared["baseline_scenario"]),
-        preview_horizon=prev_h, has_host_heldout_trial=bool(frames[6] or frames[7]), **shared,
+        preview_horizon=prev_h, has_host_heldout_trial=bool(frames[6] or frames[7]),
+        holdout_origin=h_orig, **shared,
     )
 
 
@@ -389,14 +378,14 @@ def _build_holdout_cfg(doc, frames, shared, scens, timeout_s, h_forb):
     obs_tr, obs_ro, holdout_path, _, pre_ho, h_orig, trial_csv_path, trial_specs = frames
     claims = frozenset((*shared["claim_ids"], *shared["policy_claim_ids"]))
     return HoldoutEvalConfig(
-        origin=h_orig, horizon=_doc_pos_int(doc, "holdout_horizon", _req_pos_int(doc["horizon"], "horizon")), scenarios=scens,
+        origin=h_orig, horizon=_doc_pos_int(doc, "holdout_horizon", doc["horizon"]), scenarios=scens,
         obs_train_df=pre_ho, obs_holdout_df=None, holdout_csv_path=holdout_path,
         claim_tier_caps=_parse_claim_tier_caps(doc.get("claim_tier_caps"), claims),
         forbidden_roots=h_forb, timeout_s=_doc_pos_int(doc, "holdout_timeout_s", timeout_s),
         max_eval_draws=_doc_pos_int(doc, "max_eval_draws", 64),
         policy_information_cutoff=(
             None if (raw_cut := doc.get("policy_information_cutoff")) is None
-            else _normalize_origin(raw_cut, obs_tr if obs_tr is not None else obs_ro)
+            else _normalize_origin(raw_cut, obs_tr, obs_ro)
         ),
         heldout_trial_csv=trial_csv_path, trial_specs=trial_specs, **shared,
     )
@@ -435,8 +424,10 @@ def load_v5_study_bundle(spec_path, *, app_dir=None, state_dir=None, is_deep=Tru
     trial_csv_path = _validate_holdout_path(doc.get("heldout_trial_csv"), base_dir, app_dir, state_dir, label="heldout_trial_csv")
     _check_holdout_distinct(doc, base_dir, holdout_path, trial_csv_path)
     tr_path, ro_path = (_resolve_spec_path(doc.get(k), base_dir, k, opt=True) for k in ("obs_train_csv", "obs_rolling_csv"))
+    from v3.host_data import parse_period_key
+
     obs_tr, obs_ro = (pd.read_csv(p, dtype={"stratum": str}) if p else None for p in (tr_path, ro_path))
-    h_orig = _normalize_origin(doc.get("holdout_origin", doc["origin"]), obs_tr if obs_tr is not None else obs_ro)
+    parse_period_key(h_orig := _normalize_origin(doc.get("holdout_origin", doc["origin"]), obs_tr, obs_ro))
     frames = (
         obs_tr, obs_ro, holdout_path, _load_driver_csvs(doc.get("driver_csvs"), base_dir),
         _merge_pre_holdout(obs_tr, obs_ro, h_orig), h_orig, trial_csv_path, _parse_trial_specs(doc.get("trials")),

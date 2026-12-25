@@ -4,42 +4,19 @@ Imports only v3.schema.SchemaError plus stdlib/numpy/pandas. Zero domain literal
 """
 from __future__ import annotations
 
-import calendar
 import datetime as dt
 import math
-import re
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
-from v3.error_codes import CheckState, FailureCode, Violation, fail_v
-from v3.schema import ManifestV2, SchemaError
+from v3.error_codes import FailureCode, Violation, fail_v
+from v3.schema import ManifestV2, SchemaError, parse_iso_calendar_span
 
 _DRIVER_MODES = frozenset({"frozen_at_origin", "realized_exogenous"})
 _OBS_KEY_COLS = frozenset({"period", "stratum", "scenario", "draw_id", "seed"})
-_ISO_YEAR_RE = re.compile(r"^(\d{4})$")
-_ISO_YM_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
-_ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
-_ISO_WEEK_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
-
-
-def parse_iso_calendar_span(text: str) -> tuple[str, tuple[dt.date, dt.date]]:
-    """Parse strict zero-padded ISO-8601 period into (granularity_tag, (start_date, end_date))."""
-    if m := _ISO_YMD_RE.match(text):
-        d = dt.date(int(m[1]), int(m[2]), int(m[3]))
-        return ("iso:D", (d, d))
-    if m := _ISO_YM_RE.match(text):
-        y, mo = int(m[1]), int(m[2])
-        return ("iso:M", (dt.date(y, mo, 1), dt.date(y, mo, calendar.monthrange(y, mo)[1])))
-    if m := _ISO_WEEK_RE.match(text):
-        y, w = int(m[1]), int(m[2])
-        return ("iso:W", (dt.date.fromisocalendar(y, w, 1), dt.date.fromisocalendar(y, w, 7)))
-    if m := _ISO_YEAR_RE.match(text):
-        y = int(m[1])
-        return ("iso:Y", (dt.date(y, 1, 1), dt.date(y, 12, 31)))
-    raise SchemaError(f"Unparseable or non-zero-padded ISO period string: {text!r}")
 
 
 def parse_period_key(val: Any) -> tuple[str, Any]:
@@ -60,10 +37,7 @@ def parse_period_key(val: Any) -> tuple[str, Any]:
         tz_tag = "tz" if ts.tzinfo is not None else "naive"
         return (f"ts:{tz_tag}", int(ts.value))
     if isinstance(val, str):
-        try:
-            return parse_iso_calendar_span(val)
-        except ValueError as exc:
-            raise SchemaError(f"Invalid ISO calendar period {val!r}: {exc}") from exc
+        return parse_iso_calendar_span(val)
     raise SchemaError(f"Unsupported period type {type(val).__name__}: {val!r}")
 
 
@@ -92,7 +66,7 @@ def period_le(
     if r_kind == o_kind:
         return bool(_cmp_key(r_kind, r_key) <= _cmp_key(o_kind, o_key))
     if allow_cross_calendar:
-        r_end, o_end = (_cal_end_val(k[1] if kd.startswith("iso:") else (k if kd == "int" else None)) for kd, k in (row_pk, ref_pk))
+        r_end, o_end = (_cal_end_val(_cmp_key(kd, k)) for kd, k in (row_pk, ref_pk))
         if r_end is not None and o_end is not None:
             return r_end <= o_end
     raise SchemaError(f"{label} period kind {r_kind!r} != origin kind {o_kind!r}")
@@ -205,7 +179,7 @@ def _strict_int_values(series):
 
 
 def _grid_fail(tag, detail):
-    return [Violation(FailureCode.SCHEMA_VALIDATION_ERROR, CheckState.FAIL, tag, detail=detail)]
+    return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, tag, detail)]
 
 
 def _check_cartesian_grid(df, exp_scenarios, exp_seeds, n_draws, tag):
@@ -263,54 +237,84 @@ def merge_strict(left: pd.DataFrame, right: pd.DataFrame, cols, *, seed_key: str
     return merged, []
 
 
+_ISO_WIDTH = {"iso:Y": 4, "iso:M": 7, "iso:D": 10}
+
+
+def step_period(val: Any, delta: int = 1) -> Any:
+    """Step an integer, ISO calendar, or pd.Period value by `delta` periods (or None if non-discrete)."""
+    kind, key = parse_period_key(val)
+    if kind == "int":
+        return int(val) + delta
+    try:
+        if kind in _ISO_WIDTH:
+            p = pd.Period(str(val), freq=kind[4]) + delta
+            return dt.date(p.year, p.month, p.day).isoformat()[:_ISO_WIDTH[kind]]
+        if kind == "iso:W":
+            iso = (key[0] + dt.timedelta(days=7 * delta)).isocalendar()
+            return f"{iso.year:04d}-W{iso.week:02d}"
+    except (ValueError, OverflowError) as exc:
+        raise SchemaError(f"ISO period out of 0001..9999 range: {val!r} + {delta}") from exc
+    return val + delta if kind.startswith("period:") else None
+
+
 def infer_pre_period(periods: Sequence[Any]) -> Any:
     """Infer the period immediately preceding the earliest period in `periods`."""
     ordered = sorted(set(periods), key=parse_period_key)
     first = ordered[0]
-    kind, key = parse_period_key(first)
-    if kind == "int":
-        return int(first) - 1
-    if kind == "float":
+    if (prev := step_period(first, -1)) is not None:
+        return prev
+    if parse_period_key(first)[0] == "float":
         step = float(ordered[1]) - float(first) if len(ordered) >= 2 else 1.0
         return float(first) - (step if step > 0.0 else 1.0)
-    if kind == "iso:Y":
-        return f"{key[0].year - 1:04d}"
-    if kind == "iso:M":
-        y, mo = key[0].year, key[0].month
-        return f"{y - 1:04d}-12" if mo == 1 else f"{y:04d}-{mo - 1:02d}"
-    if kind == "iso:D":
-        return (key[0] - dt.timedelta(days=1)).isoformat()
-    if kind == "iso:W":
-        iso = (key[0] - dt.timedelta(days=7)).isocalendar()
-        return f"{iso.year:04d}-W{iso.week:02d}"
-    if kind.startswith("period:"):
-        return first - 1
     return first - ((ordered[1] - first) if len(ordered) >= 2 else pd.Timedelta(days=1))
+
+
+_ISO_STEP_DIV = {"iso:Y": 1.0, "iso:M": 12.0, "iso:D": 365.25, "iso:W": 365.25 / 7.0}
+_NS_PER_YEAR = 365.25 * 86400.0 * 1e9
+
+
+def _est_pkey(val: Any) -> tuple[str, Any]:
+    kind, key = period_cmp_key(val)
+    return ("num", float(key)) if kind in ("int", "float") else (kind, key)
+
+
+def period_step_delta(origin: Any, end: Any, *, periods_per_year: float = 1.0) -> int | None:
+    """Compute integer forecast step delta from `origin` to `end`, or None if incompatible/unparseable."""
+    if origin is None or end is None:
+        return None
+    try:
+        (ok, ov), (ek, ev) = _est_pkey(origin), _est_pkey(end)
+    except SchemaError:
+        return None
+    if ok != ek:
+        return None
+    p = float(periods_per_year)
+    ppy = max(1.0, p) if math.isfinite(p) and p > 0.0 else 1.0
+    if ok == "num":
+        mult = 1.0 if isinstance(origin, (int, np.integer)) and not isinstance(origin, bool) and ev.is_integer() else ppy
+        return math.ceil((ev - ov) * mult)
+    if ok == "iso:Y":
+        return ev.year - ov.year
+    if ok == "iso:M":
+        return (ev.year - ov.year) * 12 + ev.month - ov.month
+    if ok in ("iso:D", "iso:W"):
+        return (ev - ov).days // (7 if ok == "iso:W" else 1)
+    return ev - ov if ok.startswith("period:") else (math.ceil((ev - ov) / _NS_PER_YEAR * ppy) if ok in ("ts:naive", "ts:tz") else None)
 
 
 def period_span(periods: Sequence[Any]) -> int:
     """Compute inclusive period span across ordered periods (handling gapped integer/ISO-year/month series)."""
     ordered = sorted(set(periods), key=parse_period_key)
-    if len(ordered) <= 1:
+    if len(ordered) <= 1 or parse_period_key(ordered[0])[0] not in ("int", "iso:Y", "iso:M"):
         return len(ordered)
-    kind, k0 = parse_period_key(ordered[0])
-    _, k1 = parse_period_key(ordered[-1])
-    if kind == "int":
-        span = int(k1) - int(k0) + 1
-    elif kind == "iso:Y":
-        span = (k1[0].year - k0[0].year) + 1
-    elif kind == "iso:M":
-        span = (k1[0].year - k0[0].year) * 12 + (k1[0].month - k0[0].month) + 1
-    else:
-        return len(ordered)
-    return max(len(ordered), span)
+    delta = period_step_delta(ordered[0], ordered[-1])
+    return max(len(ordered), delta + 1) if delta is not None else len(ordered)
 
 
 def before_period(origin: Any, min_p: Any) -> bool:
     """Return True iff typed `origin` strictly precedes `min_p` under the same period granularity."""
-    ok, ov = parse_period_key(origin)
-    pk, pv = parse_period_key(min_p)
-    return ok == pk and bool(_cmp_key(ok, ov) < _cmp_key(pk, pv))
+    (ok, ov), (pk, pv) = period_cmp_key(origin), period_cmp_key(min_p)
+    return ok == pk and bool(ov < pv)
 
 
 def resolve_obs_target_cols(

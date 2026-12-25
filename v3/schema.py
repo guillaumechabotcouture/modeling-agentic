@@ -194,6 +194,26 @@ _ISO_YMD_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
 _ISO_W_RE = re.compile(r"^(\d{4})-W(0[1-9]|[1-4]\d|5[0-3])$")
 
 
+def parse_iso_calendar_span(text: str) -> tuple[str, tuple[dt.date, dt.date]]:
+    """Parse strict zero-padded ISO-8601 period into (granularity_tag, (start_date, end_date))."""
+    try:
+        if m := _ISO_YMD_RE.match(text):
+            d = dt.date(*map(int, m.groups()))
+            return ("iso:D", (d, d))
+        if m := _ISO_YM_RE.match(text):
+            y, mo = map(int, m.groups())
+            return ("iso:M", (dt.date(y, mo, 1), dt.date(y, mo, calendar.monthrange(y, mo)[1])))
+        if m := _ISO_W_RE.match(text):
+            y, w = map(int, m.groups())
+            return ("iso:W", (dt.date.fromisocalendar(y, w, 1), dt.date.fromisocalendar(y, w, 7)))
+        if m := _ISO_Y_RE.match(text):
+            y = int(m.group(1))
+            return ("iso:Y", (dt.date(y, 1, 1), dt.date(y, 12, 31)))
+    except ValueError as exc:
+        raise SchemaError(f"Invalid ISO calendar period {text!r}: {exc}") from exc
+    raise SchemaError(f"Unparseable or non-zero-padded ISO period string: {text!r}")
+
+
 def _bound_cmp_key(value, ctx):
     if value is None:
         return None
@@ -201,20 +221,11 @@ def _bound_cmp_key(value, ctx):
         raise SchemaError(f"{ctx}: period bound cannot be bool")
     if isinstance(value, (int, float)):
         return ("num", _req_finite(value, ctx))
-    text = _req_str(value, ctx)
     try:
-        if m := _ISO_YMD_RE.match(text):
-            return ("iso:D", dt.date(*map(int, m.groups())))
-        if m := _ISO_YM_RE.match(text):
-            y, mo = map(int, m.groups())
-            return ("iso:M", dt.date(y, mo, calendar.monthrange(y, mo)[1]))
-        if m := _ISO_W_RE.match(text):
-            return ("iso:W", dt.date.fromisocalendar(*map(int, m.groups()), 7))
-        if m := _ISO_Y_RE.match(text):
-            return ("iso:Y", dt.date(int(m.group(1)), 12, 31))
-    except ValueError as exc:
-        raise SchemaError(f"{ctx}: invalid ISO calendar period bound {text!r}: {exc}") from exc
-    raise SchemaError(f"{ctx}: period bound must be int, float, or ISO period string, got {text!r}")
+        kind, span = parse_iso_calendar_span(_req_str(value, ctx))
+    except SchemaError as exc:
+        raise SchemaError(f"{ctx}: {exc}") from exc
+    return (kind, span[1])
 
 
 def _check_period_bounds(ps, pe, ctx):

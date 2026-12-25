@@ -7,38 +7,49 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import math
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
 
 from v3.error_codes import FailureCode, Violation, fail_v
-from v3.host_data import check_finite_numeric_cols, parse_period_key, period_cmp_key
+from v3.host_data import (
+    _ISO_STEP_DIV,
+    _NS_PER_YEAR,
+    _est_pkey,
+    check_finite_numeric_cols,
+    parse_period_key,
+    period_cmp_key,
+    period_step_delta,
+    step_period,
+)
 from v3.lib.cea import efficiency_frontier
 from v3.lib.v5_audit_helpers import filter_scenarios_after_origin, resolve_health_direction, select_cea_cost_cols
-from v3.schema import EstimandSpec, ManifestV2, TargetSpec
+from v3.schema import ManifestV2, SchemaError, TargetSpec
 
-__all__ = ["estimand_horizon", "period_step_delta", "stratum_agg", "summarize_scenarios", "target_reducer"]
+__all__ = [
+    "estimand_horizon",
+    "period_step_delta",
+    "stratum_agg",
+    "summarize_scenarios",
+    "target_reducer",
+    "validate_estimand_windows",
+]
 
 _MORT_TOK = ("death", "mortal")
 _DALY_TOK = ("daly",)
-_NS_PER_YEAR = 365.25 * 86400.0 * 1e9
 _DENOM_TOL = 1e-12
 
 
 def _sf(subj, msg):
-    return fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, msg)
+    return fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, subj, str(msg))
 
 
 def _period_offset_years(kind0, k0, p0, k, p, ppy):
     if kind0 in ("int", "float"):
         return (float(k) - float(k0)) / ppy
-    if kind0 == "iso:Y":
-        return float(k[0].year - k0[0].year)
-    if kind0 == "iso:M":
-        return (k[0].year - k0[0].year) + (k[0].month - k0[0].month) / 12.0
-    if kind0 in ("iso:D", "iso:W"):
-        return (k[0] - k0[0]).days / 365.25
+    if kind0 in _ISO_STEP_DIV:
+        return float(period_step_delta(p0, p)) / _ISO_STEP_DIV[kind0]
     if kind0 in ("ts:naive", "ts:tz"):
         return float(k - k0) / _NS_PER_YEAR
     return (p.start_time - p0.start_time).total_seconds() / (365.25 * 86400.0)
@@ -63,42 +74,14 @@ def _elapsed_years(periods, periods_per_year=1.0):
     ), None
 
 
-def _est_pkey(val):
-    kind, key = period_cmp_key(val)
-    return ("num", float(key)) if kind in ("int", "float") else (kind, key)
-
-
-def period_step_delta(origin, end, *, periods_per_year=1.0):
-    """Compute integer forecast step delta from `origin` to `end`, or None if incompatible/unparseable."""
-    if origin is None or end is None:
-        return None
-    try:
-        (ok, ov), (ek, ev) = _est_pkey(origin), _est_pkey(end)
-    except SchemaError:
-        return None
-    if ok != ek:
-        return None
-    p = float(periods_per_year)
-    ppy = max(1.0, p) if math.isfinite(p) and p > 0.0 else 1.0
-    if ok == "num":
-        mult = 1.0 if isinstance(origin, (int, np.integer)) and not isinstance(origin, bool) and ev.is_integer() else ppy
-        return math.ceil((ev - ov) * mult)
-    if ok == "iso:Y":
-        return ev.year - ov.year
-    if ok == "iso:M":
-        return (ev.year - ov.year) * 12 + ev.month - ov.month
-    if ok in ("iso:D", "iso:W"):
-        return (ev - ov).days // (7 if ok == "iso:W" else 1)
-    return ev - ov if ok.startswith("period:") else (math.ceil((ev - ov) / _NS_PER_YEAR * ppy) if ok in ("ts:naive", "ts:tz") else None)
-
-
-def estimand_horizon(manifest: ManifestV2, origin: Any, *, periods_per_year: float = 1.0) -> int:
-    """Compute maximum positive integer horizon steps needed after `origin` to cover all manifest estimands."""
+def estimand_horizon(manifest: ManifestV2, origin: Any, *, periods_per_year: float = 1.0, min_horizon: int = 0) -> int:
+    """Compute maximum integer horizon steps needed after `origin` (at least `min_horizon`) to cover all estimands."""
     steps = [
         s for est in manifest.estimands
-        if est.period_end is not None and (s := period_step_delta(origin, est.period_end, periods_per_year=periods_per_year)) is not None
+        if (bnd := est.period_end if est.period_end is not None else est.period_start) is not None
+        and (s := period_step_delta(origin, bnd, periods_per_year=periods_per_year)) is not None
     ]
-    return max(0, max(steps, default=0))
+    return max(int(min_horizon), max(steps, default=0))
 
 
 def target_reducer(target: TargetSpec) -> str:
@@ -307,6 +290,48 @@ def _window_slice(sub, pks, lo_k, hi_k):
     return sub.loc[mask], None
 
 
+def _parse_est_bounds(est):
+    return (
+        _est_pkey(est.period_start) if est.period_start is not None else None,
+        _est_pkey(est.period_end) if est.period_end is not None else None,
+    )
+
+
+def validate_estimand_windows(manifest: ManifestV2, holdout_origin: Any) -> tuple[list[Violation], tuple[str, ...]]:
+    """Validate estimand windows against the post-holdout_origin Stage-2b grid; flag retrospective IDs non-blocking."""
+    if holdout_origin is None or not manifest.estimands:
+        return [], ()
+    try:
+        hk, hv = _est_pkey(holdout_origin)
+        stepped = step_period(holdout_origin, 1)
+    except SchemaError as exc:
+        return [_sf("stage2a:holdout_origin", f"invalid holdout_origin={holdout_origin!r}: {exc}")], ()
+    nxt, int_orig = (repr(stepped) if stepped is not None else f"> {holdout_origin!r}"), isinstance(stepped, int)
+    trial_eids = {t.estimand_id for t in manifest.trials}
+    viols, retro = [], []
+    for est in manifest.estimands:
+        try:
+            lo_k, hi_k = _parse_est_bounds(est)
+        except SchemaError as exc:
+            viols.append(_sf(f"estimand:{est.estimand_id}", str(exc)))
+            continue
+        if not (lo_k or hi_k):
+            continue
+        err = None
+        if (lo_k and lo_k[0] != hk) or (hi_k and hi_k[0] != hk):
+            err = "period kind mismatch"
+        elif hi_k and hi_k[1] <= hv:
+            retro.append(est.estimand_id)
+        elif int_orig and any(k and not float(k[1]).is_integer() for k in (lo_k, hi_k)):
+            err = "fractional period bound on integer grid"
+        elif lo_k and lo_k[1] <= hv:
+            note = "; move trial window to TrialSpec" if est.estimand_id in trial_eids else ""
+            err = f"period_start={est.period_start!r} <= origin{note}"
+        if err:
+            viols.append(_sf(f"estimand:{est.estimand_id}", f"{err} (holdout_origin={holdout_origin!r}; first valid: {nxt})"))
+    return viols, tuple(retro)
+
+
 def _slice_estimand_df(scen_df, est):
     if est.target_id not in scen_df.columns:
         return None, "missing_target_column"
@@ -320,8 +345,7 @@ def _slice_estimand_df(scen_df, est):
         return sub, None
     try:
         pks = [_est_pkey(v) for v in sub["period"].tolist()]
-        lo_k = _est_pkey(est.period_start) if est.period_start is not None else None
-        hi_k = _est_pkey(est.period_end) if est.period_end is not None else None
+        lo_k, hi_k = _parse_est_bounds(est)
     except SchemaError:
         return None, "invalid_period_bound"
     if len(kinds := {k for k, _ in pks}) > 1:
