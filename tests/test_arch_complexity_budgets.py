@@ -57,6 +57,12 @@ REQUIRED_ZONE_A_MODULES = frozenset({
     "v3/handoff.py",
 })
 
+# Frozen legacy v4 Zone-A modules that already meet NEW_FILE_CEILINGS (enforced strictly against
+# NEW_FILE_CEILINGS AND pinned per-file mod_ast ceilings, accounted under frozen_v4_aggregate_ast).
+FROZEN_V4_CLEAN_MODULES: dict[str, int] = {
+    "v3/handoff.py": 1256,
+}
+
 NEW_FILE_CEILINGS: dict[str, int] = {
     "mod_ast": 6500,
     "mod_branches": 350,
@@ -255,6 +261,13 @@ def test_zone_b_scientific_kernels_explicitly_exempt_from_zone_a_ratchet() -> No
     legacy = ratchet["zone_a_legacy_ratchet"]
     for rel in legacy:
         assert zone_of(rel) == "A", f"Non-Zone-A file {rel} must not appear in zone_a_legacy_ratchet"
+    assert set(FROZEN_V4_CLEAN_MODULES).isdisjoint(legacy)
+    assert dict(FROZEN_V4_CLEAN_MODULES) == dict(ratchet["frozen_v4_clean_modules"]), (
+        "Keep tests/architecture_ratchet.json['frozen_v4_clean_modules'] in sync with FROZEN_V4_CLEAN_MODULES"
+    )
+    for rel in FROZEN_V4_CLEAN_MODULES:
+        assert zone_of(rel) == "A", rel
+        assert (REPO_ROOT / rel).is_file(), f"Stale frozen_v4_clean_modules entry: {rel}"
     assert ZONE_B_SCIENTIFIC_ALLOWLIST.isdisjoint(CONTROL_HELPER_MODULES)
     assert sorted(ZONE_B_SCIENTIFIC_ALLOWLIST) == sorted(ratchet["zone_b_scientific_allowlist"]), (
         "Keep tests/architecture_ratchet.json['zone_b_scientific_allowlist'] in sync with ZONE_B_SCIENTIFIC_ALLOWLIST"
@@ -367,7 +380,13 @@ def test_zone_a_complexity_budgets_and_auto_tighten() -> None:
                     f"Remove from zone_a_legacy_ratchet in tests/architecture_ratchet.json"
                 )
         else:
-            active_v5_ast += actual["mod_ast"]
+            if rel in FROZEN_V4_CLEAN_MODULES:
+                frozen_v4_ast += actual["mod_ast"]
+                fv4_bud = int(FROZEN_V4_CLEAN_MODULES[rel])
+                if actual["mod_ast"] > fv4_bud:
+                    regressions.append(f"{rel} (frozen v4 clean module): mod_ast={actual['mod_ast']} > pinned {fv4_bud}")
+            else:
+                active_v5_ast += actual["mod_ast"]
             for metric, ceiling in NEW_FILE_CEILINGS.items():
                 if actual[metric] > ceiling:
                     regressions.append(
@@ -449,6 +468,32 @@ def test_ratchet_monotonicity_self_checks() -> None:
     bad_zb["ratchet_increase_approved"] = []
     bad_zb["zone_b_scientific_allowlist"].append("v3/lib/smuggled_sci.py")
     assert check_ratchet_monotonicity(curr, bad_zb), "Expected failure on unapproved zone_b_scientific_allowlist expansion"
+
+    bad_fv4 = copy.deepcopy(curr)
+    bad_fv4["ratchet_increase_approved"] = []
+    bad_fv4["frozen_v4_clean_modules"]["v3/v5_workflow.py"] = 5832
+    assert check_ratchet_monotonicity(curr, bad_fv4), "Expected failure on unapproved frozen_v4_clean_modules expansion"
+
+    bad_fv4_grow = copy.deepcopy(curr)
+    bad_fv4_grow["ratchet_increase_approved"] = []
+    bad_fv4_grow["frozen_v4_clean_modules"]["v3/handoff.py"] += 1
+    assert check_ratchet_monotonicity(curr, bad_fv4_grow), "Expected failure on unapproved frozen_v4_clean_modules AST growth"
+
+    # First-introduction anti-smuggling: absent key in predecessor rejects unapproved additions AND inflated ceilings
+    prev_no_fv4 = copy.deepcopy(curr)
+    prev_no_fv4.pop("frozen_v4_clean_modules", None)
+    assert check_ratchet_monotonicity(prev_no_fv4, bad_fv4), "Expected failure when predecessor lacks frozen_v4_clean_modules"
+    bad_fv4_init_inflate = copy.deepcopy(curr)
+    bad_fv4_init_inflate["frozen_v4_clean_modules"]["v3/handoff.py"] = 6500
+    assert check_ratchet_monotonicity(prev_no_fv4, bad_fv4_init_inflate), (
+        "Expected failure when initial frozen_v4_clean_modules ceiling exceeds approved 0->1256 bound"
+    )
+
+    # Bounded old->new aggregate transition approvals cannot be reused for larger bumps
+    bad_reuse = copy.deepcopy(curr)
+    bad_reuse["ratchet_increase_approved"] = ["zone_a_aggregate_ast:342364->343620"]
+    bad_reuse["zone_a_aggregate_ast"] = int(curr["zone_a_aggregate_ast"]) + 100
+    assert check_ratchet_monotonicity(curr, bad_reuse), "Expected failure when reusing bounded aggregate approval"
 
 
 def test_complexity_gate_self_checks_anti_gaming() -> None:

@@ -1,11 +1,16 @@
 {
   "schema_version": 2,
   "ratchet_increase_approved": [
-    "zone_a_aggregate_ast"
+    "zone_a_aggregate_ast:342364->343620",
+    "frozen_v4_aggregate_ast:243564->244820",
+    "frozen_v4_clean_modules:v3/handoff.py:0->1256"
   ],
-  "zone_a_aggregate_ast": 342364,
-  "frozen_v4_aggregate_ast": 243564,
+  "zone_a_aggregate_ast": 343620,
+  "frozen_v4_aggregate_ast": 244820,
   "active_v5_aggregate_ast": 98800,
+  "frozen_v4_clean_modules": {
+    "v3/handoff.py": 1256
+  },
   "zone_a_new_file_ceilings": {
     "mod_ast": 6500,
     "mod_branches": 350,

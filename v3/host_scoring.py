@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from v3.count_fit import gini_half, sparse_train_gate_wapes
 from v3.error_codes import FailureCode, PolicyThresholds, Violation, fail_v, fin_float, viol_to_dict
 from v3.eval_protocol import AgentModel
 from v3.host_cea import estimand_horizon, summarize_scenarios
@@ -50,16 +51,6 @@ __all__ = [
     "score_predictions",
     "summarize_scenarios",
 ]
-
-
-def _empirical_crps(samples, obs):
-    """Exact O(M log M) empirical CRPS centered to avoid catastrophic cancellation."""
-    m = samples.size
-    term1 = float(np.mean(np.abs(samples - obs)))
-    if m <= 1:
-        return term1
-    xs = np.sort(samples)
-    return max(0.0, term1 - float(np.dot(2.0 * np.arange(m, dtype=float) - float(m - 1), xs - xs[0])) / float(m * m))
 
 
 def _sv(subj, msg, obs=None, lim=None):
@@ -115,7 +106,7 @@ class SplitScoreReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize report into a JSON-safe plain dictionary."""
-        sc_nonfin = self.equal_group_scaled_crps is not None and not math.isfinite(float(self.equal_group_scaled_crps))
+        sc_nonfin = self.equal_group_scaled_crps is not None and not math.isfinite(self.equal_group_scaled_crps)
         return (
             {
                 f: fin_float(getattr(self, f))
@@ -153,34 +144,39 @@ def _empty_report(split, violations):
     return SplitScoreReport(split, 0, None, None, None, None, None, {}, tuple(violations))
 
 
+def _empty_df(df):
+    return not isinstance(df, pd.DataFrame) or df.empty
+
+
 def _validate_inputs(pred_df, obs_df, split, target_cols, period_col):
     for tag, df, msg in (("pred", pred_df, "empty predictions"), ("obs", obs_df, "empty observations")):
-        if not isinstance(df, pd.DataFrame) or df.empty:
+        if _empty_df(df):
             return [], [_sv(f"{split}:{tag}", msg)]
-    if not target_cols:
-        return [], [_sv(f"{split}:targets", "no target_cols")]
+    if not target_cols or len(set(target_cols)) != len(target_cols):
+        return [], [_sv(f"{split}:targets", "missing or duplicate target_cols")]
     if period_col not in pred_df.columns or period_col not in obs_df.columns:
         return [], [_sv(f"{split}:period", f"missing {period_col!r}")]
-    need_s = "stratum" in obs_df.columns and "stratum" not in pred_df.columns
-    viols = [_sv(f"{split}:stratum", "pred_df missing stratum")] if need_s else []
+    o_s, p_s = "stratum" in obs_df.columns, "stratum" in pred_df.columns
+    viols = [_sv(f"{split}:stratum", "pred_df missing stratum")] if o_s and not p_s else []
     for tag, df in (("pred_cols", pred_df), ("obs_cols", obs_df)):
         if miss := [c for c in target_cols if c not in df.columns]:
             viols.append(_sv(f"{split}:{tag}", f"missing {miss}"))
     if not viols:
         viols.extend(check_period_column(obs_df, period_col, f"{split}:obs_period"))
         viols.extend(check_period_column(pred_df, period_col, f"{split}:pred_period"))
-    if "scenario" in pred_df.columns and "scenario" not in obs_df.columns and int(pred_df["scenario"].nunique(dropna=False)) > 1:
+    if "scenario" in pred_df.columns and "scenario" not in obs_df.columns and pred_df["scenario"].nunique(dropna=False) > 1:
         viols.append(_sv(f"{split}:scenario", "multiple scenarios"))
-    keys = [period_col, "stratum"] if ("stratum" in pred_df.columns and "stratum" in obs_df.columns) else [period_col]
-    return keys, viols
+    return ([period_col, "stratum"] if o_s and p_s else [period_col]), viols
 
 
 def _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col):
     """If predictions are stratified but observations are aggregate, sum across strata per (draw, seed, period)."""
     if "stratum" not in pred_df.columns or "stratum" in obs_df.columns:
         return pred_df
-    grp_cols = [c for c in ("scenario", "draw_id", "seed", period_col) if c in pred_df.columns] or [period_col]
-    return pred_df.groupby(grp_cols, sort=False, as_index=False)[list(target_cols)].sum()
+    grp_cols = [c for c in ("scenario", "draw_id", "seed", period_col) if c in pred_df.columns]
+    tcols = list(target_cols)
+    num = {c: float for c in tcols if _bad_num_col(pred_df, c, "") is None}
+    return pred_df.astype(num).groupby(grp_cols, sort=False, as_index=False)[tcols].sum()
 
 
 def _origin_cutoff(obs_src, pcol, origin):
@@ -231,7 +227,7 @@ def _scan_origin_rows(df, pcol, col, cut_pk, inc, has_s):
             return None, [err]
         if yv is not None:
             by_sv.setdefault(sv if has_s else None, {}).setdefault(pk, []).append(yv)
-    return ({sv: float(sum(pmap[max(pmap)])) for sv, pmap in by_sv.items() if pmap} or None), []
+    return ({sv: sum(pmap[max(pmap)]) for sv, pmap in by_sv.items() if pmap} or None), []
 
 
 def _origin_anchors(origin_obs_df, obs_src, keys, col, origin=None):
@@ -241,7 +237,7 @@ def _origin_anchors(origin_obs_df, obs_src, keys, col, origin=None):
     if not isinstance(origin_obs_df, pd.DataFrame):
         return None, [_sv(subj, "origin_obs_df must be a DataFrame")]
     pcol, has_s = keys[0], len(keys) > 1
-    if origin_obs_df.empty or not {pcol, col, *(["stratum"] if has_s else [])}.issubset(origin_obs_df.columns):
+    if origin_obs_df.empty or not {*keys, col}.issubset(origin_obs_df.columns):
         return None, []
     if (err := _bad_num_col(origin_obs_df, col, subj)) is not None:
         return None, [err]
@@ -276,7 +272,7 @@ def _safe_ratio(num, den, *, inf_on_nonfin=False, n_rows=None):
         return float("inf") if (inf_on_nonfin and (n_rows is not None or (math.isfinite(den) and den > 0.0))) else None
     if den <= 0.0:
         return (0.0 if num == 0.0 else float("inf")) if (n_rows is not None and den == 0.0) else None
-    return float(num / den)
+    return num / den
 
 
 def _persistence_ratio(err_s, den_s):
@@ -316,9 +312,8 @@ def _obs_lookup(obs_df, keys, col, split):
 def _score_cell(samples, y):
     if not np.isfinite(samples).all():
         return None
-    pt = float(np.median(samples))
-    lo, hi = float(np.quantile(samples, 0.025)), float(np.quantile(samples, 0.975))
-    err, crps = abs(pt - y), _empirical_crps(samples, y)
+    lo, pt, hi = map(float, np.quantile(samples, (0.025, 0.5, 0.975)))
+    err, crps = abs(pt - y), max(0.0, float(np.mean(np.abs(samples - y))) - gini_half(samples))
     if not (math.isfinite(err) and math.isfinite(crps)):
         return None
     return err, (1.0 if lo <= y <= hi else 0.0), crps, pt, lo, hi
@@ -326,7 +321,7 @@ def _score_cell(samples, y):
 
 def _target_summary(n_r, abs_err, obs_abs, covs, crps_v, pers_rows, anc_spec=(None, False)):
     anchors, req_anc = anc_spec
-    pe, po, me = _persistence_totals(pers_rows, anchors, require_anchor=req_anc) if n_r >= 1 else (0.0, 0.0, 0.0)
+    pe, po, me = _persistence_totals(pers_rows, anchors, require_anchor=req_anc)
     m_crps = _opt_mean(crps_v)
     return {
         "n_rows": n_r, "wape": _safe_ratio(abs_err, obs_abs, inf_on_nonfin=True, n_rows=n_r),
@@ -353,7 +348,7 @@ def _filter_unseen_strata(obs_map, orig_spec, obs_df, keys, split):
     pcol = keys[0]
     if (
         split not in ("holdout", "rolling") or len(keys) < 2 or not obs_map
-        or not isinstance(orig_df, pd.DataFrame) or not {pcol, "stratum"}.issubset(orig_df.columns)
+        or not isinstance(orig_df, pd.DataFrame) or not {*keys}.issubset(orig_df.columns)
     ):
         return obs_map, []
     cut_pk, inc = _origin_cutoff(obs_df, pcol, origin)
@@ -363,7 +358,7 @@ def _filter_unseen_strata(obs_map, orig_spec, obs_df, keys, split):
         str(sv) for pv, sv in zip(orig_df[pcol], orig_df["stratum"])
         if not pd.isna(sv) and (pk := _safe_pkey(pv)) and pk[0] == cut_pk[0] and (pk <= cut_pk if inc else pk < cut_pk)
     }
-    kept = {k: y for k, y in obs_map.items() if k[1] is None or pd.isna(k[1]) or str(k[1]) in vis} if vis else {}
+    kept = {k: y for k, y in obs_map.items() if pd.isna(k[1]) or str(k[1]) in vis} if vis else {}
     return (kept, sorted({str(k[1]) for k in obs_map if k not in kept})) if kept else (obs_map, [])
 
 
@@ -373,9 +368,9 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
         return _empty_target_res(viols)
     has_s = len(keys) > 1
     obs_map, unseen_s = _filter_unseen_strata(obs_map, orig_spec, obs_df, keys, split)
-    matched, covs, crps_v, pers_rows, s_rows, fit_rows = set(), [], [], [], [], []
+    matched = set()
+    buckets = (covs, crps_v, pers_rows, s_rows, fit_rows) = ([], [], [], [], [])
     abs_err, obs_abs = 0.0, 0.0
-    buckets = (covs, crps_v, pers_rows, s_rows, fit_rows)
     for k, y in obs_map.items():
         if k not in pred_groups:
             continue
@@ -388,7 +383,7 @@ def _score_one_target(pred_groups, obs_df, keys, col, split, orig_spec=(None, No
         record_scored_cell(split, k, has_s, col, y, cell, buckets)
     viols.extend(_target_tail_viols(len(matched), len(obs_map), abs_err, obs_abs, split, col))
     origin_obs_df, origin = orig_spec
-    anc, anc_v = _origin_anchors(origin_obs_df, obs_df, keys, col, origin) if (origin_obs_df is not None and obs_map) else (None, [])
+    anc, anc_v = _origin_anchors(origin_obs_df, obs_df, keys, col, origin) if obs_map else (None, [])
     viols.extend(anc_v)
     req_anc = (origin_obs_df is not None) or (origin is not None)
     summary, pers_tot = _target_summary(len(matched), abs_err, obs_abs, covs, crps_v, pers_rows, (anc, req_anc))
@@ -401,7 +396,7 @@ def _rolling_wape_limit(policy, skill_pairs, persistence_wape, eff_wape, is_ind)
     if not is_ind:
         return policy.rolling_wape_max
     pers_vals = [fp for _, _, p in (skill_pairs or (("", eff_wape, persistence_wape),)) if (fp := fin_float(p)) is not None]
-    return max(policy.rolling_wape_max, max(pers_vals)) if pers_vals else policy.rolling_wape_max
+    return max((policy.rolling_wape_max, *pers_vals))
 
 
 def _gate_viols(split, pooled_wape, eq_wape, n_rows, policy, existing, **opts):
@@ -456,7 +451,7 @@ def _accum_persistence(p_acc, t_sum, pers_tot):
         return
     for i in range(3):
         p_acc[i] += pers_tot[i]
-    p_acc[3].append(float(pw))
+    p_acc[3].append(pw)
     if (pm := _safe_ratio(pers_tot[2], pers_tot[1], inf_on_nonfin=True)) is not None:
         p_acc[4].append(pm)
 
@@ -464,8 +459,7 @@ def _accum_persistence(p_acc, t_sum, pers_tot):
 def _diag_metrics(fit_rows):
     if not fit_rows:
         return None, None, None
-    oa = cw = bs = 0.0
-    cn = 0
+    oa = cw = bs = cn = 0.0
     for r in fit_rows:
         y, m = r["observed"], r["modeled"]
         oa += abs(y)
@@ -510,11 +504,10 @@ def _score_loop(pred_groups, obs_df, keys, target_cols, split, loop_ctx):
     for col in target_cols:
         t_sum, acc, tv = _score_one_target(pred_groups, obs_df, keys, col, split, eff_orig)
         t_sum["rel_ci_width"], t_sum["signed_bias"], t_sum["collapse_frac"] = _diag_metrics(acc[7])
-        if (tspec := t_meta.get(col)) is not None:
-            if tspec.unit is not None:
-                t_sum["unit"] = tspec.unit
-            if tspec.source_type is not None:
-                t_sum["source_type"] = tspec.source_type
+        if tspec := t_meta.get(col):
+            for attr in ("unit", "source_type"):
+                if (val := getattr(tspec, attr)) is not None:
+                    t_sum[attr] = val
         per_t[col], cov_by_col[col] = t_sum, acc[3]
         viols.extend(tv)
         de, do = merge_target_acc(acc, t_sum, dest)
@@ -523,11 +516,11 @@ def _score_loop(pred_groups, obs_df, keys, target_cols, split, loop_ctx):
     return per_t, cov_by_col, viols, tot_e, tot_o, p_acc, dest
 
 
-def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None)):
-    eff_orig = (None, None) if split == "train" else (orig_spec[0], orig_spec[1])
-    man = orig_spec[2] if len(orig_spec) > 2 else None
+def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, orig_spec=(None, None, None)):
+    origin_obs_df, origin, man = orig_spec
+    eff_orig = (None, None) if split == "train" else (origin_obs_df, origin)
     t_meta = {t.target_id: t for t in man.targets} if man is not None else {}
-    units_mixed = len({t.unit.strip() for c in target_cols if (t := t_meta.get(c)) is not None and t.unit and t.unit.strip()}) > 1
+    units_mixed = len({u for c in target_cols if (t := t_meta.get(c)) and t.unit and (u := t.unit.strip())}) > 1
     per_t, cov_by_col, viols, tot_e, tot_o, p_acc, dest = _score_loop(
         pred_groups, obs_df, keys, target_cols, split, (eff_orig, t_meta)
     )
@@ -541,7 +534,7 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
     head7 = (n_r, pooled_w, _opt_mean(wapes), _opt_mean(all_cov), crps_m, pers_m, per_t)
     tail14 = (
         _build_per_stratum(all_sr) if all_sr else {}, beats, pooled_p, eq_p, _opt_mean(sc_crps), tuple(all_fit),
-        n_periods, split in ("rolling", "holdout") and 0 < n_periods < int(policy.holdout_min_rows),
+        n_periods, split in ("rolling", "holdout") and 0 < n_periods < policy.holdout_min_rows,
         units_mixed, "mixed_target_units" if units_mixed else None,
         _build_by_source_type(target_cols, per_t, cov_by_col, t_meta), *_diag_metrics(all_fit),
     )
@@ -550,13 +543,12 @@ def _aggregate_targets(pred_groups, obs_df, keys, target_cols, split, policy, or
 
 def _check_pred_grid(pred_df, split, period_col):
     key_cols = [c for c in ("scenario", "draw_id", "seed", period_col, "stratum") if c in pred_df.columns]
-    if key_cols and pred_df.duplicated(subset=key_cols).any():
-        return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", f"duplicate prediction rows on {key_cols}")]
+    if pred_df.duplicated(subset=key_cols).any():
+        return [_sv(f"{split}:pred_grid", f"duplicate prediction rows on {key_cols}")]
     if "draw_id" in pred_df.columns:
         per_cell = [c for c in (period_col, "stratum") if c in pred_df.columns]
-        counts = pred_df.groupby(per_cell, sort=False).size()
-        if int(counts.nunique()) > 1:
-            return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, f"{split}:pred_grid", "inconsistent draw counts across cells")]
+        if pred_df.groupby(per_cell, sort=False).size().nunique() > 1:
+            return [_sv(f"{split}:pred_grid", "inconsistent draw counts across cells")]
     return []
 
 
@@ -585,9 +577,10 @@ def score_predictions(
     norm_pred = _collapse_unstratified_pred(pred_df, obs_df, target_cols, period_col)
     groups = {(k if isinstance(k, tuple) else (k,)): g for k, g in norm_pred.groupby(keys, sort=False)}
     head7, tail14, pairs, viols = _aggregate_targets(groups, obs_df, keys, target_cols, split, policy, (origin_obs_df, origin, manifest))
+    gw_p, gw_e = sparse_train_gate_wapes(split, groups, (obs_df, pred_df, keys, _obs_lookup), (head7, tail14), policy)
     viols.extend(
         _gate_viols(
-            split, head7[1], head7[2], head7[0], policy, viols,
+            split, gw_p, gw_e, head7[0], policy, viols,
             independent_oos=independent_oos, skill_pairs=pairs, coverage_95=head7[3], n_periods=tail14[6],
         )
     )
@@ -604,11 +597,11 @@ def check_training_ppc_replay(
     policy: PolicyThresholds,
 ) -> SplitScoreReport:
     """Replay posterior draws over the training window and score predictive fit."""
-    if not isinstance(draws, pd.DataFrame) or draws.empty:
-        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:draws", "empty draws")])
+    if _empty_df(draws):
+        return _empty_report("train", [_sv("train_ppc:draws", "empty draws")])
     t_cols = resolve_obs_target_cols(manifest, cfg.obs_df, cfg.target_cols, prefer_observable=True)
     if not t_cols:
-        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:targets", "no obs targets")])
+        return _empty_report("train", [_sv("train_ppc:targets", "no obs targets")])
     try:
         pred = model.forecast_batch(
             pick_evenly_spaced_draws(draws, cfg.max_draws), data, origin=cfg.origin, horizon=int(cfg.horizon),
@@ -617,13 +610,11 @@ def check_training_ppc_replay(
     except Exception as exc:
         code = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
         return _empty_report("train", [fail_v(code, "train_ppc:exec", f"training PPC replay failed: {exc}")])
-    if not isinstance(pred, pd.DataFrame) or pred.empty:
-        return _empty_report("train", [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "train_ppc:pred", "empty forecast")])
+    if _empty_df(pred):
+        return _empty_report("train", [_sv("train_ppc:pred", "empty forecast")])
     if "scenario" in pred.columns:
         pred = pred.loc[pred["scenario"] == cfg.baseline_scenario].copy()
     extra_cols = [t.target_id for t in manifest.targets if t.target_id in pred.columns and t.target_id not in t_cols]
     extra = check_finite_numeric_cols(pred, extra_cols, "train", nan_msg="NaN/Inf in predictions")
     rep = score_predictions(pred, cfg.obs_df, split="train", target_cols=t_cols, policy=policy, manifest=manifest)
-    if not extra:
-        return rep
-    return replace(rep, violations=rep.violations + tuple(extra))
+    return replace(rep, violations=rep.violations + tuple(extra)) if extra else rep
