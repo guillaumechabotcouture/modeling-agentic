@@ -123,7 +123,7 @@ def check_ratchet_monotonicity(prev: dict[str, Any], curr: dict[str, Any]) -> li
     violations: list[str] = []
 
     def _check_non_inc(key: str, old_v: int, new_v: int) -> None:
-        if new_v > old_v and key not in approved:
+        if new_v > old_v and key not in approved and f"{key}:{old_v}->{new_v}" not in approved:
             violations.append(f"{key} increased {old_v} -> {new_v} without '{key}' in ratchet_increase_approved")
 
     for agg_k in ("zone_a_aggregate_ast", "frozen_v4_aggregate_ast", "active_v5_aggregate_ast"):
@@ -180,6 +180,14 @@ def check_ratchet_monotonicity(prev: dict[str, Any], curr: dict[str, Any]) -> li
                 violations.append(
                     f"new Zone-B allowlist entry '{rel}' added without '{key}' in ratchet_increase_approved"
                 )
+
+    raw_prev_fv4 = prev.get("frozen_v4_clean_modules") or {}
+    raw_curr_fv4 = curr.get("frozen_v4_clean_modules") or {}
+    prev_fv4 = dict(raw_prev_fv4) if isinstance(raw_prev_fv4, dict) else {str(r): 0 for r in raw_prev_fv4}
+    curr_fv4 = dict(raw_curr_fv4) if isinstance(raw_curr_fv4, dict) else {str(r): 0 for r in raw_curr_fv4}
+    for rel, new_ast in sorted(curr_fv4.items()):
+        old_ast = int(prev_fv4.get(rel, 0))
+        _check_non_inc(f"frozen_v4_clean_modules:{rel}", old_ast, int(new_ast))
 
     prev_pb = prev.get("prompt_budgets") or {}
     curr_pb = curr.get("prompt_budgets") or {}

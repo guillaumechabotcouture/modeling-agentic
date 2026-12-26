@@ -960,8 +960,12 @@ def test_phase2_zone_a_complexity_py310_imports_and_zero_domain_literals() -> No
         "v3/host_confront.py": {
             "v3.error_codes", "v3.schema", "v3.host_data", "v3.host_cea", "v3.lib.v5_audit_helpers",
         },
+        "v3/count_fit.py": {
+            "v3.error_codes", "v3.host_data",
+        },
         "v3/host_scoring.py": {
-            "v3.error_codes", "v3.schema", "v3.host_data", "v3.eval_protocol", "v3.host_cea", "v3.lib.v5_audit_helpers",
+            "v3.count_fit", "v3.error_codes", "v3.schema", "v3.host_data",
+            "v3.eval_protocol", "v3.host_cea", "v3.lib.v5_audit_helpers",
         },
         "v3/host_cleanroom.py": {
             "v3.error_codes", "v3.schema", "v3.decide", "v3.host_data",
