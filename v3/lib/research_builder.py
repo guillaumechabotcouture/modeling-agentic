@@ -121,6 +121,10 @@ def check_v5_unsupported_flags(args: Any, ap: argparse.ArgumentParser) -> None:
         f"--{name.replace('_', '-')}"
         for name in ("stop_after", "resume_from", "pre_access_holdout_seal", "intervention_contract", "disable_holdout_seal")
         if getattr(args, name, None)
+    ] + [
+        f"--{name.replace('_', '-')}"
+        for name in ("local_data_dir", "local_data_exclude_regex")
+        if getattr(args, name, None) is not None
     ]
     if bad:
         ap.error(f"--pipeline v5 does not support legacy v4 flag(s): {', '.join(bad)}")
@@ -157,12 +161,13 @@ def resolve_v5_workflow_tuning(args: Any, spec: Any) -> dict[str, Any]:
         # Guard against v3/cli.py's v4 default (--max-cal-repairs=4) leaking silently into v5
         max_rep = 2 if raw_cal is None else int(raw_cal)
         default_cr = 1 if getattr(spec, "max_critic_repair_rounds", None) is None else spec.max_critic_repair_rounds
+    spec_cr_dl = getattr(spec, "critic_repair_deadline_s", None)
     return {
         "max_repair_rounds": max_rep,
         "max_critic_repair_rounds": int(_opt("v5_max_critic_repairs", default_cr)),
         "branch_deadline_s": _opt("v5_branch_deadline", getattr(spec, "branch_deadline_s", None)),
         "post_unlock_grace_s": _opt("v5_post_unlock_grace", getattr(spec, "post_unlock_grace_s", None)),
-        "critic_repair_deadline_s": _opt("v5_critic_repair_deadline", getattr(spec, "critic_repair_deadline_s", None)),
+        "critic_repair_deadline_s": _opt("v5_critic_repair_deadline", 2700.0 if spec_cr_dl is None else spec_cr_dl),
     }
 
 _FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.I)
@@ -704,18 +709,11 @@ def build_harness_addendum(
 def _accepts_cancel_event(fn: Callable[..., Any]) -> bool:
     """Inspect callable signature upfront (never retry after invocation)."""
     try:
-        sig = inspect.signature(fn)
+        params = inspect.signature(fn).parameters.values()
     except (TypeError, ValueError):
         return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == "cancel_event" and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
+    kw_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or (p.name == "cancel_event" and p.kind in kw_kinds) for p in params)
 
 
 def _call_base_builder(

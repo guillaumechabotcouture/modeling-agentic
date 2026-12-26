@@ -1492,16 +1492,17 @@ def test_p0c_lexicographic_rank_key_and_verified_fold_provenance(tmp_path: Path)
     )
     assert _compute_rank_key(r_tight) < _compute_rank_key(r_missing) < _compute_rank_key(r_loose)
     # Diagnostic error / missing file marks rhat_nonfinite=True (fails closed, never silently rank 0/1)
-    from v3.posterior_audit import artifact_convergence_stats
+    from v3.posterior_audit import audit_posterior_with_stats
 
-    miss_val, miss_nf = artifact_convergence_stats(
+    miss_val, miss_nf = audit_posterior_with_stats(
         tmp_path / "does_not_exist.npz",
         spec=HypothesisRef("H1", 1.0, "does_not_exist.npz", inference_kind="mcmc"),
         manifest=ManifestV2(
             SCHEMA_VERSION, (HypothesisRef("H1", 1.0, "does_not_exist.npz", inference_kind="mcmc"),), (),
             EngineSpec("deterministic_ode", "fixed_dt"), parameters=(ParameterSpec("a", "calibrated", 0.0, 1.0),),
         ),
-    )[:2]
+        policy=PolicyThresholds(),
+    )[1][:2]
     assert miss_val is None and miss_nf is True
 
     # 3. Duplicate fold posterior (copied full posterior) flagged unverified_duplicate_fold & fails if required

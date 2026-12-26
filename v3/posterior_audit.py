@@ -30,7 +30,6 @@ from v3.posterior_io import (
 from v3.schema import HypothesisRef, ManifestV2
 
 __all__ = [
-    "artifact_convergence_stats",
     "audit_posterior_artifact",
     "audit_posterior_with_stats",
     "bulk_ess",
@@ -413,13 +412,6 @@ def _pack_stats(rhats, esses, has_valid):
     rnf = any(not math.isfinite(v) for v in rhats)
     enf = not esses or any(not math.isfinite(v) for v in esses)
     return (None if rnf or not rhats else float(max(rhats))), rnf, (None if enf else float(min(esses))), enf
-
-
-def artifact_convergence_stats(
-    path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2
-) -> tuple[float | None, bool, float | None, bool]:
-    """Return JSON-safe (max_rhat, rhat_nonfinite, min_ess, ess_nonfinite) for an .nc or .npz artifact."""
-    return audit_posterior_with_stats(path, spec=spec, manifest=manifest, policy=PolicyThresholds())[1]
 
 
 def audit_posterior_with_stats(

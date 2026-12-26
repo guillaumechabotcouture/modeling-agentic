@@ -485,13 +485,24 @@ def run_stage1_and_seal(instruction, app_dir, state_dir, vault_dir, *, acquire_f
     return spec_path
 
 
+def provider_subprocess_env(extra_env=None):
+    """Attach active-v5 provider subprocess defaults (no background tasks, REPO_ROOT on PYTHONPATH)."""
+    env = dict(extra_env or {})
+    root = str(Path(__file__).resolve().parents[1])
+    cur = env.get("PYTHONPATH", os.environ.get("PYTHONPATH", ""))
+    env["PYTHONPATH"] = os.pathsep.join([root, *(p for p in str(cur or "").split(os.pathsep) if p and p != root)])
+    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
+    return env
+
+
 def _run_stage1_provider_cli(provider, prompt, *, model, cwd, cfg_dir, log_path, opts):
     if provider not in _CLI_PROVIDERS:
         raise ValueError(f"Unsupported provider: {provider!r}")
     mod_name, fn_name, cfg_k, extra_ks = _CLI_PROVIDERS[provider]
     fn = getattr(__import__(mod_name, fromlist=[fn_name]), fn_name)
     kw = {
-        cfg_k: cfg_dir, **{k: opts.get(k) for k in ("idle_timeout_s", "extra_env", *extra_ks)},
+        cfg_k: cfg_dir, "extra_env": provider_subprocess_env(opts.get("extra_env")),
+        **{k: opts.get(k) for k in ("idle_timeout_s", *extra_ks)},
         **({"timeout_s": opts["timeout_s"]} if opts.get("timeout_s") is not None else {}),
     }
     return fn(prompt, model=model, cwd=cwd, log_path=log_path, read_only=bool(opts.get("read_only")), **kw)
