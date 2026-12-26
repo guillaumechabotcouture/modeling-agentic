@@ -15,7 +15,7 @@ from v3.lib.v5_audit_helpers import filter_scenarios_after_origin, is_valid_evid
 from v3.schema import ManifestV2, SchemaError, TrialSpec
 
 __all__ = [
-    "derive_cea_caps", "evaluate_trial_confrontation", "run_holdout_m3b",
+    "derive_cea_caps", "effective_trials", "evaluate_trial_confrontation", "run_holdout_m3b",
     "run_stage2a_preview_cea", "sweep_fixed_assumptions",
 ]
 
@@ -158,7 +158,7 @@ def _eval_one_trial(tr, scen_df, est_map, t_map, baseline, trial_rows, is_holdou
     return rec, _compare_trial(tr, rec, arr)
 
 
-def _tc_rep(recs, skipped=False):
+def _tc_rep(recs, skipped=False, ignored_ho=()):
     st = [r["status"] for r in recs]
     return {
         "n_trials": len(recs), "n_consistent": st.count("consistent"), "n_contradicted": st.count("contradicted"),
@@ -166,7 +166,25 @@ def _tc_rep(recs, skipped=False):
         "sign_inverted_claims": sorted({c for r in recs if r["sign_inverted"] for c in r["affected_claims"]}),
         "sign_inverted_any": any(r["sign_inverted"] for r in recs), "trials": recs,
         **({"skipped": True} if skipped else {}),
+        **({"ignored_builder_heldout_trials": list(ignored_ho)} if ignored_ho else {}),
     }
+
+
+def effective_trials(
+    trial_specs: Sequence[TrialSpec], manifest_trials: Sequence[TrialSpec]
+) -> tuple[tuple[TrialSpec, ...], tuple[str, ...]]:
+    """Resolve authoritative trials; host held-out specs exclusively govern sealed trials."""
+    host = {t.trial_id: t for t in trial_specs}
+    host_has_ho = any(t.is_heldout for t in host.values())
+    kept, ignored_ho = list(host.values()), []
+    for t in manifest_trials:
+        if t.trial_id in host:
+            continue
+        if host_has_ho and t.is_heldout:
+            ignored_ho.append(t.trial_id)
+            continue
+        kept.append(t)
+    return tuple(kept), tuple(ignored_ho)
 
 
 def evaluate_trial_confrontation(
@@ -181,9 +199,9 @@ def evaluate_trial_confrontation(
 ) -> tuple[dict[str, Any], list[Violation]]:
     """Confront modeled estimand posteriors against published and sealed external trial benchmarks."""
     host = {t.trial_id: t for t in trial_specs}
-    merged = [*host.values(), *(t for t in manifest.trials if t.trial_id not in host)]
+    merged, ignored_ho = effective_trials(trial_specs, manifest.trials)
     if not merged:
-        return _tc_rep([]), []
+        return _tc_rep([], ignored_ho=ignored_ho), []
     viols = [_sf(f"trial:{t.trial_id}", f"manifest.trials cannot redefine host trial {t.trial_id!r}")
              for t in manifest.trials if t.trial_id in host and t != host[t.trial_id]]
     if origin is not None and isinstance(scen_df, pd.DataFrame) and not scen_df.empty:
@@ -195,7 +213,7 @@ def evaluate_trial_confrontation(
         rec, tv = _eval_one_trial(tr, scen_df, est_map, t_map, baseline_scenario, trial_rows, is_holdout)
         recs.append(rec)
         viols.extend(tv)
-    return _tc_rep(recs), viols
+    return _tc_rep(recs, ignored_ho=ignored_ho), viols
 
 
 def _sum_cfg(df, manifest, cfg, scens):
@@ -424,7 +442,8 @@ def _run_trial_m3b(ctx, scen_df, trial_bundle, cea, sv):
     c, (rows, t_err, t_ok) = ctx.cfg, trial_bundle
     if t_err:
         return [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "sealed_holdout:trials", t_err)]
-    has_ho, tv = any(t.is_heldout for t in (*c.trial_specs, *ctx.manifest.trials)), []
+    eff_t, _ = effective_trials(c.trial_specs, ctx.manifest.trials)
+    has_ho, tv = any(t.is_heldout for t in eff_t), []
     if (c.heldout_trial_csv is not None or has_ho) and not t_ok:
         code = FailureCode.INCOMPLETE_PRE_UNLOCK_SEAL if has_ho else FailureCode.SCHEMA_VALIDATION_ERROR
         tv.append(fail_v(code, "sealed_holdout:trials", "missing heldout_trial_csv"))

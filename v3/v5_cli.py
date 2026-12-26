@@ -124,7 +124,12 @@ def _make_ro_runner(args, instruction, state_dir, log_dir):
         is_aux = key not in ("critic", "critic_closure")
         sub = f"{key}_{slug}" if is_aux else key
         tmp_dir = tmp_root / sub
-        lpath = (advisory_log_root(log_dir, state_dir, work_dir) if is_aux else log_dir) / f"v5_{key}_{slug}.jsonl"
+        lbase = advisory_log_root(log_dir, state_dir, work_dir) if is_aux else log_dir
+        lpath = lbase / f"v5_{key}_{slug}.jsonl"
+        retry_i = 1
+        while lpath.exists():
+            lpath = lbase / f"v5_{key}_{slug}_r{retry_i}.jsonl"
+            retry_i += 1
         for d in (tmp_dir, lpath.parent):
             d.mkdir(parents=True, exist_ok=True)
         c_opts = {
@@ -135,7 +140,7 @@ def _make_ro_runner(args, instruction, state_dir, log_dir):
         }
         return _run_cancellable_builder(
             (args.critic, args.critic_model), f"{instruction}\n\n{prompt}", work_dir,
-            (sessions_root / sub, lpath), c_opts, cancel_event, (role, SchemaError),
+            (sessions_root / sub, lpath), c_opts, cancel_event, (role, RuntimeError),
         )
 
     return _ro
@@ -245,7 +250,15 @@ def make_cli_agents(
         builder_fn = wrap_builder_fn(raw_b, harness=harness, parallel_branches=par_n)
 
     def _ro_cb(key, role, parse_fn):
-        return lambda prompt, work_dir, digest: parse_fn(str(ro_fn(key, digest, prompt, work_dir, role).get("final_text", "")))
+        def _cb(prompt, work_dir, digest):
+            txt = str(ro_fn(key, digest, prompt, work_dir, role).get("final_text", ""))
+            try:
+                return parse_fn(txt)
+            except SchemaError as exc:
+                exc.raw_response = txt
+                raise
+
+        return _cb
 
     def publisher_fn(prompt, work_dir):
         return _run_cancellable_builder(

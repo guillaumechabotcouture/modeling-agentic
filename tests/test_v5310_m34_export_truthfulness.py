@@ -338,18 +338,19 @@ def test_m34b_scientific_prompt_contract_and_size_budget() -> None:
     # 1. Like-for-like policy comparators
     assert "inherit comparator background" in build_p
     assert "observed series is not a policy comparator" in build_p
-    # 2. Verbatim commissioned estimands & dual absolute/relative contrasts
-    assert "verbatim task output names" in build_p
+    # 2. Stable snake_case commissioned estimands & dual absolute/relative contrasts
+    assert "snake_case IDs for task outputs" in build_p
     assert "`difference` and `relative_reduction`" in build_p
     # 3. Full remaining discounted lifetime outcome accrual
     assert "remaining discounted lifetime loss" in build_p
     # 4. Descriptive manifest parameter names + prior grounding + deterministic (draw_id, seed) RNG hygiene
     assert "descriptive names; ground priors in" in build_p
     assert "`(draw_id, seed)`, never raw float bits" in build_p
-    # Preserve existing critic & closure guardrails
+    # Preserve existing critic & closure guardrails (including explicit affected_claims in closure)
     critic_p = " ".join(v5_templates.V5_CROSS_FAMILY_CRITIC_PROMPT.split())
     closure_p = " ".join(v5_templates.V5_CRITIC_CLOSURE_PROMPT.split())
     assert "invalidates direction, ranking, or policy" in critic_p
     assert "Return `[]` if none." in critic_p
+    assert "affected_claims" in closure_p
     assert "citing concrete repaired evidence" in closure_p
     assert "sensitivity runs never resolve" in closure_p
