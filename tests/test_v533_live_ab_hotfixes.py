@@ -39,7 +39,7 @@ from v3.host_cleanroom import audit_all_posteriors
 from v3.host_scoring import score_predictions
 from v3.lib.sprint_coordinator import _extract_receipt_summary
 from v3.lib.sprint_evaluator import build_evaluator_packet, deterministic_sprint_decision
-from v3.posterior_audit import artifact_convergence_stats
+from v3.posterior_audit import audit_posterior_with_stats
 from v3.schema import EngineSpec, HypothesisRef, ManifestV2, ParameterSpec, SCHEMA_VERSION, TargetSpec
 
 
@@ -96,7 +96,9 @@ def test_v533_posterior_min_ess_and_ess_passed_flow_mcmc_and_weighted(tmp_path: 
         targets=(TargetSpec("y", "observable"),),
         parameters=(ParameterSpec("theta", "calibrated", 0.0, 5.0),),
     )
-    rhat, r_nf, ess, e_nf = artifact_convergence_stats(p_ok, spec=man_ok.active_hypotheses[0], manifest=man_ok)
+    _, (rhat, r_nf, ess, e_nf) = audit_posterior_with_stats(
+        p_ok, spec=man_ok.active_hypotheses[0], manifest=man_ok, policy=PolicyThresholds()
+    )
     assert not r_nf and rhat is not None and rhat <= 1.05
     assert not e_nf and ess is not None and ess >= 300.0
 
@@ -173,7 +175,9 @@ def test_v533_posterior_min_ess_and_ess_passed_flow_mcmc_and_weighted(tmp_path: 
         targets=(TargetSpec("y", "observable"),),
         parameters=(ParameterSpec("theta", "calibrated", 0.0, 5.0),),
     )
-    _, _, kish_ess, kish_nf = artifact_convergence_stats(p_smc, spec=man_smc.active_hypotheses[0], manifest=man_smc)
+    _, (_, _, kish_ess, kish_nf) = audit_posterior_with_stats(
+        p_smc, spec=man_smc.active_hypotheses[0], manifest=man_smc, policy=PolicyThresholds()
+    )
     assert not kish_nf and kish_ess == pytest.approx(float(n_p), rel=1e-6)
 
     # 4. Zero ESS truthiness check: min_ess=0.0 is NOT coerced to None
