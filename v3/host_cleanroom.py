@@ -1,0 +1,915 @@
+"""Layer-2 cleanroom subprocess proxy, bundle digest, atomic I/O, and posterior draw staging.
+
+Defense-in-depth cleanroom isolation: primary holdout isolation is physical (vault data never
+enters the visible workspace or cleanroom filesystem); a closure-bound CPython audit hook,
+`O_NOFOLLOW` IPC reads, read-only model staging, and sanitized env vars add runtime tripwires.
+Imports only Layer-0/1 modules plus stdlib/numpy/pandas. Zero domain literals.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import pickle
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+
+from v3.decide import decision_from_dict, decision_to_dict
+from v3.error_codes import CheckState, FailureCode, PolicyThresholds, Violation, viol_from_dict, viol_to_dict
+from v3.eval_protocol import ProbeOverrides
+from v3.host_data import HostData
+from v3.lib.v5_audit_helpers import is_host_authored_reproduce_py, parse_cleanroom_response_json
+from v3.posterior_audit import audit_posterior_artifact, audit_posterior_with_stats
+from v3.posterior_io import load_netcdf_bundle, load_npz_bundle
+from v3.schema import HypothesisRef, ManifestV2, SchemaError
+
+__all__ = [
+    "CleanroomError",
+    "CleanroomForecastProxy",
+    "CleanroomPermissionError",
+    "audit_all_posteriors",
+    "compute_bundle_digest",
+    "decision_from_dict",
+    "decision_to_dict",
+    "load_ensemble_draws",
+    "load_hyp_posterior_cols",
+    "read_text_nofollow",
+    "viol_from_dict",
+    "viol_to_dict",
+    "write_json_atomic",
+    "write_text_atomic",
+]
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_SITECUSTOMIZE_SRC = """\
+import json
+import os
+import sys
+import threading
+
+def _install_cleanroom_guard():
+    cfg_path = os.environ.get("DMB_CLEANROOM_CONFIG")
+    if not cfg_path:
+        return
+    with open(cfg_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    forb = tuple(cfg.get("forbidden_roots", ()))
+    ro_roots = tuple(cfg.get("readonly_roots", ()))
+    block_net = bool(cfg.get("block_network", True))
+    block_sub = bool(cfg.get("block_subprocess", True))
+    local = threading.local()
+
+    # Bind stdlib callables in closure so monkeypatching os.path cannot defeat checks.
+    _abspath = os.path.abspath
+    _realpath = os.path.realpath
+    _fspath = os.fspath
+    _fsdecode = os.fsdecode
+    _sep = os.sep
+
+    net_events = frozenset({
+        "socket.connect", "socket.getaddrinfo", "socket.gethostbyname",
+        "socket.sendto", "socket.sendmsg", "socket.bind",
+        "http.client.connect", "http.client.send", "urllib.Request",
+    })
+    sub_events = frozenset({
+        "subprocess.Popen", "os.system", "os.posix_spawn", "os.exec",
+        "os.fork", "os.forkpty", "pty.spawn",
+    })
+    read_path_events = frozenset({
+        "os.listdir", "os.scandir", "os.stat", "os.lstat",
+        "os.chdir", "glob.glob", "glob.glob/2",
+    })
+    write_path_events = frozenset({
+        "os.remove", "os.unlink", "os.rmdir", "os.mkdir", "os.makedirs",
+        "os.rename", "os.replace", "os.truncate", "os.chmod", "os.symlink",
+        "os.link", "shutil.rmtree", "shutil.move", "shutil.copyfile",
+        "shutil.copytree",
+    })
+    w_flags = (
+        getattr(os, "O_WRONLY", 0)
+        | getattr(os, "O_RDWR", 0)
+        | getattr(os, "O_CREAT", 0)
+        | getattr(os, "O_TRUNC", 0)
+        | getattr(os, "O_APPEND", 0)
+    )
+
+    def _coerce_raw(raw):
+        if raw is None or isinstance(raw, int):
+            return None
+        if type(raw) is str:
+            return raw if raw else None
+        if type(raw) is bytes:
+            return raw if raw else None
+        try:
+            conv = _fspath(raw)
+        except TypeError:
+            return None
+        if isinstance(conv, str):
+            return str(conv) if conv else None
+        if isinstance(conv, bytes):
+            return bytes(conv) if conv else None
+        return None
+
+    def _norm_checked(raw_prim):
+        if raw_prim is None:
+            return None
+        text = _fsdecode(raw_prim)
+        if not text:
+            return None
+        local.busy = True
+        try:
+            return (_abspath(text), _realpath(text))
+        finally:
+            local.busy = False
+
+    def _hit(pair, roots):
+        if pair is None or not roots:
+            return False
+        for cand in pair:
+            for root in roots:
+                if cand == root or cand.startswith(root + _sep):
+                    return True
+        return False
+
+    def _is_write_open(args):
+        mode = args[1] if len(args) > 1 else None
+        if isinstance(mode, str) and any(ch in mode for ch in ("w", "a", "x", "+")):
+            return True
+        flags = args[2] if len(args) > 2 else 0
+        return isinstance(flags, int) and bool(flags & w_flags)
+
+    def _audit_hook(event, args):
+        if getattr(local, "busy", False):
+            return
+        if block_net and event in net_events:
+            raise PermissionError(f"cleanroom_blocked:{event}:network_disabled")
+        if block_sub and event in sub_events:
+            raise PermissionError(f"cleanroom_blocked:{event}:subprocess_disabled")
+        if event == "open" and args:
+            raw0 = _coerce_raw(args[0])
+            pair = _norm_checked(raw0)
+            if _hit(pair, forb):
+                raise PermissionError("cleanroom_blocked:open:forbidden_root")
+            if _is_write_open(args) and _hit(pair, ro_roots):
+                raise PermissionError("cleanroom_blocked:open:readonly_root")
+        elif event in read_path_events and args:
+            raw0 = _coerce_raw(args[0])
+            if _hit(_norm_checked(raw0), forb):
+                raise PermissionError(f"cleanroom_blocked:{event}:forbidden_root")
+        elif event in write_path_events and args:
+            coerced = [_coerce_raw(raw) for raw in args[:2]]
+            for raw_p in coerced:
+                pair = _norm_checked(raw_p)
+                if _hit(pair, forb):
+                    raise PermissionError(f"cleanroom_blocked:{event}:forbidden_root")
+                if _hit(pair, ro_roots):
+                    raise PermissionError(f"cleanroom_blocked:{event}:readonly_root")
+
+    sys._dmb_cleanroom_active = True
+    sys.addaudithook(_audit_hook)
+
+_install_cleanroom_guard()
+del _install_cleanroom_guard
+"""
+
+_WORKER_SRC = """\
+import importlib
+import json
+import pickle
+import sys
+from pathlib import Path
+
+from v3.eval_protocol import ProbeOverrides
+from v3.schema import SchemaError
+
+
+def _write_json(path, payload):
+    Path(path).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _col_spec(pd, series):
+    if isinstance(series.dtype, pd.PeriodDtype):
+        freq = pd.PeriodIndex(series).freqstr
+        return {"kind": "period", "freq": freq}, [None if pd.isna(v) else int(v.ordinal) for v in series]
+    if pd.api.types.is_datetime64_any_dtype(series.dtype):
+        tz = str(series.dt.tz) if getattr(series.dt, "tz", None) is not None else None
+        return {"kind": "datetime", "tz": tz}, [None if pd.isna(v) else int(v.value) for v in series]
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return {"kind": "bool"}, [None if pd.isna(v) else bool(v) for v in series]
+    if pd.api.types.is_integer_dtype(series.dtype):
+        nullable = bool(isinstance(series.dtype, pd.api.extensions.ExtensionDtype))
+        return {"kind": "int", "nullable": nullable}, [None if pd.isna(v) else int(v) for v in series]
+    if pd.api.types.is_float_dtype(series.dtype):
+        return {"kind": "float"}, [None if pd.isna(v) else repr(float(v)) for v in series]
+    return {"kind": "str"}, [None if pd.isna(v) else str(v) for v in series]
+
+
+def _save_frame(pd, df, ipc_dir):
+    cols = [str(c) for c in df.columns]
+    if len(set(cols)) != len(cols):
+        raise SchemaError("forecast_batch returned duplicate column names")
+    specs = {}
+    data = {}
+    for col in df.columns:
+        spec, vals = _col_spec(pd, df[col])
+        specs[str(col)] = spec
+        data[str(col)] = vals
+    _write_json(ipc_dir / "result_frame.json", {"columns": cols, "rows": int(len(df)), "specs": specs, "data": data})
+
+
+def main():
+    mode = sys.argv[1]
+    ipc_dir = Path(sys.argv[2])
+    resp_path = ipc_dir / "response.json"
+    try:
+        if not getattr(sys, "_dmb_cleanroom_active", False):
+            raise RuntimeError("cleanroom audit guard not active")
+        mod = importlib.import_module("model.interface")
+        fb = getattr(mod, "forecast_batch", None)
+        f1 = getattr(mod, "forecast", None)
+        if not callable(fb) and not callable(f1):
+            raise SchemaError("model/interface.py must define callable forecast_batch or forecast")
+        if mode == "smoke":
+            _write_json(resp_path, {"ok": True, "has_forecast_batch": callable(fb), "has_forecast": callable(f1)})
+            return 0
+        import pandas as pd
+
+        with open(ipc_dir / "request.pkl", "rb") as fh:
+            req = pickle.load(fh)
+        ovr_raw = req["overrides"]
+        ovr = ProbeOverrides(**ovr_raw) if isinstance(ovr_raw, dict) else ovr_raw
+        if callable(fb):
+            runner = fb
+        else:
+            from v3.eval_protocol import make_batch_adapter
+
+            runner = make_batch_adapter(f1).forecast_batch
+        res = runner(
+            req["draws"],
+            req["data"],
+            origin=req["origin"],
+            horizon=req["horizon"],
+            scenarios=req["scenarios"],
+            seeds=req["seeds"],
+            overrides=ovr,
+        )
+        if not isinstance(res, pd.DataFrame):
+            raise SchemaError(f"forecast_batch must return DataFrame, got {type(res).__name__}")
+        _save_frame(pd, res, ipc_dir)
+        _write_json(resp_path, {"ok": True, "rows": int(len(res))})
+        return 0
+    except Exception as exc:
+        msg = str(exc)
+        if isinstance(exc, PermissionError) or "cleanroom_blocked:" in msg:
+            code, etype = "HOLDOUT_EXPOSURE_BREACH", "PermissionError"
+        elif isinstance(exc, SchemaError):
+            code, etype = "SCHEMA_VALIDATION_ERROR", type(exc).__name__
+        else:
+            code, etype = "CLEANROOM_REPLAY_MISMATCH", type(exc).__name__
+        _write_json(resp_path, {"ok": False, "error_type": etype, "failure_code": code, "message": msg})
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+class CleanroomError(RuntimeError):
+    """Typed cleanroom execution failure mapped to a closed FailureCode."""
+
+    def __init__(self, failure_code: FailureCode, detail: str, *, stderr: str = "") -> None:
+        super().__init__(detail)
+        self.failure_code = failure_code
+        self.detail = detail
+        self.stderr = stderr
+
+
+class CleanroomPermissionError(PermissionError, CleanroomError):
+    """Raised when the cleanroom audit hook hard-blocks forbidden file or socket access."""
+
+    def __init__(self, failure_code: FailureCode, detail: str, *, stderr: str = "") -> None:
+        PermissionError.__init__(self, detail)
+        self.failure_code = failure_code
+        self.detail = detail
+        self.stderr = stderr
+
+
+# ---------------------------------------------------------------------------
+# Atomic & Symlink-Safe I/O, Bundle Digest, Posterior Audit & Draw Extraction
+# ---------------------------------------------------------------------------
+
+
+def read_text_nofollow(path: Path) -> str:
+    """Read a regular UTF-8 file without following symlinks (O_NOFOLLOW + S_ISREG)."""
+    if path.is_symlink():
+        raise CleanroomError(FailureCode.HOLDOUT_EXPOSURE_BREACH, f"Refusing symlink IPC file: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise CleanroomError(FailureCode.HOLDOUT_EXPOSURE_BREACH, f"Refusing unreadable/symlink file {path.name}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CleanroomError(FailureCode.HOLDOUT_EXPOSURE_BREACH, f"Refusing non-regular file: {path.name}")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_json_atomic(path: Path, payload: Any) -> None:
+    """Atomically write sorted pretty JSON."""
+    write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def _safe_inside(app_root, raw_path, label):
+    p = Path(raw_path)
+    cand = p if p.is_absolute() else (app_root / p)
+    if cand.is_symlink() and not cand.resolve().is_relative_to(app_root):
+        raise SchemaError(f"{label} symlink escapes app_dir: {cand}")
+    resolved = cand.resolve()
+    if not resolved.is_relative_to(app_root):
+        raise SchemaError(f"{label} escapes app_dir: {raw_path}")
+    return resolved
+
+
+def _collect_model_files(app_root):
+    """Collect EVERY non-bytecode regular file under model/ (identical inventory for digest & staging)."""
+    model_dir = app_root / "model"
+    if not model_dir.exists() or not model_dir.is_dir():
+        return []
+    if model_dir.is_symlink() and not model_dir.resolve().is_relative_to(app_root):
+        raise SchemaError(f"model directory symlink escapes app_dir: {model_dir}")
+    files = []
+    for root, dirs, names in os.walk(model_dir, followlinks=False):
+        root_p = Path(root)
+        dirs[:] = [d for d in sorted(dirs) if d != "__pycache__" and not (root_p == model_dir and d == "_dmb_repro")]
+        for name in sorted(names):
+            if name.endswith((".pyc", ".pyo")):
+                continue
+            fp = _safe_inside(app_root, root_p / name, f"model_file({name})")
+            if fp.is_file() and not is_host_authored_reproduce_py(fp, model_dir):
+                files.append(fp)
+    return files
+
+
+def _collect_active_posterior_files(app_root, manifest):
+    found = {}
+    for hyp in manifest.active_hypotheses:
+        pairs = [(f"posterior_path({hyp.id})", hyp.posterior_path)] + [
+            (f"fold_posterior({hyp.id}:{fn})", fp) for fn, fp in sorted(hyp.fold_posteriors.items())
+        ]
+        for lbl, rel_p in pairs:
+            p = _safe_inside(app_root, rel_p, lbl)
+            if not p.is_file():
+                raise SchemaError(f"Active {lbl} not found: {rel_p}")
+            found[p.relative_to(app_root).as_posix()] = p
+    return found
+
+
+def compute_bundle_digest(app_dir: str | Path) -> str:
+    """Compute deterministic SHA-256 over all staged model/** files, output/manifest.yaml, and active posteriors."""
+    app_root = Path(app_dir).resolve()
+    manifest_path = app_root / "output" / "manifest.yaml"
+    manifest = ManifestV2.from_yaml_file(manifest_path)
+    targets = {"output/manifest.yaml": manifest_path.resolve()}
+    for m_file in _collect_model_files(app_root):
+        targets[m_file.relative_to(app_root).as_posix()] = m_file
+    targets.update(_collect_active_posterior_files(app_root, manifest))
+    hasher = hashlib.sha256()
+    for rel_key in sorted(targets):
+        data = targets[rel_key].read_bytes()
+        hasher.update(rel_key.encode("utf-8") + b"\x00" + str(len(data)).encode("ascii") + b"\x00" + data + b"\x00")
+    return f"sha256:{hasher.hexdigest()}"
+
+
+_ESS_FAIL_CODES = frozenset({
+    FailureCode.POSTERIOR_ESS_FAIL, FailureCode.UNVERIFIED_REQUIRED_INVARIANT,
+    FailureCode.PARAMETER_ORDER_OR_BOUND_FAIL, FailureCode.SCHEMA_VALIDATION_ERROR, FailureCode.FROZEN_INTEGRITY_VIOLATION,
+})
+
+
+def _audit_one_hyp(app_root, hyp, manifest, policy, is_deep):
+    try:
+        p_main = _safe_inside(app_root, hyp.posterior_path, f"posterior_path({hyp.id})")
+        h_viols, stats = audit_posterior_with_stats(p_main, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
+    except SchemaError as exc:
+        h_viols = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, hyp.id, detail=str(exc))]
+        stats = (None, True, None, True)
+    folds = {}
+    for f_name, f_path in sorted(hyp.fold_posteriors.items()):
+        try:
+            p_f = _safe_inside(app_root, f_path, f"fold_posterior({hyp.id}:{f_name})")
+            f_v = audit_posterior_artifact(p_f, spec=hyp, manifest=manifest, policy=policy, is_deep=is_deep)
+        except SchemaError as exc:
+            f_v = [Violation(FailureCode.FROZEN_INTEGRITY_VIOLATION, CheckState.FAIL, f"{hyp.id}:{f_name}", detail=str(exc))]
+        folds[f_name] = len(f_v)
+        h_viols.extend(f_v)
+    return h_viols, folds, stats
+
+
+def audit_all_posteriors(
+    app_root: Path, manifest: ManifestV2, policy: PolicyThresholds, is_deep: bool,
+) -> tuple[list[Violation], dict[str, Any]]:
+    """Audit every active posterior_path and fold_posteriors entry in manifest."""
+    viols, hyp_s, rhats, esses, rnf, enf = [], {}, [], [], False, False
+    for hyp in manifest.active_hypotheses:
+        hv, folds, (hr, h_rnf, he, h_enf) = _audit_one_hyp(app_root, hyp, manifest, policy, is_deep)
+        rnf, enf = rnf or h_rnf, enf or h_enf
+        rhats.extend([hr] if hr is not None else [])
+        esses.extend([he] if he is not None else [])
+        hyp_s[hyp.id] = {
+            "passed": not hv, "n_violations": len(hv), "folds": folds,
+            "max_rhat": hr, "rhat_nonfinite": h_rnf, "min_ess": he, "ess_nonfinite": h_enf,
+        }
+        viols.extend(hv)
+    top_e = None if (enf or not esses) else min(esses)
+    ess_ok = bool(hyp_s) and not enf and top_e is not None and top_e > 0.0 and not any(v.code in _ESS_FAIL_CODES for v in viols)
+    return viols, {
+        "all_passed": not viols, "max_rhat": (None if (rnf or not rhats) else max(rhats)), "rhat_nonfinite": rnf,
+        "min_ess": top_e, "ess_nonfinite": enf, "ess_passed": ess_ok, "hypotheses": hyp_s,
+    }
+
+
+def _load_operational_prior_nc(path):
+    if path.suffix != ".nc":
+        return {}
+    import xarray as xr
+
+    with xr.open_datatree(path, engine="h5netcdf") as tree:
+        ds = tree["operational_prior"].dataset if "operational_prior" in tree.children else None
+        if ds is None or not ds.data_vars:
+            return {}
+        out = {}
+        for k, da in ds.data_vars.items():
+            if {"chain", "draw"}.issubset(da.dims):
+                da = da.transpose("chain", "draw", *[d for d in da.dims if d not in ("chain", "draw")])
+            out[str(k)] = np.asarray(da.values, dtype=float)
+        return out
+
+
+def _load_operational_prior_npz(path, declared_ops):
+    if path.suffix != ".npz" or not declared_ops:
+        return {}
+    with np.load(path, allow_pickle=False) as z:
+        return {
+            name: np.asarray(z[f"operational_prior/{name}" if f"operational_prior/{name}" in z.files else name], dtype=float)
+            for name in declared_ops
+            if f"operational_prior/{name}" in z.files or name in z.files
+        }
+
+
+def _flatten_param_cols(mapping):
+    cols, n_rows = {}, 0
+    for name, raw in mapping.items():
+        arr = np.asarray(raw, dtype=float)
+        if arr.ndim == 0:
+            continue
+        if arr.ndim <= 2:
+            cols[name] = arr.reshape(-1)
+            n_rows = max(n_rows, cols[name].size)
+        else:
+            lead, tail = arr.shape[0] * arr.shape[1], int(np.prod(arr.shape[2:]))
+            mat = arr.reshape(lead, tail)
+            n_rows = max(n_rows, lead)
+            cols.update({f"{name}[{j}]": mat[:, j] for j in range(tail)})
+    return cols, n_rows
+
+
+def _sample_indices(n_total, k, sample_stats):
+    k_use = max(1, min(int(k), int(n_total)))
+    if (lw_raw := sample_stats.get("log_weight")) is None:
+        return np.linspace(0, n_total - 1, k_use, dtype=int)
+    lw = np.asarray(lw_raw, dtype=float).ravel()
+    fin = np.isfinite(lw)
+    if lw.size != n_total or np.any(np.isnan(lw) | np.isposinf(lw)) or not np.any(fin):
+        raise SchemaError("Invalid sample_stats.log_weight (length mismatch, NaN/+inf, or no finite entries)")
+    if bool(np.all(fin)) and float(np.ptp(lw)) <= 1e-12:
+        return np.linspace(0, n_total - 1, k_use, dtype=int)
+    w = np.where(fin, np.exp(np.where(fin, lw - float(np.max(lw[fin])), -np.inf)), 0.0)
+    w_sum = float(w.sum())
+    if not (math.isfinite(w_sum) and w_sum > 0.0):
+        raise SchemaError("Normalized posterior weights sum to zero or non-finite")
+    u = (np.arange(k_use, dtype=float) + 0.5) / float(k_use)
+    idx = np.clip(np.searchsorted(np.cumsum(w / w_sum), u, side="right"), 0, n_total - 1).astype(int)
+    return np.where(w[idx] > 0.0, idx, np.flatnonzero(w > 0.0)[-1]).astype(int)
+
+
+def _allocate_counts(weights, budget):
+    """Exact-budget largest-remainder (Hamilton) integer allocation matching hypothesis weights."""
+    if not (n := len(weights)):
+        return []
+    total = max(n, int(budget))
+    w_arr = np.asarray(weights, dtype=float)
+    raw = (w_arr / float(w_arr.sum())) * float(total)
+    counts = np.maximum(1, np.floor(raw).astype(int))
+    diff = int(total - int(counts.sum()))
+    if diff > 0:
+        for i in np.argsort(-(raw - np.floor(raw)))[:diff]:
+            counts[int(i)] += 1
+    else:
+        for _ in range(-diff):
+            cands = np.flatnonzero(counts > 1)
+            if cands.size == 0:
+                break
+            counts[int(cands[int(np.argmin(raw[cands] - counts[cands]))])] -= 1
+    return [int(c) for c in counts]
+
+
+def load_hyp_posterior_cols(
+    app_root: Path,
+    hyp: HypothesisRef,
+    manifest: ManifestV2,
+    *,
+    artifact_override: str | None = None,
+) -> tuple[dict[str, np.ndarray], int, Mapping[str, Any]]:
+    """Load complete flattened posterior parameter arrays and sample_stats for one hypothesis."""
+    rel_path = artifact_override if artifact_override is not None else hyp.posterior_path
+    artifact = _safe_inside(app_root, rel_path, f"posterior_path({hyp.id})")
+    declared_all = frozenset(p.name for p in manifest.parameters)
+    bundle = load_npz_bundle(artifact, declared_all) if artifact.suffix == ".npz" else load_netcdf_bundle(artifact)
+    cols, n_rows = _flatten_param_cols(bundle.posterior)
+    return cols, n_rows, bundle.sample_stats
+
+
+def _inject_fixed_assumptions(cols, n_rows, hyp, manifest):
+    covered = {p.name for p in manifest.parameters if p.hypothesis_ids is None or hyp.id in p.hypothesis_ids}
+    for p in manifest.parameters:
+        if p.role != "fixed_assumption":
+            continue
+        if p.hypothesis_ids is not None and hyp.id not in p.hypothesis_ids:
+            if p.name in covered:
+                continue
+            if p.name in cols and not np.isnan(np.asarray(cols[p.name], dtype=float)).all():
+                raise SchemaError(
+                    f"Posterior column '{p.name}' for {hyp.id} conflicts with hypothesis_ids {p.hypothesis_ids}"
+                )
+            cols[p.name] = np.full(n_rows, np.nan, dtype=float)
+            continue
+        if p.value is None:
+            raise SchemaError(f"fixed_assumption parameter '{p.name}' missing value")
+        target_val = float(p.value)
+        if p.name in cols:
+            arr = np.asarray(cols[p.name], dtype=float)
+            if arr.size != n_rows or not np.all(np.isfinite(arr)) or not np.allclose(arr, target_val, rtol=1e-9, atol=1e-12):
+                raise SchemaError(
+                    f"Posterior column '{p.name}' for {hyp.id} conflicts with fixed_assumption value {target_val}"
+                )
+        else:
+            cols[p.name] = np.full(n_rows, target_val, dtype=float)
+
+
+def _extract_hyp_draws(app_root, hyp, manifest, k_draws, *, artifact_override=None):
+    rel_path = artifact_override if artifact_override is not None else hyp.posterior_path
+    artifact = _safe_inside(app_root, rel_path, f"posterior_path({hyp.id})")
+    declared_ops = frozenset(p.name for p in manifest.parameters if p.role == "operational_psa")
+    cols, n_rows, sample_stats = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=artifact_override)
+    if n_rows == 0:
+        raise SchemaError(f"No posterior draws found in {rel_path}")
+    op_cols, _ = _flatten_param_cols(
+        _load_operational_prior_nc(artifact) if artifact.suffix == ".nc" else _load_operational_prior_npz(artifact, declared_ops)
+    )
+    for k, vec in op_cols.items():
+        if vec.size != n_rows:
+            raise SchemaError(f"operational_prior[{k}] length {vec.size} != posterior draws {n_rows}")
+        if k not in cols:
+            cols[k] = vec
+    for k, vec in cols.items():
+        if vec.size != n_rows:
+            raise SchemaError(f"Parameter '{k}' length {vec.size} != posterior draws {n_rows}")
+    _inject_fixed_assumptions(cols, n_rows, hyp, manifest)
+    req_params = [
+        p.name for p in manifest.parameters
+        if p.role in ("calibrated", "operational_psa") and (not p.hypothesis_ids or hyp.id in p.hypothesis_ids)
+    ]
+    missing = [nm for nm in req_params if nm not in cols and not any(c.startswith(f"{nm}[") for c in cols)]
+    if missing:
+        raise SchemaError(f"Missing required parameter draws for {hyp.id}: {missing}")
+    idx = _sample_indices(n_rows, k_draws, sample_stats)
+    return pd.DataFrame({k: v[idx] for k, v in sorted(cols.items())})
+
+
+def load_ensemble_draws(
+    app_root: Path,
+    manifest: ManifestV2,
+    max_draws: int,
+    *,
+    fold_key: str | None = None,
+) -> pd.DataFrame:
+    """Load deterministic exact-budget representative draws across active hypotheses (or named fold)."""
+    hyps = manifest.active_hypotheses
+    if not hyps:
+        return pd.DataFrame()
+    counts = _allocate_counts([h.weight for h in hyps], max_draws)
+    multi = len(hyps) > 1
+    frames = []
+    for hyp, k_i in zip(hyps, counts):
+        art_override = None
+        if fold_key is not None:
+            if fold_key not in hyp.fold_posteriors:
+                raise SchemaError(f"Hypothesis {hyp.id} missing fold_posteriors[{fold_key!r}]")
+            art_override = hyp.fold_posteriors[fold_key]
+        df = _extract_hyp_draws(app_root, hyp, manifest, k_i, artifact_override=art_override)
+        if multi:
+            if "hypothesis_id" in df.columns:
+                raise SchemaError("Reserved column 'hypothesis_id' conflicts with model parameter name")
+            df["hypothesis_id"] = hyp.id
+        frames.append(df)
+    return pd.concat(frames, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# Cleanroom Staging, Environment, Safe JSON IPC, & Subprocess Proxy
+# ---------------------------------------------------------------------------
+
+
+def _expand_root_variants(paths):
+    return list(dict.fromkeys(c for p in paths for c in (os.path.abspath(str(p)), os.path.realpath(str(p))) if c))
+
+
+def _is_under_any(path, roots):
+    return any(path == r or path.startswith(r + os.sep) for r in roots)
+
+
+def _stage_model_tree(app_dir, staged_ws):
+    app_real = app_dir.resolve()
+    src_model = app_dir / "model"
+    if not src_model.exists() or not src_model.is_dir():
+        raise SchemaError(f"Missing model directory: {src_model}")
+    if src_model.is_symlink() and not src_model.resolve().is_relative_to(app_real):
+        raise SchemaError(f"Model directory symlink escapes app_dir: {src_model}")
+    dst_model = staged_ws / "model"
+    dst_model.mkdir(parents=True, exist_ok=True)
+    for src_f in _collect_model_files(app_real):
+        rel = src_f.relative_to(src_model.resolve())
+        dst_f = dst_model / rel
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_f, dst_f)
+        os.chmod(dst_f, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    return dst_model
+
+
+def _make_tree_writable(path):
+    """Restore owner permissions for cleanup while NEVER following symlinks."""
+    if not path.exists() or path.is_symlink():
+        return
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+        if not os.path.islink(root):
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+        for name in files:
+            full = os.path.join(root, name)
+            if os.path.islink(full):
+                continue
+            try:
+                os.chmod(full, 0o600)
+            except OSError:
+                pass
+
+
+def _build_pythonpath(hook_dir, staged_ws, blocked_roots):
+    entries = [str(hook_dir), str(staged_ws), str(_REPO_ROOT)]
+    raw_extra = list(os.environ.get("PYTHONPATH", "").split(os.pathsep)) + list(sys.path)
+    seen = set(entries)
+    for item in raw_extra:
+        if not item:
+            continue
+        n_abs, n_real = os.path.abspath(item), os.path.realpath(item)
+        if _is_under_any(n_abs, blocked_roots) or _is_under_any(n_real, blocked_roots):
+            continue
+        if n_abs not in seen and os.path.isdir(n_abs):
+            seen.add(n_abs)
+            entries.append(n_abs)
+    return os.pathsep.join(entries)
+
+
+def _build_clean_env(tmp_root, hook_dir, staged_ws, guard_cfg, blocked_roots):
+    sub_home, sub_tmp = tmp_root / "home", tmp_root / "tmp"
+    numba_dir, mpl_dir = tmp_root / "numba_cache", tmp_root / "mpl_config"
+    for d in (sub_home, sub_tmp, numba_dir, mpl_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(sub_home),
+        "TMPDIR": str(sub_tmp),
+        "TEMP": str(sub_tmp),
+        "TMP": str(sub_tmp),
+        "NUMBA_CACHE_DIR": str(numba_dir),
+        "NUMBA_NUM_THREADS": "1",
+        "MPLCONFIGDIR": str(mpl_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "DMB_CLEANROOM": "1",
+        "DMB_CLEANROOM_CONFIG": str(guard_cfg),
+        "PYTHONPATH": _build_pythonpath(hook_dir, staged_ws, blocked_roots),
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+    }
+
+
+def _decode_col(vals, spec):
+    kind = str(spec.get("kind", "str"))
+    if kind == "float":
+        return pd.Series([np.nan if v is None else float(v) for v in vals], dtype=float)
+    if kind == "int":
+        if bool(spec.get("nullable")) or any(v is None for v in vals):
+            return pd.Series(vals, dtype="Int64")
+        return pd.Series(vals, dtype=np.int64)
+    if kind == "bool":
+        dtype = "boolean" if any(v is None for v in vals) else bool
+        return pd.Series(vals, dtype=dtype)
+    if kind == "datetime":
+        idx = pd.to_datetime(pd.Series(vals, dtype="Int64"), unit="ns", utc=bool(spec.get("tz")))
+        tz = spec.get("tz")
+        return idx.dt.tz_convert(tz) if tz else idx
+    if kind == "period":
+        freq = str(spec["freq"])
+        if any(v is None for v in vals):
+            return pd.Series([pd.NaT if v is None else pd.Period.from_ordinal(int(v), freq=freq) for v in vals])
+        return pd.PeriodIndex.from_ordinals(np.asarray(vals, dtype=np.int64), freq=freq)
+    return pd.Series(vals, dtype=object)
+
+
+def _load_frame_safe(ipc_dir, expected_rows):
+    payload = json.loads(read_text_nofollow(ipc_dir / "result_frame.json"))
+    cols = list(payload["columns"])
+    n_rows = int(payload["rows"])
+    if n_rows != int(expected_rows):
+        raise CleanroomError(
+            FailureCode.CLEANROOM_REPLAY_MISMATCH, f"IPC row mismatch: {n_rows} != {expected_rows}"
+        )
+    if n_rows == 0:
+        return pd.DataFrame(columns=cols)
+    specs, data = dict(payload["specs"]), dict(payload["data"])
+    out_cols = {}
+    for col in cols:
+        if col not in data or len(data[col]) != n_rows:
+            raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, f"IPC column '{col}' length mismatch")
+        out_cols[col] = _decode_col(data[col], specs.get(col, {"kind": "str"}))
+    return pd.DataFrame(out_cols)
+
+
+def _raise_worker_error(resp, stderr):
+    msg = str(resp.get("message") or stderr.strip() or "cleanroom execution failed")
+    try:
+        code = FailureCode(str(resp.get("failure_code") or "CLEANROOM_REPLAY_MISMATCH"))
+    except ValueError:
+        code = FailureCode.CLEANROOM_REPLAY_MISMATCH
+    if resp.get("error_type") == "PermissionError" or "cleanroom_blocked:" in msg:
+        raise CleanroomPermissionError(code, msg, stderr=stderr)
+    raise CleanroomError(code, msg, stderr=stderr)
+
+
+def _prepare_cleanroom_workspace(tmp_dir, app_dir, forbidden_roots, req_payload):
+    staged_ws, hook_dir, ipc_dir = tmp_dir / "workspace", tmp_dir / "hook", tmp_dir / "ipc"
+    for d in (staged_ws, hook_dir, ipc_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    staged_model = _stage_model_tree(app_dir, staged_ws)
+    (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_SRC, encoding="utf-8")
+    worker_py = ipc_dir / "worker.py"
+    worker_py.write_text(_WORKER_SRC, encoding="utf-8")
+    guard_cfg = hook_dir / "guard.json"
+    guard_cfg.write_text(
+        json.dumps(
+            {
+                "forbidden_roots": list(forbidden_roots),
+                "readonly_roots": _expand_root_variants([app_dir, staged_model, hook_dir]),
+                "block_network": True,
+                "block_subprocess": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    if req_payload is not None:
+        with open(ipc_dir / "request.pkl", "wb") as fh:
+            pickle.dump(req_payload, fh, protocol=4)
+    blocked_py = list(forbidden_roots) + _expand_root_variants([app_dir])
+    env = _build_clean_env(tmp_dir, hook_dir, staged_ws, guard_cfg, blocked_py)
+    return staged_ws, ipc_dir, worker_py, env
+
+
+def _parse_worker_result(proc, ipc_dir, mode):
+    resp, err_msg, is_perm = parse_cleanroom_response_json(
+        ipc_dir / "response.json", proc.returncode, proc.stderr or "", proc.stdout or "", read_text_nofollow
+    )
+    if err_msg is not None or resp is None:
+        if is_perm:
+            raise CleanroomPermissionError(FailureCode.HOLDOUT_EXPOSURE_BREACH, err_msg or "", stderr=proc.stderr)
+        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, err_msg or "missing response", stderr=proc.stderr)
+    if not resp.get("ok"):
+        _raise_worker_error(resp, proc.stderr)
+    if proc.returncode != 0:
+        raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, f"cleanroom exited non-zero ({proc.returncode})", stderr=proc.stderr)
+    return resp, (_load_frame_safe(ipc_dir, int(resp.get("rows", 0))) if mode == "forecast" else None)
+
+
+class CleanroomForecastProxy:
+    """AgentModel proxy executing model/interface.py inside an isolated subprocess."""
+
+    def __init__(
+        self,
+        app_dir: str | Path,
+        *,
+        forbidden_roots: Sequence[str | Path] = (),
+        timeout_s: int = 120,
+        python_executable: str | None = None,
+    ) -> None:
+        self.app_dir = Path(app_dir).resolve()
+        self.forbidden_roots = tuple(_expand_root_variants(forbidden_roots))
+        self.timeout_s = max(1, int(timeout_s))
+        self.python_executable = python_executable or sys.executable
+
+    def _run_subprocess(self, mode, req_payload):
+        tmp_dir = None
+        try:
+            tmp_dir = Path(tempfile.mkdtemp(prefix="dmb_cleanroom_"))
+            staged_ws, ipc_dir, worker_py, env = _prepare_cleanroom_workspace(
+                tmp_dir, self.app_dir, self.forbidden_roots, req_payload
+            )
+            proc = subprocess.run(
+                [self.python_executable, str(worker_py), mode, str(ipc_dir)],
+                cwd=str(staged_ws), env=env, capture_output=True, text=True,
+                timeout=self.timeout_s, close_fds=True, check=False,
+            )
+            return _parse_worker_result(proc, ipc_dir, mode)
+        except CleanroomError:
+            raise
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            is_t = isinstance(exc, subprocess.TimeoutExpired)
+            msg = f"cleanroom subprocess timed out after {self.timeout_s}s" if is_t else f"cleanroom runtime error: {exc}"
+            raise CleanroomError(FailureCode.CLEANROOM_REPLAY_MISMATCH, msg, stderr=str(getattr(exc, "stderr", "") or "")) from exc
+        finally:
+            if tmp_dir is not None:
+                _make_tree_writable(tmp_dir)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def smoke_check(self) -> dict[str, Any]:
+        """Verify model/interface.py imports cleanly inside cleanroom and exposes forecast entrypoint."""
+        resp, _ = self._run_subprocess("smoke", None)
+        return resp
+
+    def forecast_batch(
+        self,
+        draws: pd.DataFrame,
+        data: HostData,
+        *,
+        origin: Any,
+        horizon: int,
+        scenarios: Sequence[str],
+        seeds: Sequence[int],
+        overrides: ProbeOverrides | None = None,
+    ) -> pd.DataFrame:
+        """Execute model/interface.py forecast_batch inside an isolated cleanroom subprocess."""
+        ovr_wire = (
+            {k: getattr(overrides, k) for k in ("lever_scale", "effect_scale", "unit_price_mult", "dt_scale")}
+            if overrides is not None else None
+        )
+        payload = {
+            "draws": draws,
+            "data": data,
+            "origin": origin,
+            "horizon": horizon,
+            "scenarios": tuple(scenarios),
+            "seeds": tuple(int(s) for s in seeds),
+            "overrides": ovr_wire,
+        }
+        _, frame = self._run_subprocess("forecast", payload)
+        if frame is None:
+            raise CleanroomError(FailureCode.SCHEMA_VALIDATION_ERROR, "cleanroom returned no DataFrame")
+        return frame

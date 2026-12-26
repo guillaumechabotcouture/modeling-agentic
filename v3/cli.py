@@ -18,18 +18,17 @@ from typing import Any, Sequence
 from v3.adapters.codex_cli import DEFAULT_CODEX_FALLBACK_MODEL, DEFAULT_CODEX_MODEL
 from v3.lib.acquire_cache import validate_cache_dir
 from v3.orchestrator import CHECKPOINTS, STOP_AFTER_POINTS, V3Config, V3Orchestrator
+from v3.v5_cli import add_v5_cli_args, run_v5_from_cli_args
 
-DEFAULT_CLAUDE_MODEL = "claude-fable-5-2"
-_PREVIEW_MODEL_IDS = frozenset({"claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
+DEFAULT_CLAUDE_MODEL = "claude-opus-5-5"
+_PREVIEW_MODEL_IDS = frozenset({"claude-opus-5-5", "claude-fable-5-2", "gpt-rosalind-astra", "gpt-6.2-sol-healthcare"})
+_PROVIDER_CHOICES = ("claude", "codex", "openai_api")
 
 
 def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str]:
     """Load KEY=VALUE pairs from explicit --env-file paths and local .env files without overwriting exported env vars."""
     repo_root = Path(__file__).resolve().parents[1]
-    candidates = [Path(raw).expanduser() for raw in (env_files or ()) if raw]
-    for auto_p in (Path.cwd() / ".env", repo_root / ".env"):
-        if auto_p not in candidates:
-            candidates.append(auto_p)
+    candidates = [Path(raw).expanduser() for raw in (env_files or ()) if raw] + [Path.cwd() / ".env", repo_root / ".env"]
 
     loaded_paths: list[str] = []
     seen: set[Path] = set()
@@ -53,7 +52,8 @@ def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str
                 s = s[7:].strip()
             if "=" not in s:
                 continue
-            key, val = (part.strip() for part in s.split("=", 1))
+            k_raw, v_raw = s.split("=", 1)
+            key, val = k_raw.strip(), v_raw.strip()
             if not key or not key.replace("_", "").isalnum():
                 continue
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -65,10 +65,8 @@ def load_dotenv_files(env_files: Sequence[str | Path] | None = None) -> list[str
 
 def _probe_cli(binary: str) -> tuple[str | None, str]:
     """Locate a CLI binary on PATH (plus common local bin dirs) and read its --version string."""
-    search_path = os.environ.get("PATH", "")
-    extra = [str(Path.home() / ".local" / "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-    existing = search_path.split(os.pathsep) if search_path else []
-    combined = os.pathsep.join([p for p in extra if p and p not in existing] + ([search_path] if search_path else []))
+    extra = (str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin")
+    combined = os.pathsep.join(dict.fromkeys(filter(None, (*extra, *os.environ.get("PATH", "").split(os.pathsep)))))
     found = shutil.which(binary, path=combined)
     if not found:
         return None, ""
@@ -85,10 +83,7 @@ def _probe_claude_isolated_auth(claude_bin: str | None, env: dict[str, str]) -> 
     if not claude_bin or not Path(claude_bin).is_file():
         return False, "claude binary unavailable for isolated auth check"
     with tempfile.TemporaryDirectory(prefix="ma_claude_auth_check_") as td:
-        probe_env = dict(env)
-        probe_env["IS_SANDBOX"] = "1"
-        probe_env["CLAUDE_CONFIG_DIR"] = td
-        probe_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        probe_env = {**env, "IS_SANDBOX": "1", "CLAUDE_CONFIG_DIR": td, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
         try:
             cp = subprocess.run(
                 [claude_bin, "auth", "status", "--json"],
@@ -146,13 +141,14 @@ def _has_provider_auth(
             "missing (set ANTHROPIC_API_KEY in .env, or ANTHROPIC_AUTH_TOKEN when using a gateway/proxy with "
             "ANTHROPIC_BASE_URL; note: `claude login` is not inherited by isolated per-run CLAUDE_CONFIG_DIR)",
         )
-    if cli_name == "codex":
+    if cli_name in ("codex", "openai_api"):
         if env.get("OPENAI_API_KEY", "").strip():
             return True, "OPENAI_API_KEY"
         codex_auth = home / ".codex" / "auth.json"
-        if codex_auth.is_file() and codex_auth.stat().st_size > 0:
+        if cli_name == "codex" and codex_auth.is_file() and codex_auth.stat().st_size > 0:
             return True, "~/.codex/auth.json login"
-        return False, "missing (set OPENAI_API_KEY or run `codex login`)"
+        hint = "missing (set OPENAI_API_KEY or run `codex login`)" if cli_name == "codex" else "missing (set OPENAI_API_KEY)"
+        return False, hint
     return False, "unknown provider"
 
 
@@ -175,33 +171,36 @@ def run_preflight_check(
     probe = cli_prober or _probe_cli
 
     lines = ["modeling-agentic v4.1 — Pre-Flight Environment Check", "=" * 54]
-    py_ok = sys.version_info >= (3, 10)
-    ok = py_ok
-    lines.append(f"[{'PASS' if py_ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
+    ok = sys.version_info >= (3, 10)
+    lines.append(f"[{'PASS' if ok else 'FAIL'}] Python: {sys.version.split()[0]} (requires >= 3.10)")
     if loaded_env_files:
         lines.append(f"[INFO] Loaded .env file(s): {', '.join(loaded_env_files)}")
 
-    required_mods = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("matplotlib", "matplotlib"), ("yaml", "PyYAML"), ("requests", "requests"))
-    missing = [pkg for mod, pkg in required_mods if importlib.util.find_spec(mod) is None]
+    missing = [{"yaml": "PyYAML"}.get(m, m) for m in ("numpy", "scipy", "pandas", "matplotlib", "yaml", "requests") if importlib.util.find_spec(m) is None]
     if missing:
         ok = False
         lines.append(f"[FAIL] Missing Python packages: {', '.join(missing)} -> run: pip install -r requirements.txt")
     else:
         lines.append("[PASS] Core scientific Python packages installed (numpy, scipy, pandas, matplotlib, PyYAML, requests)")
 
-    if importlib.util.find_spec("docx") is not None:
-        lines.append("[PASS] Optional Word export package installed (python-docx)")
-    else:
-        lines.append("[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)")
+    lines.append(
+        "[PASS] Optional Word export package installed (python-docx)"
+        if importlib.util.find_spec("docx") is not None
+        else "[WARN] Optional python-docx not installed (--export-docx will skip .docx rendering; pip install python-docx)"
+    )
 
     for cli_name in dict.fromkeys((builder, critic)):
-        path_found, ver = probe(cli_name)
-        if path_found:
-            lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
+        if cli_name == "openai_api":
+            path_found = None
+            lines.append("[PASS] API `openai_api`: direct HTTPS (no CLI binary required)")
         else:
-            ok = False
-            hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
-            lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
+            path_found, ver = probe(cli_name)
+            if path_found:
+                lines.append(f"[PASS] CLI `{cli_name}`: {path_found}" + (f" ({ver})" if ver else ""))
+            else:
+                ok = False
+                hint = "curl -fsSL https://claude.ai/install.sh | bash" if cli_name == "claude" else "npm install -g @openai/codex"
+                lines.append(f"[FAIL] CLI `{cli_name}` not found on PATH -> install: {hint}")
         auth_ok, auth_desc = _has_provider_auth(
             cli_name,
             env_map,
@@ -216,26 +215,24 @@ def run_preflight_check(
             and env_map.get("ANTHROPIC_BASE_URL", "").strip()
             and env_map.get("ANTHROPIC_API_KEY", "").strip()
         ):
-            if env_map.get("ANTHROPIC_AUTH_TOKEN", "").strip():
-                lines.append(
-                    "[WARN] Both `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are set with `ANTHROPIC_BASE_URL`: "
-                    "`ANTHROPIC_API_KEY` takes precedence in Claude Code and gateway/proxy keys in `ANTHROPIC_API_KEY` "
-                    "can fail with `Not logged in` inside isolated per-run `CLAUDE_CONFIG_DIR` sessions — unset "
-                    "`ANTHROPIC_API_KEY` and keep the gateway key only in `ANTHROPIC_AUTH_TOKEN`."
-                )
-            else:
-                lines.append(
-                    "[WARN] `ANTHROPIC_BASE_URL` is set with `ANTHROPIC_API_KEY` (`ANTHROPIC_AUTH_TOKEN` unset): "
-                    "gateway/proxy keys in `ANTHROPIC_API_KEY` can pass `claude auth status` yet fail with "
-                    "`Not logged in` inside isolated per-run `CLAUDE_CONFIG_DIR` sessions — move gateway keys to "
-                    "`ANTHROPIC_AUTH_TOKEN` and unset `ANTHROPIC_API_KEY`."
-                )
+            has_auth = bool(env_map.get("ANTHROPIC_AUTH_TOKEN", "").strip())
+            prefix = (
+                "Both `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` are set with `ANTHROPIC_BASE_URL`: "
+                "`ANTHROPIC_API_KEY` takes precedence in Claude Code and"
+                if has_auth
+                else "`ANTHROPIC_BASE_URL` is set with `ANTHROPIC_API_KEY` (`ANTHROPIC_AUTH_TOKEN` unset):"
+            )
+            lines.append(
+                f"[WARN] {prefix} gateway/proxy keys in `ANTHROPIC_API_KEY` "
+                "can fail with `Not logged in` inside isolated per-run `CLAUDE_CONFIG_DIR` sessions — "
+                "unset `ANTHROPIC_API_KEY` and keep the gateway key only in `ANTHROPIC_AUTH_TOKEN`."
+            )
 
     lines.append(
         f"[INFO] Configured models: builder={builder}:{builder_model} | critic={critic}:{critic_model}"
         + (f" (fallback={critic_fallback_model})" if critic_fallback_model else "")
     )
-    preview_used = sorted(m for m in {builder_model, critic_model, critic_fallback_model or ""} if m in _PREVIEW_MODEL_IDS)
+    preview_used = sorted({builder_model, critic_model, critic_fallback_model or ""} & _PREVIEW_MODEL_IDS)
     if preview_used:
         lines.append(
             f"[NOTE] Preview/org model ID(s) configured ({', '.join(preview_used)}). "
@@ -260,31 +257,47 @@ def _set_orchestrator_process_name(name: str = "v3-orch") -> bool:
         return False
 
 
+def _validate_v4_only_args(args: Any, ap: argparse.ArgumentParser) -> None:
+    if args.max_cal_repairs is None:
+        args.max_cal_repairs = 4
+    if "openai_api" in (args.builder, args.critic):
+        ap.error("--builder/--critic 'openai_api' is only supported with --pipeline v5")
+    if args.local_data_exclude_regex:
+        try:
+            re.compile(args.local_data_exclude_regex, re.I)
+        except re.error as exc:
+            ap.error(f"--local-data-exclude-regex invalid regex: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--env-file", action="append", default=[])
     pre_args, _ = pre.parse_known_args(argv)
     loaded_env = load_dotenv_files(pre_args.env_file)
 
+    env = os.environ.get
     ap = argparse.ArgumentParser(description="Run modeling-agentic v3 autonomous multi-model scientist pipeline")
     ap.add_argument("--check", action="store_true", help="Run a zero-dollar pre-flight environment & CLI check and exit")
     ap.add_argument("--env-file", action="append", default=[], help="Optional .env file(s) with API keys / model defaults")
     ap.add_argument("--instruction-file", help="Path to commission / task instruction markdown file (required unless --check)")
-    ap.add_argument("--app-dir", default=os.environ.get("V3_APP_DIR", "/app"), help="Workspace root directory")
+    ap.add_argument("--app-dir", default=env("V3_APP_DIR", "/app"), help="Workspace root directory")
     ap.add_argument("--log-dir", default="", help="Directory for stage logs and run metadata (default: <app-dir>/v3_logs)")
     ap.add_argument("--state-dir", type=Path, help="Private directory outside workspace and logs for resume checkpoints")
     ap.add_argument("--resume-from", choices=CHECKPOINTS)
     ap.add_argument("--prepared-intake", action="store_true", help="Use staged inputs and seal them before any agent access")
-    ap.add_argument("--builder", choices=["claude", "codex"], default=os.environ.get("V3_BUILDER", "claude"))
-    ap.add_argument("--builder-model", default=os.environ.get("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
-    ap.add_argument("--critic", choices=["codex", "claude"], default=os.environ.get("V3_CRITIC", "codex"))
-    ap.add_argument("--critic-model", default=os.environ.get("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
-    ap.add_argument("--critic-fallback-model", default=os.environ.get("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
+    ap.add_argument("--builder", choices=_PROVIDER_CHOICES, default=env("V3_BUILDER", "claude"))
+    ap.add_argument("--builder-model", default=env("V3_BUILDER_MODEL", DEFAULT_CLAUDE_MODEL))
+    ap.add_argument("--critic", choices=_PROVIDER_CHOICES, default=env("V3_CRITIC", "codex"))
+    ap.add_argument("--critic-model", default=env("V3_CRITIC_MODEL", DEFAULT_CODEX_MODEL))
+    ap.add_argument("--critic-fallback-model", default=env("V3_CRITIC_FALLBACK_MODEL", DEFAULT_CODEX_FALLBACK_MODEL))
     ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     cons_grp = ap.add_mutually_exclusive_group()
     cons_grp.add_argument("--consortium-boxloop", dest="consortium_boxloop", action="store_true", default=None)
     cons_grp.add_argument("--no-consortium-boxloop", dest="consortium_boxloop", action="store_false")
-    ap.add_argument("--consortium-timeout", type=int, default=int(os.environ["V3_CONSORTIUM_TIMEOUT_S"]) if os.environ.get("V3_CONSORTIUM_TIMEOUT_S") else None)
+    def _env_int(name: str) -> int | None:
+        return int(os.environ[name]) if os.environ.get(name) else None
+
+    ap.add_argument("--consortium-timeout", type=int, default=_env_int("V3_CONSORTIUM_TIMEOUT_S"))
     lab_grp = ap.add_mutually_exclusive_group()
     lab_grp.add_argument("--enable-upfront-lab", dest="enable_upfront_lab", action="store_true", default=True)
     lab_grp.add_argument("--no-upfront-lab", dest="enable_upfront_lab", action="store_false")
@@ -292,10 +305,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop-after", choices=STOP_AFTER_POINTS, default=None, help="Stop cleanly after a pipeline phase (holdout remains sealed)")
     ap.add_argument("--compute", choices=["local", "auto", "coiled"], default="auto")
     ap.add_argument("--compute-cap-core-hours", type=float, default=None)
-    ap.add_argument("--max-cal-repairs", type=int, default=4)
+    ap.add_argument("--max-cal-repairs", type=int, default=None)
     ap.add_argument("--max-verify-repairs", type=int, default=3)
-    ap.add_argument("--idle-timeout", type=int, default=int(os.environ.get("V3_IDLE_TIMEOUT_S", "480")))
-    ap.add_argument("--run-deadline", type=int, default=int(os.environ["V3_RUN_DEADLINE_S"]) if os.environ.get("V3_RUN_DEADLINE_S") else None)
+    ap.add_argument("--idle-timeout", type=int, default=int(env("V3_IDLE_TIMEOUT_S", "480")))
+    ap.add_argument("--run-deadline", type=int, default=_env_int("V3_RUN_DEADLINE_S"))
     ap.add_argument("--max-budget-usd", type=float, default=None)
     ap.add_argument("--disable-holdout-seal", action="store_true", help="Disable host-managed pre-holdout tabular seal")
     ap.add_argument("--disable-stage2a5-mech-gate", action="store_true")
@@ -306,10 +319,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pre-access-holdout-seal", type=Path, default=None, help="Optional YAML/JSON holdout_seal spec applied by host BEFORE Stage 1 agent access")
     ap.add_argument("--intervention-contract", type=Path, default=None, help="Optional shared intervention_contract.yaml defining common eligibility, costing, and study phase")
     ap.add_argument("--export-docx", action="store_true", help="Also render publication_brief.docx if python-docx is installed")
-    ap.add_argument("--repro-timeout", type=int, default=int(os.environ.get("V3_REPRO_TIMEOUT_S", "420")))
+    ap.add_argument("--repro-timeout", type=int, default=int(env("V3_REPRO_TIMEOUT_S", "420")))
     ap.add_argument("--v3", action="store_true", help="Explicit pipeline declaration alias for cloud launchers")
-    ap.add_argument("--launcher", default=os.environ.get("MA_LAUNCHER", ""), help="Optional launcher identifier for run metadata")
+    ap.add_argument("--launcher", default=env("MA_LAUNCHER", ""), help="Optional launcher identifier for run metadata")
     ap.add_argument("--allow-unverified-exit0", action="store_true", help="Exit 0 even if final verification fails")
+    add_v5_cli_args(ap)
     args = ap.parse_args(argv)
 
     if args.check:
@@ -332,20 +346,17 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"{flag} must be a finite positive number")
     if args.max_upfront_lab_rounds < 0:
         ap.error("--max-upfront-lab-rounds must be >= 0")
+    if args.pipeline == "v5":
+        return run_v5_from_cli_args(args, ap)
+    _validate_v4_only_args(args, ap)
 
     app_dir = Path(args.app_dir).expanduser().resolve()
     log_dir = Path(args.log_dir).expanduser().resolve() if args.log_dir else (app_dir / "v3_logs")
     state_dir = args.state_dir.expanduser().resolve() if args.state_dir else None
 
-    if args.local_data_exclude_regex:
-        try:
-            re.compile(args.local_data_exclude_regex, re.I)
-        except re.error as exc:
-            ap.error(f"--local-data-exclude-regex invalid regex: {exc}")
-
     validated_cache_dir: Path | None = None
     if args.acquire_cache_dir is not None:
-        forbidden = tuple(d for d in (app_dir, log_dir, state_dir) if d is not None)
+        forbidden = tuple(filter(None, (app_dir, log_dir, state_dir)))
         try:
             validated_cache_dir = validate_cache_dir(args.acquire_cache_dir, forbidden_dirs=forbidden)
         except ValueError as exc:
@@ -356,19 +367,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.prepared_intake:
             ap.error("--local-data-dir cannot be combined with --prepared-intake")
         raw_local = args.local_data_dir.expanduser()
-        if raw_local.is_symlink():
-            ap.error(f"--local-data-dir must not be a symlink: {raw_local}")
-        if not raw_local.exists() or not raw_local.is_dir():
-            ap.error(f"--local-data-dir must exist and be a directory: {raw_local}")
+        if raw_local.is_symlink() or not raw_local.is_dir():
+            ap.error(f"--local-data-dir must be an existing non-symlink directory: {raw_local}")
         local_res = raw_local.resolve()
         data_res = (app_dir / "data_collected").resolve()
-        if (
-            local_res == app_dir
-            or local_res == data_res
-            or data_res in local_res.parents
-            or local_res in data_res.parents
-            or app_dir in local_res.parents
-        ):
+        if any(p in (app_dir, data_res) for p in (local_res, *local_res.parents)) or local_res in data_res.parents:
             ap.error(
                 f"--local-data-dir ({local_res}) must not overlap workspace ({app_dir}) or data_collected ({data_res})"
             )
@@ -376,10 +379,8 @@ def main(argv: list[str] | None = None) -> int:
 
     validated_pre_seal: Path | None = None
     if args.pre_access_holdout_seal is not None:
-        if args.disable_holdout_seal:
-            raise SystemExit("--pre-access-holdout-seal cannot be combined with --disable-holdout-seal")
-        if args.prepared_intake:
-            raise SystemExit("--pre-access-holdout-seal cannot be combined with --prepared-intake")
+        if args.disable_holdout_seal or args.prepared_intake:
+            raise SystemExit("--pre-access-holdout-seal cannot be combined with --disable-holdout-seal or --prepared-intake")
         raw_seal = Path(args.pre_access_holdout_seal).expanduser()
         if raw_seal.is_symlink() or (raw_seal.parent.exists() and (raw_seal.parent.resolve() / raw_seal.name) != raw_seal.resolve()):
             raise SystemExit(f"--pre-access-holdout-seal must not be a symlink: {raw_seal}")
@@ -391,14 +392,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.intervention_contract is not None:
         raw_ic = Path(args.intervention_contract).expanduser()
         cur_p = raw_ic if raw_ic.is_absolute() else (Path.cwd() / raw_ic)
-        _mac_sys_links = frozenset({"/var", "/tmp", "/etc"})
-        check_p = cur_p
-        while True:
-            if check_p.is_symlink() and str(check_p) not in _mac_sys_links:
-                raise SystemExit(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
-            if check_p.parent == check_p:
-                break
-            check_p = check_p.parent
+        if any(p.is_symlink() and str(p) not in {"/var", "/tmp", "/etc"} for p in (cur_p, *cur_p.parents)):
+            raise SystemExit(f"--intervention-contract must not be or traverse a symlink: {raw_ic}")
         if not raw_ic.is_file():
             raise SystemExit(f"--intervention-contract does not exist: {raw_ic}")
         from v3 import verifier as _v3_verifier
@@ -451,10 +446,10 @@ def main(argv: list[str] | None = None) -> int:
         flush=True,
     )
     status = str(meta.get("status") or "")
-    if status == "consortium_execution_failed":
-        return 1
-    stopped_clean = status in ("stopped_after_intake", "stopped_after_consortium")
-    return 0 if (meta.get("verify_ok") or stopped_clean or args.allow_unverified_exit0) else 1
+    ok_exit = status != "consortium_execution_failed" and (
+        meta.get("verify_ok") or status in ("stopped_after_intake", "stopped_after_consortium") or args.allow_unverified_exit0
+    )
+    return 0 if ok_exit else 1
 
 
 if __name__ == "__main__":

@@ -1,21 +1,28 @@
-# CLAUDE.md — `modeling-agentic v4.3` Engineering Rules
+# CLAUDE.md — `modeling-agentic v5.3` Engineering Rules
 
-## Core Design Principles
-1. **Zero Domain Literals in Core Harness:** Never hardcode disease, pathogen, country, or product names inside `v3/`, `cloud/`, `cowork-plugin/`, or `scripts/build_cowork_plugin.py` (enforced automatically by `tests/test_v3_*.py` and `tests/test_v4_*.py`).
-2. **No YAML Modeling DSL:** The modeling scientist writes clean, vectorized native Python directly (with optional `@numba.njit` on hot stepping loops, warmed up once before parallel fork) and imports `v3.lib.{acquire,calib,cea,ensemble,plots,compute}` (including `tempered_smc_amis` and scope-managed `parallel_pool`) only where helpful.
-3. **Hard Clean-Room Verification & Physical Holdout Seal:** Every completed run must pass `v3.verifier.verify_workspace(...)` (`v3/_verifier/{common,contract,calibration,repro,policy}`) — including `.py`-only offline `reproduce.py` with network proxy-blocked, zero cached-posterior shortcuts, sealed holdout integrity (`holdout_looks`), pre-policy calibration Guards #1–#2, and claim-level provenance (`claim_provenance.json`).
-4. **Working Format vs Human Publication Separation:** Never mutate verified working files (`report.md`, `answer.json`, `scenarios.csv`, `model_spec.yaml`, `calibration*`, `model/reproduce.py`) during Stage 5 IMRaD publication (`output/publication_brief.md` / `.docx` + `output/governance_appendix.md`) or the Stage 5 zero-context Cold Reader clarity pass. Separate existing knowledge, primary-data findings, accounting/price arithmetic, and calibrated model inference cleanly.
-5. **Cloud Burst Discipline (`cloud/`):** Keep local CPU (`--compute local` / `auto`) as the default. Verify teardown (`0` live VMs) after Coiled/Dask runs (see `python cloud/budget.py status` for read-only spend visibility; no keychain or budget limit gates launches).
-6. **Python `3.10+` Compatibility:** Keep all code under `v3/`, `cloud/`, and `scripts/` compatible with Python `3.10–3.14` (avoid `3.11+`-only syntax).
-7. **Prevent-by-Construction & Anti-Amnesia Rule Discipline:** Before adding or re-hardening any verifier regex/AST gate, consult `docs/VERIFIER_RULE_PRUNING_LOG.md` (which records every rule cut or demoted in `v4.6.0`–`v4.7.0`, why it existed, why it failed, and its replacement) and inspect empirical failure rates with `scripts/harness_autopsy.py`. Prefer typed helpers/writers in `v3/lib/` or Stage 4a/4b critic checks over brittle post-hoc cages.
+> **Dev Workflow & Milestone Anchor:** Read `docs/V5_MILESTONES.md` (living scorecard, invariants, deletion ledger) and follow `docs/DEV_WORKFLOW.md`
+> (Intersection-First fan-out across Antigravity + Codex `gpt-6.3-astra` + Claude `claude-opus-5-5`, plus Sol-HC `gpt-6.2-sol-healthcare` for scientific autopsies;
+> single upfront Go/No-Go gate, Two-Patch Clean-Slate Rule, dual Codex+Claude diff audit before PRs, and pause before paid Coiled sweeps).
 
-## Test Verification Before Any PR
-Run the full `pytest` suite (covers all `v3`, `v4`, Stage-1 cache/connectors, brief assessment, Cowork plugin, and cloud tests) plus the retained standalone `--self-test` scripts before pushing:
+## Non-Negotiable Architecture & Anti-Bloat Rules
+1. **Branch Target & Workspace Safety:** All `v5` PRs target `feat/v501-phase2-host-eval-runner` — **NEVER** merge to `main`. Never touch the root `v2` checkout, read-only benchmark repos, or unrelated Coiled clusters.
+2. **Anti-Bloat & Zero Zone-B Smuggling:** Zone B (`ZONE_B_SCIENTIFIC_ALLOWLIST` in `tests/test_arch_complexity_budgets.py`) is strictly for builder-facing scientific kernels (`calib_samplers`, `cea`, `sbc`, `acquire`, etc.). **Never** smuggle control-plane/orchestration/audit helpers into `v3/lib/`, and **never** bump `zone_a_aggregate_ast` or `control_helper_aggregate_ast`. Any new file under `v3/lib/` outside `ZONE_B_SCIENTIFIC_ALLOWLIST` automatically falls under Zone-A strict ceilings.
+3. **Delete Brittle Heuristics — Never Bandage Prose with Regexes:** Never hard-block study publication on regex heuristics over free-form LLM prose (e.g., `untokenized_numbers` is advisory-only). Hard-block **only** on structural contract failures (broken/unmatched `{{R:...}}` placeholders, bundle digest mismatch, schema/cleanroom violations, holdout contamination). Before adding any new gate, read `docs/V5_LESSONS_LEARNED.md` and `docs/VERIFIER_RULE_PRUNING_LOG.md`.
+4. **Test Real Seams & Real Artifacts Before Launching Coiled:** Never run a paid Coiled sweep before passing the 15-second preflight gate:
+   ```bash
+   python3 scripts/v5_smoke_suite.py --tier preflight --payload-dir <staged_dir> --live-eval-smoke
+   ```
+   Never mock across adjacent control-plane seams (e.g., `audit_all_posteriors -> Stage2aEvalReceipt -> sprint_coordinator -> sprint_evaluator`) when the real call executes in `<1s`.
+5. **Scientific Mission First:** Bias every engineering hour toward better scientific modeling, inference, and policy insight — not defensive whack-a-mole cages. Keep the builder thin and sovereign; keep the host cleanroom deterministic and minimal.
+6. **Code Hygiene & Independent Review:**
+   - Zero domain literals (disease, pathogen, country, or product names) in `v3/`, `cloud/`, `scripts/`, or checked-in test fixtures.
+   - Python `3.10+` AST compatibility across `v3/`, `cloud/`, `scripts/`; `python -O` safe; `<= 140`-char code lines.
+   - Run an independent `codex exec -m gpt-6.3-astra --sandbox read-only` diff audit (never Claude Haiku) before opening a PR.
+   - Verify `0` orphaned Coiled VMs after any cloud run (`coiled cluster list`).
+
+## Required Pre-PR Checks
 ```bash
-pytest -q tests/
-python main.py --self-test
-python cloud/budget.py --self-test
-python cloud/coiled_ops.py --self-test
-python cloud/no_cloud.py --self-test
-python cloud/supervisor.py --self-test
+pytest -q tests/test_arch_*.py tests/test_v5*.py
+python3 -O -m pytest -q tests/test_v533_live_ab_hotfixes.py tests/test_v532_dmb_export_605.py
+python3 scripts/v5_smoke_suite.py --tier preflight
 ```

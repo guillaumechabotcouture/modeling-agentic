@@ -4,8 +4,10 @@ Pure Python stdlib module with zero internal v3 imports and zero domain literals
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import asdict, dataclass, fields
 from enum import Enum
+from typing import Any, Mapping
 
 
 class FailureBucket(str, Enum):
@@ -18,7 +20,7 @@ class FailureBucket(str, Enum):
 
 
 class FailureCode(str, Enum):
-    """Closed 25-code set of orthogonal invariant failures (no catch-all)."""
+    """Closed 26-code set of orthogonal invariant failures (no catch-all)."""
 
     # Execution integrity (7)
     HOLDOUT_EXPOSURE_BREACH = "HOLDOUT_EXPOSURE_BREACH"
@@ -46,9 +48,10 @@ class FailureCode(str, Enum):
     TREATED_BILLED_MISMATCH = "TREATED_BILLED_MISMATCH"
     DALY_MORTALITY_SIGN_INVERSION = "DALY_MORTALITY_SIGN_INVERSION"
 
-    # Scientific adequacy (5)
+    # Scientific adequacy (6)
     TRAIN_FIT_FAIL = "TRAIN_FIT_FAIL"
     ROLLING_FIT_FAIL = "ROLLING_FIT_FAIL"
+    OOS_ROLLING_FIT_RESTRICT = "OOS_ROLLING_FIT_RESTRICT"
     PIVOTAL_TARGET_MISS = "PIVOTAL_TARGET_MISS"
     UNFORCED_SKELETON_COLLAPSE = "UNFORCED_SKELETON_COLLAPSE"
     SELF_DECLARED_NOT_READY = "SELF_DECLARED_NOT_READY"
@@ -114,6 +117,89 @@ class Violation:
     detail: str = ""
 
 
+def fail_v(
+    code: FailureCode,
+    subject: str,
+    detail: str,
+    observed: float | None = None,
+    limit: float | None = None,
+) -> Violation:
+    """Build a FAIL-state Violation record."""
+    return Violation(code, CheckState.FAIL, subject, observed=observed, limit=limit, detail=detail)
+
+
+def fin_float(val: Any, *, allow_str: bool = True) -> float | None:
+    """Return finite float or None (rejecting bools, None, non-numeric, and NaN/Inf)."""
+    if val is None or isinstance(val, bool) or (type(val).__module__ == "numpy" and type(val).__name__ in ("bool", "bool_")):
+        return None
+    if not allow_str and isinstance(val, str):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def viol_to_dict(v: Violation) -> dict[str, Any]:
+    """Serialize a Violation to a JSON-safe dict."""
+    return {
+        "code": v.code.value, "state": v.state.value, "subject": v.subject,
+        "observed": fin_float(v.observed), "limit": fin_float(v.limit),
+        "affected_claims": list(v.affected_claims), "detail": v.detail,
+    }
+
+
+def viol_from_dict(raw: Mapping[str, Any]) -> Violation:
+    """Deserialize a Violation from a JSON dict."""
+    return Violation(
+        FailureCode(str(raw["code"])), CheckState(str(raw["state"])), str(raw["subject"]),
+        raw.get("observed"), raw.get("limit"), tuple(str(x) for x in raw.get("affected_claims", ())),
+        str(raw.get("detail", "")),
+    )
+
+
+_NONNEG_FLOAT_POLICY_FIELDS: tuple[str, ...] = (
+    "ess_min_deep",
+    "ess_min_standard",
+    "rhat_max",
+    "pareto_k_max",
+    "surrogate_blowup_max_pct",
+    "conservation_rel_tol",
+    "dt_halving_rel_tol",
+    "probe_crn_rel_tol",
+    "probe_atol",
+    "probe_mcse_z",
+    "train_wape_max",
+    "rolling_wape_max",
+    "persistence_skill_min_wape",
+    "persistence_skill_tol",
+    "holdout_coverage_min",
+    "holdout_persistence_tol",
+)
+_NONNEG_INT_POLICY_FIELDS: tuple[str, ...] = (
+    "min_surrogate_verified",
+    "min_abc_accepted",
+    "holdout_min_rows",
+)
+
+
+def _check_policy_float(name: str, val: Any, *, nonneg: bool = True) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"PolicyThresholds.{name} must be a finite number, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv) or (nonneg and fv < 0.0):
+        bound = " >= 0" if nonneg else ""
+        raise ValueError(f"PolicyThresholds.{name} must be finite{bound}, got {val!r}")
+    return fv
+
+
+def _check_policy_int(name: str, val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"PolicyThresholds.{name} must be a non-negative int, got {val!r}")
+    return val
+
+
 @dataclass(frozen=True)
 class PolicyThresholds:
     """Single source of truth for all numeric verification thresholds."""
@@ -133,10 +219,39 @@ class PolicyThresholds:
     train_wape_max: float = 0.65
     rolling_wape_max: float = 0.75
     min_abc_accepted: int = 300
+    persistence_skill_min_wape: float = 0.05
+    persistence_skill_tol: float = 0.05
+    holdout_min_rows: int = 6
+    holdout_coverage_min: float = 0.50
+    holdout_persistence_tol: float = 0.10
+
+    def __post_init__(self) -> None:
+        for name in _NONNEG_FLOAT_POLICY_FIELDS:
+            object.__setattr__(self, name, _check_policy_float(name, getattr(self, name), nonneg=True))
+        if self.holdout_coverage_min > 1.0:
+            raise ValueError(f"PolicyThresholds.holdout_coverage_min must be <= 1.0, got {self.holdout_coverage_min!r}")
+        object.__setattr__(self, "min_state_tol", _check_policy_float("min_state_tol", self.min_state_tol, nonneg=False))
+        for name in _NONNEG_INT_POLICY_FIELDS:
+            object.__setattr__(self, name, _check_policy_int(name, getattr(self, name)))
 
     def ess_min(self, *, is_deep: bool) -> float:
         """Return effective sample size floor for deep vs. standard mode."""
         return self.ess_min_deep if is_deep else self.ess_min_standard
+
+    def to_dict(self) -> dict[str, float | int]:
+        """Serialize policy thresholds into a JSON-safe plain dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> PolicyThresholds:
+        """Validate and construct PolicyThresholds from a mapping with closed keys."""
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"PolicyThresholds payload must be a mapping, got {type(raw).__name__}")
+        valid = {f.name for f in fields(cls)}
+        unknown = sorted(str(k) for k in raw if not isinstance(k, str) or k not in valid)
+        if unknown:
+            raise ValueError(f"Unknown PolicyThresholds key(s): {unknown}")
+        return cls(**dict(raw))
 
 
 _EI, _NV = FailureBucket.EXECUTION_INTEGRITY, FailureBucket.NUMERICAL_VALIDITY
@@ -185,9 +300,12 @@ _INVARIANT_ROWS: tuple[tuple[FailureCode, FailureBucket, Consequence, str, str],
     (FailureCode.DALY_MORTALITY_SIGN_INVERSION, _EA, _RST,
      "Check consistent direction between averted burden and economic outcome flows.", "audit:burden_sign_parity"),
     (FailureCode.TRAIN_FIT_FAIL, _SA, _BLK,
-     "Evaluate in-sample pooled WAPE against PolicyThresholds.train_wape_max.", "audit:train_wape_gate"),
+     "Evaluate in-sample WAPE against train_wape_max and persistence skill floor.", "audit:train_wape_gate"),
     (FailureCode.ROLLING_FIT_FAIL, _SA, _BLK,
-     "Evaluate origin-only rolling WAPE against PolicyThresholds.rolling_wape_max.", "audit:origin_rolling_wape"),
+     "Evaluate origin-only rolling WAPE against rolling_wape_max and persistence skill floor.", "audit:origin_rolling_wape"),
+    (FailureCode.OOS_ROLLING_FIT_RESTRICT, _SA, _RST,
+     "Restrict claims when audited independent OOS rolling WAPE exceeds rolling_wape_max or persistence skill.",
+     "audit:oos_rolling_restrict"),
     (FailureCode.PIVOTAL_TARGET_MISS, _SA, _BLK,
      "Gate contracted pivotal calibration targets before Stage-2a unlock.", "audit:pivotal_target_gate"),
     (FailureCode.UNFORCED_SKELETON_COLLAPSE, _SA, _BLK,
