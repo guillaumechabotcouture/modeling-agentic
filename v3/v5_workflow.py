@@ -7,6 +7,7 @@ repair/closure, host-only sealed holdout evaluation, and host-rendered outputs. 
 from __future__ import annotations
 
 import dataclasses
+import json
 import shutil
 import threading
 import time
@@ -449,6 +450,34 @@ class V5Workflow:
         self._write_ledger(ledger)
         return ledger, False, err
 
+    @staticmethod
+    def _call_critic_json(fn, prompt, work_dir, digest, parse_fn):
+        """Invoke read-only critic/closure callback with 1-shot retry on pure SchemaError only."""
+        cur_prompt = prompt
+        for attempt in range(2):
+            raw = None
+            try:
+                raw = fn(cur_prompt, work_dir, digest)
+                return parse_fn(raw)
+            except SchemaError as exc:
+                if (
+                    attempt == 1 or type(exc) is not SchemaError
+                    or hasattr(exc, "reap_quiesced") or "artifact_digest" in str(exc)
+                ):
+                    raise
+                prev_obj = raw if raw is not None else getattr(exc, "raw_response", None)
+                prev_txt = ""
+                if prev_obj is not None:
+                    prev_s = prev_obj if isinstance(prev_obj, str) else json.dumps(prev_obj, sort_keys=True, default=str)
+                    if len(prev_s.encode("utf-8")) > 32768:
+                        raise
+                    prev_txt = f"\nPREVIOUS REJECTED RESPONSE:\n{prev_s}\n"
+                cur_prompt = (
+                    f"{prompt}\n\nPREVIOUS JSON FAILED SCHEMA VALIDATION: {_short_err(exc)}{prev_txt}\n"
+                    "Fix ONLY the schema error; do NOT drop findings or change verdicts. "
+                    "Return ONLY valid JSON with every required field."
+                )
+
     def _run_critic_stage(self, committed_digest, s2a_path):
         cfg = self._cfg
         self._record(WorkflowState.CRITIC_REVIEW)
@@ -456,8 +485,10 @@ class V5Workflow:
             return self._critic_fail()
         prompt = _compose_critic_prompt(cfg.app_dir, committed_digest, _claim_tuple(cfg.holdout_config), s2a_path)
         try:
-            raw = self._critic_fn(prompt, cfg.app_dir, committed_digest)
-            ledger = parse_critic_findings(raw, committed_digest=committed_digest, critic_family=cfg.critic_family)
+            ledger = self._call_critic_json(
+                self._critic_fn, prompt, cfg.app_dir, committed_digest,
+                lambda raw: parse_critic_findings(raw, committed_digest=committed_digest, critic_family=cfg.critic_family),
+            )
         except Exception as exc:
             if isinstance(exc, SchemaError) and "artifact_digest" in str(exc):
                 raise
@@ -554,9 +585,11 @@ class V5Workflow:
             _claim_tuple(cfg.holdout_config), prior_resolved=prior_res,
         )
         try:
-            merged = merge_critic_closure(
-                self._critic_closure_fn(cl_prompt, repair_dir, digest_b),
-                ledger_a=cur_ledger, committed_digest=digest_b, critic_family=cfg.critic_family,
+            merged = self._call_critic_json(
+                self._critic_closure_fn, cl_prompt, repair_dir, digest_b,
+                lambda raw: merge_critic_closure(
+                    raw, ledger_a=cur_ledger, committed_digest=digest_b, critic_family=cfg.critic_family,
+                ),
             )
         except Exception as exc:
             return self._repair_fail(r_idx, f"closure_error: {_short_err(exc)}", receipt_path=rp)

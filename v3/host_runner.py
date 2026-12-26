@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -22,6 +23,7 @@ from v3.host_brief import run_preflight
 from v3.host_confront import (
     _sf,
     derive_cea_caps,
+    effective_trials,
     run_holdout_m3b,
     run_stage2a_preview_cea,
     validate_estimand_windows,
@@ -274,16 +276,11 @@ def _proxy(app_root, forb, timeout_s):
     return CleanroomForecastProxy(app_root, forbidden_roots=forb, timeout_s=timeout_s)
 
 
-def _eff_trials(cfg, manifest):
-    host = {t.trial_id for t in cfg.trial_specs}
-    return (*cfg.trial_specs, *(t for t in manifest.trials if t.trial_id not in host))
-
-
 def _vault_snap(ctx, fn):
     c = ctx.cfg
     return fn(
         ctx.vault_root, obs_holdout_df=c.obs_holdout_df, holdout_csv_path=c.holdout_csv_path,
-        heldout_trial_csv=c.heldout_trial_csv, trial_specs=_eff_trials(c, ctx.manifest),
+        heldout_trial_csv=c.heldout_trial_csv, trial_specs=effective_trials(c.trial_specs, ctx.manifest.trials)[0],
     )
 
 
@@ -477,8 +474,13 @@ def _s2a_ev(cfg, dig, ist, req=DEFAULT_REQUIRED_INVARIANTS):
     )
 
 
+_ESTIMAND_TOKEN_RE = re.compile(r"^[^{}\s|]+$")
+
+
 def _check_s2a_manifest(manifest, config):
     viols, retro_ids = validate_estimand_windows(manifest, config.holdout_origin)
+    if bad_eids := [e.estimand_id for e in manifest.estimands if not _ESTIMAND_TOKEN_RE.fullmatch(e.estimand_id)]:
+        viols.append(_sf("stage2a:estimands", f"estimand_id must be a clean token without whitespace/braces/'|': {bad_eids[:3]}"))
     if config.has_host_heldout_trial is False and any(t.is_heldout for t in manifest.trials):
         viols.append(_sf("stage2a:trials", "manifest declares is_heldout trial without host trial CSV"))
     return viols, retro_ids
