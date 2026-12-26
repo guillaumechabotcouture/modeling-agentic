@@ -31,11 +31,9 @@ from v3.schema import HypothesisRef, ManifestV2
 
 __all__ = [
     "artifact_convergence_stats",
-    "artifact_max_rhat",
     "audit_posterior_artifact",
     "audit_posterior_with_stats",
     "bulk_ess",
-    "compute_bundle_max_rhat",
     "save_posterior_netcdf",
     "split_rhat_rank_normalized",
 ]
@@ -417,26 +415,11 @@ def _pack_stats(rhats, esses, has_valid):
     return (None if rnf or not rhats else float(max(rhats))), rnf, (None if enf else float(min(esses))), enf
 
 
-def compute_bundle_max_rhat(bundle, manifest: ManifestV2, spec: HypothesisRef) -> float | None:
-    """Compute max split-R-hat across calibrated parameters (inf if non-finite, None if R-hat N/A)."""
-    _, valid = _audit_params(bundle, spec, manifest)
-    if not valid:
-        return None
-    has_ch = all(a.shape[0] >= 2 for a in valid.values()) and bundle.draw_coords is not None
-    rv, rnf, _, _ = _pack_stats(*_audit_sampling(bundle, valid, spec, PolicyThresholds(), True, has_ch)[1:], True)
-    return float("inf") if rnf else rv
-
-
 def artifact_convergence_stats(
     path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2
 ) -> tuple[float | None, bool, float | None, bool]:
     """Return JSON-safe (max_rhat, rhat_nonfinite, min_ess, ess_nonfinite) for an .nc or .npz artifact."""
     return audit_posterior_with_stats(path, spec=spec, manifest=manifest, policy=PolicyThresholds())[1]
-
-
-def artifact_max_rhat(path: str | Path, *, spec: HypothesisRef, manifest: ManifestV2) -> tuple[float | None, bool]:
-    """Return JSON-safe (finite max_rhat or None, rhat_nonfinite) for an .nc or .npz posterior artifact."""
-    return artifact_convergence_stats(path, spec=spec, manifest=manifest)[:2]
 
 
 def audit_posterior_with_stats(

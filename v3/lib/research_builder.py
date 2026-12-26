@@ -30,6 +30,7 @@ import pandas as pd
 import yaml
 
 from v3.lib.quickstart import render_quickstart
+from v3.lib.sprint_evaluator import _no_dup_pairs, _parse_finite_float, _reject_nonfinite
 from v3.schema import SchemaError
 
 HARNESS_MODES: tuple[str, ...] = (
@@ -168,26 +169,6 @@ _FULL_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\[.*\])\s*```\s*$", re.S | re.
 _FULL_OBJ_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(\{.*\})\s*```\s*$", re.S | re.I)
 
 
-def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise SchemaError(f"Duplicate JSON key: {k!r}")
-        out[k] = v
-    return out
-
-
-def _reject_json_const(tok: str) -> Any:
-    raise SchemaError(f"Non-standard JSON constant forbidden: {tok!r}")
-
-
-def _parse_finite_float(raw: str) -> float:
-    val = float(raw)
-    if not math.isfinite(val):
-        raise SchemaError(f"Non-finite JSON float forbidden: {raw!r}")
-    return val
-
-
 def _parse_strict_json(text: str, fence_re: re.Pattern[str], brackets: tuple[str, str], exp_t: type, label: str) -> Any:
     raw = str(text or "").strip()
     if not raw:
@@ -198,7 +179,7 @@ def _parse_strict_json(text: str, fence_re: re.Pattern[str], brackets: tuple[str
         raise SchemaError(f"{label} output must be ONLY valid JSON (no surrounding prose)")
     try:
         parsed = json.loads(
-            cand, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_json_const, parse_float=_parse_finite_float
+            cand, object_pairs_hook=_no_dup_pairs, parse_constant=_reject_nonfinite, parse_float=_parse_finite_float
         )
     except SchemaError:
         raise

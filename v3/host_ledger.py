@@ -73,8 +73,6 @@ __all__ = [
     "ledger_lock",
     "load_heldout_trial_rows",
     "load_ledger_strict",
-    "load_sealed_df",
-    "load_sealed_snapshot",
     "load_sealed_snapshot_bundle",
     "merge_critic_closure",
     "merge_stage2a_into",
@@ -279,15 +277,6 @@ def vault_data_digest(
     )[1]
 
 
-def load_sealed_snapshot(
-    vault_root, *, obs_holdout_df=None, holdout_csv_path=None, heldout_trial_csv=None, trial_specs=(),
-):
-    """Read sealed holdout once and return (DataFrame, canonical SHA-256 digest) from the same snapshot."""
-    return _vault_snapshot_core(
-        vault_root, obs_holdout_df, holdout_csv_path, heldout_trial_csv, trial_specs, load_df=True,
-    )
-
-
 def load_sealed_snapshot_bundle(
     vault_root, *, obs_holdout_df=None, holdout_csv_path=None, heldout_trial_csv=None, trial_specs=(),
 ):
@@ -295,11 +284,6 @@ def load_sealed_snapshot_bundle(
     return _vault_snapshot_core(
         vault_root, obs_holdout_df, holdout_csv_path, heldout_trial_csv, trial_specs, load_df=True, load_trials=True,
     )
-
-
-def load_sealed_df(vault_root, *, obs_holdout_df=None, holdout_csv_path=None, heldout_trial_csv=None):
-    """Load sealed holdout DataFrame after write-ahead reservation."""
-    return _vault_snapshot_core(vault_root, obs_holdout_df, holdout_csv_path, heldout_trial_csv, (), load_df=True)[0]
 
 
 def compute_eval_fingerprint(spec_map, holdout_data_digest):

@@ -22,7 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from tests.test_v5_phase2_host_runner import _build_valid_bundle
 from tests.test_v5_stage1_and_dmb_export import _write_stage1_staging
 from v3.error_codes import CheckState, FailureCode, PolicyThresholds, StudyVerdict, Violation
-from v3.host_ledger import hash_bytes, load_sealed_snapshot, merge_stage2a_into
+from v3.host_ledger import hash_bytes, load_sealed_snapshot_bundle, merge_stage2a_into
 from v3.host_runner import (
     HoldoutEvalConfig,
     Stage2aEvalConfig,
@@ -297,7 +297,7 @@ def test_stage1_canonicalizes_whitespace_and_leading_zero_strata_consistently(tm
     spec_p = seal_stage1_acquisition(stg, app, state, vault)
     bundle = load_v5_study_bundle(spec_p, app_dir=app, state_dir=state)
     _check(set(bundle.stage2a_config.obs_train_df["stratum"].tolist()) == {"001", "ALPHA"}, "Train strata not normalized")
-    ho_df, _ = load_sealed_snapshot(vault, holdout_csv_path=bundle.holdout_config.holdout_csv_path)
+    ho_df, _, _ = load_sealed_snapshot_bundle(vault, holdout_csv_path=bundle.holdout_config.holdout_csv_path)
     _check(ho_df is not None and ho_df["stratum"].tolist() == ["001", "001"], f"Holdout strata coerced/corrupted: {ho_df}")
 
 
