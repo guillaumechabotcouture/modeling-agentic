@@ -332,32 +332,3 @@ def decide(
 
     verdict = _final_verdict(claim_tiers, reasons, open_pivotal, restrict_v)
     return StudyDecision(verdict, True, claim_tiers, blocking, restrict_v, open_pivotal, tuple(reasons))
-
-
-def _group_violation_codes(violations: Sequence[Violation]) -> str:
-    if not violations:
-        return "none"
-    counts: dict[str, int] = {}
-    for v in violations:
-        counts[v.code.value] = counts.get(v.code.value, 0) + 1
-    return ", ".join(f"{code}×{n}" if n > 1 else code for code, n in counts.items())
-
-
-def format_decision_summary(decision: StudyDecision) -> str:
-    """Format an already-computed StudyDecision into concise human-readable prose."""
-    blocking_txt = _group_violation_codes(decision.blocking_violations)
-    restrict_txt = _group_violation_codes(decision.restricting_violations)
-    pivotal_txt = ", ".join(f.finding_id for f in decision.open_pivotal_findings) or "none"
-    lines = [
-        f"Verdict: {decision.verdict.value}",
-        f"Stage-2a Unlock Allowed: {decision.stage2a_unlock_allowed}",
-        f"Blocking Violations ({len(decision.blocking_violations)}): {blocking_txt}",
-        f"Restricting Violations ({len(decision.restricting_violations)}): {restrict_txt}",
-        f"Open Pivotal Findings ({len(decision.open_pivotal_findings)}): {pivotal_txt}",
-    ]
-    if decision.claim_tiers:
-        tiers = ", ".join(f"{cid}={tier.value}" for cid, tier in sorted(decision.claim_tiers.items()))
-        lines.append(f"Claim Tiers: {tiers}")
-    if decision.reasons:
-        lines.append("Reasons: " + "; ".join(decision.reasons))
-    return "\n".join(lines)
