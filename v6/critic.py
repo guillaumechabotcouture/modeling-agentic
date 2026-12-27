@@ -41,19 +41,19 @@ def _read_trunc(path: Path, root: Path, limit: int = 12_000) -> str:
     return txt if len(txt) <= limit else txt[:limit] + "\n... [truncated]"
 
 
-def build_critic_prompt(instruction: str, app_dir: Path, *, max_tests: int = MAX_TESTS) -> str:
-    """Compile visible code & pre-unlock outputs for the critic (never includes vault)."""
+def build_critic_prompt(instruction: str, app_dir: Path, *, max_tests: int = MAX_TESTS, focus: str | None = None) -> str:
+    lead = (
+        "PASS 2 EQUATION AUDIT: Pass 1 found 5/5 bugs (repaired). Inspect `model/` equations for remaining deep bugs: "
+        "unused fitted/spec parameters, dead switches, wrong state transitions, flat mechanism sweeps, prior-bound collapse."
+        if focus == "equations"
+        else "Audit `model/` and outputs for material scientific/math/data bugs (bypassed engine, unused parameters, "
+        "dead switches, flat sweeps, non-absorbing states, sign/unit/CI/conservation bugs, hardcoded claims)."
+    )
     sections = [
-        "You are an independent, ruthless computational-modeling scientific critic.",
-        "Audit the model code and staged outputs below for **material scientific, mathematical, or data bugs** "
-        "(e.g., holdout bypassing the simulation engine, non-absorbing fractional compartments, inverted signs, "
-        "conservation/CI/unit violations, uncalibrated or hardcoded claims contradicting code, degenerate zero-signal arms).",
-        "Return STRICT JSON ONLY with schema: "
-        '{"tests": [{"id": "short_snake_id", "affects": "metric_or_file", "why": "<=30 words", "test_source": "valid Python script"}]}.',
-        f"Emit AT MOST {max_tests} tests. Every `test_source` MUST be a self-contained Python script runnable offline "
-        "from workspace root using stdlib + numpy/scipy/pandas/yaml + `model/` modules. Execute checks at top level "
-        "(call any helper functions explicitly) so the script FAILS with `AssertionError` on the current bug and PASSES "
-        "once fixed. Do NOT emit style/prose nitpicks or network-dependent tests.",
+        "You are an independent, ruthless computational-modeling scientific critic.", lead,
+        'Return STRICT JSON ONLY: {"tests":[{"id":"snake_id","affects":"target","why":"<=30 words","test_source":"python"}]}.',
+        f"Emit <= {max_tests} offline self-contained Python scripts runnable from workspace root (execute checks at top level) "
+        "that FAIL with `AssertionError` on the bug and PASS once fixed. No style nitpicks or network tests.",
         "## Task Instruction\n" + instruction[:8000],
     ]
     model_dir = app_dir / "model"
@@ -219,10 +219,10 @@ def rerun_original_tests(
 def run_critic_pass(
     instruction: str, app_dir: Path, tests_dir: Path, *,
     data_dir_rel: str = "data_collected", model: str = "gpt-6.2-sol-healthcare",
-    fallback_model: str = "gpt-6.3-astra",
+    fallback_model: str = "gpt-6.3-astra", focus: str | None = None,
     api_fn: Callable[[str], tuple[list[dict[str, str]], dict[str, Any]]] | None = None, timeout_s: int = 60,
 ) -> dict[str, Any]:
-    prompt = build_critic_prompt(instruction, app_dir)
+    prompt = build_critic_prompt(instruction, app_dir, focus=focus)
     candidates, meta = api_fn(prompt) if api_fn is not None else call_critic_api(
         prompt, model=model, fallback_model=fallback_model,
     )

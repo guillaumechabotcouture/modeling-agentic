@@ -167,7 +167,10 @@ def run_monitored_claude(
     rc: int | None = 1
 
     with stream_path.open("w", encoding="utf-8") as lf:
-        proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+            stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
+        )
         pgid = proc.pid
         try:
             while (rc := proc.poll()) is None:
