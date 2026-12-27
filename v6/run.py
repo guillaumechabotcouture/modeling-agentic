@@ -139,7 +139,7 @@ def run_study(
             nudge = build_res.nudge_message or f"Previous turn exited rc={build_res.rc}; finalize complete outputs."
             _run_turn("01b_wrapup", nudge_wrapup_prompt(nudge), 600, 720, session_id)
 
-        # 2. PRE-FREEZE CRITIC + 1 REPAIR TURN (never sees vault)
+        # 2. PRE-FREEZE CRITIC (+ conditional 2nd equation-audit pass if Pass 1 saturates 5/5)
         if not skip_critic:
             cpass = run_critic_pass(
                 instruction, app_dir, critic_dir, data_dir_rel=data_dir_rel,
@@ -153,6 +153,18 @@ def run_study(
             if accepted and session_id and _budget_ok():
                 _run_turn("02_critic_repair", critic_repair_prompt(accepted), 900, 1200, session_id)
                 receipt["critic"]["post_repair"] = rerun_original_tests(accepted, app_dir, critic_dir, data_dir_rel=data_dir_rel)
+                if len(accepted) >= 5 and _budget_ok():
+                    cpass2 = run_critic_pass(
+                        instruction, app_dir, critic_dir / "pass2", data_dir_rel=data_dir_rel,
+                        model=critic_model, fallback_model=critic_fallback_model, focus="equations",
+                    )
+                    acc2 = cpass2["accepted"]
+                    receipt["critic"]["pass2"] = {"meta": cpass2["meta"], "n_accepted": len(acc2), "n_dropped": len(cpass2["dropped"])}
+                    if acc2 and _budget_ok():
+                        _run_turn("02c_critic_repair_2", critic_repair_prompt(acc2), 720, 960, session_id)
+                        receipt["critic"]["pass2"]["post_repair"] = rerun_original_tests(
+                            accepted + acc2, app_dir, critic_dir, data_dir_rel=data_dir_rel,
+                        )
 
         # 3. PRE-FREEZE REPRO SMOKE (mandatory before freeze/unlock; preserves holdout look if broken)
         pre_repro = check_offline_replay(app_dir, data_dir_rel=data_dir_rel, timeout_s=repro_timeout_s)
@@ -178,20 +190,28 @@ def run_study(
         apply_release_boundary(app_dir, audit, vault_dir=vault_dir, quarantine_pre_unlock_prose=True)
         receipt.update({k: audit[k] for k in ("verdict", "reasons", "holdout_looks", "metrics", "trial_results")})
 
-        # 6. POST-UNLOCK WRITE-UP (zero model edits allowed) + RE-ENFORCE RELEASE BOUNDARY
+        def _escalate_if_abstained() -> None:
+            nonlocal audit
+            if audit["verdict"] == "RELEASED" and _detect_scientist_abstention(app_dir):
+                audit = {**audit, "verdict": "WITHHELD", "reasons": list(audit["reasons"]) + ["post_unlock_scientist_withheld"]}
+                write_json(vault_dir / "host_audit.json", audit)
+                receipt.update({"verdict": audit["verdict"], "reasons": audit["reasons"]})
+
+        # 6. POST-UNLOCK WRITE-UP (zero model edits allowed; one-way RELEASED -> WITHHELD escalation honored)
         if session_id and _budget_ok():
             _run_turn("03_writeup", post_unlock_writeup_prompt(audit), 600, 780, session_id)
+            _escalate_if_abstained()
             apply_release_boundary(app_dir, audit, vault_dir=vault_dir)
 
         # 7. VERIFY (6 structural checks against host-private vault + at most 1 output-only fix turn)
-        vkw = {"vault_dir": vault_dir, "expected_audit": audit, "data_dir_rel": data_dir_rel,
-               "require_bibliography": not has_vault, "repro_timeout_s": repro_timeout_s}
-        vrep = verify_workspace(app_dir, **vkw)
+        vkw = {"vault_dir": vault_dir, "data_dir_rel": data_dir_rel, "require_bibliography": not has_vault}
+        vrep = verify_workspace(app_dir, expected_audit=audit, repro_timeout_s=repro_timeout_s, **vkw)
         if not vrep["ok"] and session_id and _budget_ok():
             fail_map = {k: vrep["checks"][k] for k in vrep["failed"]}
             _run_turn("04_verify_fix", verify_fix_prompt(fail_map, frozen_model=True), 420, 600, session_id)
+            _escalate_if_abstained()
             apply_release_boundary(app_dir, audit, vault_dir=vault_dir)
-            vrep = verify_workspace(app_dir, **vkw)
+            vrep = verify_workspace(app_dir, expected_audit=audit, repro_timeout_s=repro_timeout_s, **vkw)
         if not vrep["ok"] and (out_sc := app_dir / "output" / "scenarios.csv").is_file():
             expl = app_dir / "output" / "exploratory"
             expl.mkdir(parents=True, exist_ok=True)
@@ -227,12 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     ):
         ap.add_argument(flg, **kw)
     rec = run_study(**vars(ap.parse_args(argv)))
-    print(
-        f"[v6] DONE status={rec['status']} verdict={rec['verdict']} "
-        f"verify_ok={rec['verify']['ok']} cost=${rec['total_cost_usd']:.2f} elapsed={rec['elapsed_s']}s",
-        flush=True,
-    )
-    return 0 if rec["verify"]["ok"] else 1
+    st, vd, ok = rec["status"], rec["verdict"], rec["verify"]["ok"]
+    print(f"[v6] DONE status={st} verdict={vd} verify_ok={ok} cost=${rec['total_cost_usd']:.2f} elapsed={rec['elapsed_s']}s", flush=True)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

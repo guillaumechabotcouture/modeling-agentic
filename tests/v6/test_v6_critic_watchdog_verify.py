@@ -285,3 +285,54 @@ def test_run_study_e2e_sealed_trap_disjoint_state_and_pre_repro_gate(tmp_path: P
     assert rec["holdout_looks"] == 1 and rec["verify"]["ok"], f"Verify failed: {rec['verify']}"
     assert not (tmp_path / "ws" / "output" / "scenarios.csv").exists()
     assert (tmp_path / "ws" / "output" / "exploratory" / "scenarios.csv").is_file()
+
+
+def test_v601_common_key_replay_extra_units_col_and_post_unlock_withhold(tmp_path: Path) -> None:
+    """v6.0.1 regressions: extra metadata column in repro scenarios.csv passes parity; post-unlock withhold escalates."""
+    from v6.critic import build_critic_prompt
+
+    app = tmp_path / "app"
+    for d in (app / "model", app / "output", app / "policy", app / "data_collected"):
+        d.mkdir(parents=True)
+    (app / "policy" / "scenarios.csv").write_text(
+        "scenario,metric,perspective,point,ci_low,ci_high\nsq,p_int,hs,0.25,0.20,0.30\n", encoding="utf-8",
+    )
+    (app / "model" / "reproduce.py").write_text(
+        "import os, pathlib\n"
+        "(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv').write_text("
+        "'scenario,metric,perspective,units,point,ci_low,ci_high\\nsq,p_int,hs,probability,0.25,0.20,0.30\\n')\n",
+        encoding="utf-8",
+    )
+    rep = check_offline_replay(app, data_dir_rel="data_collected", timeout_s=15)
+    assert rep["passed"] and rep["matched"] == 1 and rep["total"] == 1
+    assert "PASS 2 EQUATION AUDIT" in build_critic_prompt("instr", app, focus="equations")
+
+    # One-way post-unlock escalation: RELEASED -> WITHHELD if scientist sets WITHHOLD during 03_writeup
+    instr = tmp_path / "instr.md"
+    instr.write_text("# Open-web study\n", encoding="utf-8")
+    fake_cl = tmp_path / "fake_cl_wh"
+    fake_cl.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, sys\nargs = sys.argv[1:]\ncwd = pathlib.Path.cwd()\n"
+        "if '--resume' not in args:\n"
+        "    (cwd / 'model' / 'reproduce.py').write_text("
+        "\"import os, pathlib\\n(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv')"
+        ".write_text('scenario,metric,point\\\\na,m,10\\\\n')\\n\")\n"
+        "    (cwd / 'policy' / 'scenarios.csv').write_text('scenario,metric,point\\na,m,10\\n')\n"
+        "    (cwd / 'output' / 'calibration_fit.csv').write_text("
+        "'period,stratum,metric,observed,modeled,ci_low,ci_high,split\\n2020,all,y,10,10,8,12,train\\n2021,all,y,12,11.5,9,14,val\\n')\n"
+        "    (cwd / 'output' / 'bibliography.json').write_text(json.dumps({'papers': [{'id': 'paper1', 'doi': '10.1/a'}]}))\n"
+        "    (cwd / 'output' / 'answer.json').write_text(json.dumps({'decision': 'ADOPT', 'scalar_outputs': {'x': 1.0}}))\n"
+        "else:\n"
+        "    (cwd / 'output' / 'report.md').write_text('# Withheld post-freeze [@paper1]\\n')\n"
+        "    (cwd / 'output' / 'answer.json').write_text(json.dumps({'decision': 'WITHHOLD_ADOPTION_RECOMMENDATION'}))\n"
+        "print(json.dumps({'type':'result','session_id':'s-wh','total_cost_usd':0.01,'num_turns':1}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cl.chmod(fake_cl.stat().st_mode | stat.S_IXUSR)
+    rec = run_study(
+        instruction_path=instr, workspace_dir=tmp_path / "ws_wh", state_dir=tmp_path / "st_wh",
+        claude_bin=str(fake_cl), skip_critic=True,
+    )
+    assert rec["verdict"] == "WITHHELD" and "post_unlock_scientist_withheld" in rec["reasons"]
+    assert rec["verify"]["ok"], f"Expected 6/6 verify after post-unlock withhold, got {rec['verify']}"
+    assert not (tmp_path / "ws_wh" / "output" / "scenarios.csv").exists()

@@ -39,9 +39,11 @@ def build_phase_prompt(
         "writing to `DMB_OUT_DIR` in <120s (save fitted draws under `model/` so replay recomputes outputs without "
         "re-running long MCMC/SMC chains).\n"
         "- **Clean Machine-Readable Outputs:** Strictly valid JSON (`allow_nan=False`, never `NaN`/`Infinity`); "
-        "flat finite top-level headline numbers in `answer.json[\"scalar_outputs\"]`; format `calibration.json` "
-        "`identifiability` (if present) as a JSON object/dict; reference bibliography IDs/DOIs directly in "
-        "`report.md` (e.g. `[@id]` or DOI).\n"
+        "use exact scenario, metric, and parameter names and base units stated in the task instruction across "
+        "`scenarios.csv`, `calibration.json` (with explicit top-level fitted summary values), `model_spec.yaml`, and "
+        "`answer.json[\"scalar_outputs\"]` (flat finite top-level headline numbers; do not rename keys or rescale "
+        "counts to thousands); format `calibration.json[\"identifiability\"]` (if present) as a JSON object/dict; "
+        "reference bibliography IDs/DOIs directly in `report.md` (e.g. `[@id]` or DOI).\n"
     )
 
 
@@ -93,7 +95,9 @@ def post_unlock_writeup_prompt(audit: dict[str, Any]) -> str:
         f"```json\n{summary_json}\n```\n"
         "**Do NOT edit frozen `model/`, `policy/`, or `output/forecast.csv`.** Write final `output/report.md`, "
         "`output/publication_brief.md`, `output/answer.json` (with flat finite top-level `scalar_outputs`), "
-        "and `output/sensitivity.json` citing bibliography IDs/DOIs."
+        "and `output/sensitivity.json` citing bibliography IDs/DOIs. Keep `report.md` strictly reconciled with "
+        "frozen `model/` outputs; if you discover a material post-freeze bug in `model/`, do NOT ship an "
+        "unreconciled patch — set `answer.json[\"decision\"] = \"WITHHOLD_ADOPTION_RECOMMENDATION\"` and document it."
     )
 
 

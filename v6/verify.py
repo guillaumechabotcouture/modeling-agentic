@@ -70,20 +70,23 @@ def check_strict_json(app_dir: Path) -> dict[str, Any]:
     return {"passed": checked > 0 and not bad, "checked": checked, "errors": bad}
 
 
-def _load_scenario_map(csv_path: Path) -> tuple[dict[tuple[tuple[str, str], ...], float], int]:
+def _load_scenario_map(
+    csv_path: Path, key_cols: list[str] | None = None,
+) -> tuple[dict[tuple[tuple[str, str], ...], float], int, list[str]]:
     out, dups = {}, 0
     if not csv_path.is_file() or csv_path.is_symlink():
-        return out, 0
+        return out, 0, []
     with csv_path.open(encoding="utf-8", errors="replace", newline="") as fh:
         rdr = csv.DictReader(fh)
-        key_cols = [c for c in (rdr.fieldnames or []) if c.lower() not in SCENARIO_VALUE_COLS]
+        kcols = key_cols if key_cols is not None else [c.lower() for c in (rdr.fieldnames or []) if c.lower() not in SCENARIO_VALUE_COLS]
         for r in rdr:
-            val = _to_float(r.get("point") if r.get("point") not in (None, "") else (r.get("value") or r.get("median")))
+            low = {str(k or "").lower(): v for k, v in r.items()}
+            val = _to_float(low.get("point") if low.get("point") not in (None, "") else (low.get("value") or low.get("median")))
             if val is not None:
-                k = tuple((c.lower(), str(r.get(c) or "").strip().lower()) for c in key_cols)
+                k = tuple((c, str(low.get(c) or "").strip().lower()) for c in kcols)
                 dups += int(k in out)
                 out[k] = val
-    return out, dups
+    return out, dups, kcols
 
 
 def check_offline_replay(
@@ -121,7 +124,14 @@ def check_offline_replay(
                                          ws_copy / "policy/scenarios.csv") if p.is_file() and not p.is_symlink()), None)
             if rep_scen is None:
                 return {"passed": False, "detail": "scenarios.csv submitted but reproduce.py did not regenerate it"}
-            (ma, da), (mb, db) = _load_scenario_map(sub_scen), _load_scenario_map(rep_scen)
+            ma, da, sk = _load_scenario_map(sub_scen)
+            mb, db, rk = _load_scenario_map(rep_scen)
+            common = [c for c in sk if c in set(rk)]
+            if not common:
+                return {"passed": False, "detail": "submitted and reproduced scenarios.csv share no key columns"}
+            if sk != rk:
+                ma, da, _ = _load_scenario_map(sub_scen, common)
+                mb, db, _ = _load_scenario_map(rep_scen, common)
             if not ma or da > 0 or db > 0:
                 return {"passed": False, "detail": f"invalid scenarios.csv (rows={len(ma)}, dups={da}/{db})"}
             matched = sum(1 for k, va in ma.items() if k in mb and abs(va - mb[k]) <= max(rel_tol * abs(va), 1e-9))
