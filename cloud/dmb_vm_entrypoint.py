@@ -314,7 +314,7 @@ def stage_prepared_intake_into_app(prepared_intake_dir: Path, app_dir: Path) -> 
 
 def configure_acquire_cache_env(args: argparse.Namespace, env: dict[str, str]) -> dict[str, str]:
     """Propagate optional Stage-1 HTTP acquisition cache (L1/L2 Azure Blob) settings into VM env."""
-    if getattr(args, "agent", "v3") == "bare":
+    if getattr(args, "agent", "v3") in ("bare", "v6"):
         return env
     mode = str(getattr(args, "acquire_cache_mode", "") or "").strip()
     prefix = str(getattr(args, "acquire_cache_blob_prefix", "") or "").strip()
@@ -396,7 +396,7 @@ def _prune_ephemeral_caches(
                 handoff_rels = {str(k).lstrip("/") for k in hdoc["files"] if isinstance(k, str)}
         except Exception:
             pass
-    prune_model_scratch = (agent_mode != "bare")
+    prune_model_scratch = (agent_mode not in ("bare", "v6"))
 
     # 1. Remove compiled cache directories anywhere outside data_collected/, plus model/_cache (only if free of .py/frozen/handoff files)
     for d in sorted((p for p in app_dir.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
@@ -603,7 +603,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Coiled Linux VM entrypoint for modeling-agentic v3/v4 DMB studies")
     ap.add_argument("--instruction-file", required=True, help="Path to blinded instruction.md")
     ap.add_argument("--task-id", required=True, help="DMB task identifier (recorded in vm_run_summary.json)")
-    ap.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Agent runtime: v3 exoskeleton or unconstrained bare Claude CLI")
+    ap.add_argument(
+        "--agent", choices=["v3", "bare", "v6"], default="v3",
+        help="Agent runtime: v3 exoskeleton, unconstrained bare Claude CLI, or v6 thin trust shell",
+    )
     ap.add_argument("--job-out", default=os.environ.get("JOB_OUT", ""), help="Output root synced by cloud/vm_job.py")
     ap.add_argument("--state-dir", default=str(Path.home() / ".ma_v3_state"), help="Private non-/tmp state dir outside app/ and v3_logs/")
     ap.add_argument("--builder", default="claude")
@@ -661,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.agent == "bare" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or args.local_data_dir or getattr(args, "pre_access_holdout_seal", None) or getattr(args, "intervention_contract", None)):
         raise SystemExit("--agent bare cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, --local-data-dir, --pre-access-holdout-seal, or --intervention-contract")
+    if args.agent == "v6" and (args.canary_check or args.micro_smoke or args.stop_after or args.prepared_intake_dir or getattr(args, "intervention_contract", None)):
+        raise SystemExit("--agent v6 cannot be combined with --canary-check, --micro-smoke, --stop-after, --prepared-intake-dir, or --intervention-contract")
     if args.prepared_intake_dir and args.local_data_dir:
         raise SystemExit("--local-data-dir cannot be combined with --prepared-intake-dir")
     t0 = time.monotonic()
@@ -687,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
         "MKL_NUM_THREADS": str(omp),
         "NUMEXPR_NUM_THREADS": str(omp),
     })
-    if args.agent != "bare":
+    if args.agent == "v3":
         configure_acquire_cache_env(args, env)
     else:
         for k in (
@@ -703,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
     cli_info: dict[str, Any] = {"omp_threads": omp, "cpu_count": os.cpu_count()}
     if not args.skip_cli_bootstrap:
         ensure_python_deps()
-        if args.agent == "bare" or args.builder == "claude" or args.critic == "claude":
+        if args.agent in ("bare", "v6") or args.builder == "claude" or args.critic == "claude":
             cli_info["claude_bin"] = ensure_claude_cli(env, bin_dir)
         if args.agent == "v3" and (args.builder == "codex" or args.critic == "codex"):
             cli_info["codex_bin"] = ensure_codex_cli(env, bin_dir, codex_version=args.codex_version)
@@ -780,6 +785,102 @@ def main(argv: list[str] | None = None) -> int:
         (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print(f"[dmb-vm] Finished BARE task={args.task_id} rc={bare_rc} timed_out={timed_out} repro_ok={repro_res.get('ok')} elapsed={summary['elapsed_s']}s", flush=True)
         return 0 if bare_rc == 0 else bare_rc
+
+    if args.agent == "v6":
+        v6_log_dir = job_out / "v6_logs"
+        v6_log_dir.mkdir(parents=True, exist_ok=True)
+        v6_state = state_dir / f"v6_{args.task_id}"
+        if v6_state.exists():
+            _rmtree_safe(v6_state)
+        v6_state.mkdir(parents=True, exist_ok=True)
+        app_link = Path("/app")
+        try:
+            if not app_link.exists() and not app_link.is_symlink():
+                app_link.symlink_to(app_dir)
+        except Exception:
+            pass
+        try:
+            use_app_link = app_link.exists() and app_link.resolve() == app_dir.resolve()
+        except OSError:
+            use_app_link = False
+        instr_src = Path(args.instruction_file).resolve()
+        instr_use = instr_src
+        if not use_app_link:
+            instr_txt = instr_src.read_text(encoding="utf-8").replace("/app/", str(app_dir) + "/").replace("`/app`", f"`{app_dir}`")
+            instr_use = v6_state / "instruction_rewritten.md"
+            instr_use.write_text(instr_txt, encoding="utf-8")
+        hard_s = max(600, int(args.run_deadline) - 1200) if int(args.run_deadline) > 1800 else max(60, int(args.run_deadline))
+        soft_s = max(30, int(hard_s * 0.65))
+        v6_cmd = [
+            sys.executable, "-m", "v6.run",
+            "--instruction", str(instr_use),
+            "--workspace", str(app_dir),
+            "--state-dir", str(v6_state),
+            "--model", args.builder_model,
+            "--critic-model", args.critic_model,
+            "--critic-fallback-model", args.critic_fallback_model,
+            "--claude-bin", cli_info.get("claude_bin") or shutil.which("claude", path=env.get("PATH", "")) or "claude",
+            "--soft-deadline-s", str(soft_s),
+            "--hard-deadline-s", str(hard_s),
+        ]
+        if args.max_budget_usd is not None:
+            v6_cmd.extend(["--max-budget-usd", str(args.max_budget_usd)])
+        if getattr(args, "local_data_dir", None):
+            raw_ld = Path(args.local_data_dir).expanduser()
+            cand_ld = raw_ld if raw_ld.exists() else (REPO_ROOT / raw_ld)
+            v6_cmd.extend(["--local-data-dir", str(cand_ld.resolve())])
+        if getattr(args, "pre_access_holdout_seal", None):
+            raw_sl = Path(args.pre_access_holdout_seal).expanduser()
+            cand_sl = raw_sl if raw_sl.exists() else (REPO_ROOT / raw_sl)
+            v6_cmd.extend(["--seal-yaml", str(cand_sl.resolve())])
+        print(
+            f"[dmb-vm] Launching V6 task={args.task_id} model={args.builder_model} "
+            f"critic={args.critic_model} soft={soft_s}s hard={hard_s}s",
+            flush=True,
+        )
+        run_log_path = v6_log_dir / "v6_run.log"
+        with run_log_path.open("w", encoding="utf-8") as log_fh:
+            proc_v6 = subprocess.Popen(
+                v6_cmd, cwd=str(REPO_ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, bufsize=1,
+            )
+            if proc_v6.stdout is not None:
+                for line in proc_v6.stdout:
+                    log_fh.write(line)
+                    log_fh.flush()
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+            v6_rc = proc_v6.wait()
+        rec_src = v6_state / "v6_run_receipt.json"
+        rec_doc: dict[str, Any] = {}
+        if rec_src.is_file():
+            shutil.copy2(rec_src, v6_log_dir / "v6_run_receipt.json")
+            try:
+                rec_doc = json.loads(rec_src.read_text(encoding="utf-8"))
+            except Exception:
+                rec_doc = {}
+        if (v6_state / "logs").is_dir():
+            for lf in sorted((v6_state / "logs").iterdir()):
+                if lf.is_file() and not lf.is_symlink():
+                    shutil.copy2(lf, v6_log_dir / lf.name)
+        prune_stats = _prune_ephemeral_caches(
+            app_dir, include_scratch_cache=bool(getattr(args, "include_scratch_cache", False)), agent_mode="v6",
+        )
+        log_gz_stats = _compress_log_archives(v6_log_dir)
+        summary = {
+            "task_id": args.task_id, "agent": "v6", "model": args.builder_model,
+            "critic_model": args.critic_model, "rc": v6_rc, "status": rec_doc.get("status"),
+            "verdict": rec_doc.get("verdict"), "verify_ok": bool((rec_doc.get("verify") or {}).get("ok")),
+            "holdout_looks": rec_doc.get("holdout_looks"), "total_cost_usd": rec_doc.get("total_cost_usd"),
+            "elapsed_s": round(time.monotonic() - t0, 1),
+            "storage_cleanup": {"pruned_cache": prune_stats, "compressed_logs": log_gz_stats}, "cli_info": cli_info,
+        }
+        (job_out / "vm_run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"[dmb-vm] Finished V6 task={args.task_id} rc={v6_rc} status={summary['status']} "
+            f"verdict={summary['verdict']} verify_ok={summary['verify_ok']} elapsed={summary['elapsed_s']}s",
+            flush=True,
+        )
+        return 0 if v6_rc == 0 else v6_rc
 
     if args.canary_check:
         # 1. Verify Linux prctl(PR_SET_NAME, b"v3-orch") + pkill -x python3 immunity LIVE on Azure Linux
