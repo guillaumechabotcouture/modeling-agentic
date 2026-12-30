@@ -102,7 +102,10 @@ def run_socratic_interrogation(
 ) -> dict[str, Any]:
     """Run a fresh-context Socratic modeling interrogation (multimodal if cards provided, else text)."""
     t0 = time.monotonic()
-    out_md.parent.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_md.expanduser().resolve()
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    if out_resolved.exists():
+        out_resolved.unlink()
     env_map = env or {}
     prompt = build_socratic_prompt(plain_english_brief, phase=phase)
 
@@ -110,11 +113,17 @@ def run_socratic_interrogation(
     anth_key = env_map.get("ANTHROPIC_API_KEY", "")
     if anth_key:
         content: list[dict[str, Any]] = []
+        dropped_cards = 0
         for png in (visual_card_paths or []):
             if png.is_file():
-                b64 = base64.b64encode(png.read_bytes()).decode("ascii")
-                content.append({"type": "text", "text": f"Visual Card: {png.name}"})
-                content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}})
+                try:
+                    b64 = base64.b64encode(png.read_bytes()).decode("ascii")
+                    content.append({"type": "text", "text": f"Visual Card: {png.name}"})
+                    content.append({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}})
+                except OSError:
+                    dropped_cards += 1
+            else:
+                dropped_cards += 1
         content.append({"type": "text", "text": prompt})
         req_body = json.dumps({
             "model": anthropic_model,
@@ -137,8 +146,8 @@ def run_socratic_interrogation(
                 j = json.loads(resp.read().decode("utf-8"))
             txt = "".join(b.get("text", "") for b in j.get("content", []) if b.get("type") == "text").strip()
             stop_reason = str(j.get("stop_reason") or "")
-            if txt and stop_reason not in ("refusal", "error"):
-                out_md.write_text(
+            if txt and stop_reason == "end_turn":
+                out_resolved.write_text(
                     f"# Socratic Modeling Interrogation ({phase}, {anthropic_model})\n\n" + txt,
                     encoding="utf-8",
                 )
@@ -146,14 +155,15 @@ def run_socratic_interrogation(
                     "critic": f"socratic_{anthropic_model}",
                     "rc": 0,
                     "elapsed_s": round(time.monotonic() - t0, 1),
-                    "output": str(out_md),
+                    "output": str(out_resolved),
                     "chars": len(txt),
+                    "visual_cards_dropped": dropped_cards > 0,
                 }
-            last_err = f"Anthropic empty/incomplete response (stop_reason={stop_reason!r})"
+            last_err = f"Anthropic empty/truncated response (stop_reason={stop_reason!r})"
         except Exception as ex:
             last_err = str(ex)
     else:
-        last_err = "No visual/Anthropic path attempted"
+        last_err = "No Anthropic key provided"
 
     # Fallback / text-first OpenAI Responses API path
     oai_key = env_map.get("OPENAI_API_KEY", "")
@@ -169,7 +179,7 @@ def run_socratic_interrogation(
             try:
                 with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                     j = json.loads(resp.read().decode("utf-8"))
-                status = str(j.get("status") or "completed")
+                status = str(j.get("status") or "")
                 parts = [
                     c.get("text", "")
                     for item in j.get("output", [])
@@ -179,12 +189,15 @@ def run_socratic_interrogation(
                 ]
                 txt = ("\n".join(parts).strip() or str(j.get("output_text") or "")).strip()
                 if txt and status == "completed":
-                    out_md.write_text(f"# Socratic Modeling Interrogation ({phase}, {mname})\n\n" + txt, encoding="utf-8")
+                    out_resolved.write_text(
+                        f"# Socratic Modeling Interrogation ({phase}, {mname})\n\n" + txt,
+                        encoding="utf-8",
+                    )
                     return {
                         "critic": f"socratic_{mname}",
                         "rc": 0,
                         "elapsed_s": round(time.monotonic() - t0, 1),
-                        "output": str(out_md),
+                        "output": str(out_resolved),
                         "chars": len(txt),
                         "visual_cards_dropped": bool(visual_card_paths),
                     }
@@ -192,5 +205,11 @@ def run_socratic_interrogation(
             except Exception as ex:
                 last_err = str(ex)
 
-    out_md.write_text(f"SKIPPED/ERROR: {last_err}\n", encoding="utf-8")
-    return {"critic": "socratic", "rc": 1, "elapsed_s": round(time.monotonic() - t0, 1), "output": str(out_md), "error": last_err}
+    out_resolved.write_text(f"SKIPPED/ERROR: {last_err}\n", encoding="utf-8")
+    return {
+        "critic": "socratic",
+        "rc": 1,
+        "elapsed_s": round(time.monotonic() - t0, 1),
+        "output": str(out_resolved),
+        "error": last_err,
+    }

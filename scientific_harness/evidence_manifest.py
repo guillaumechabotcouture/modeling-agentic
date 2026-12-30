@@ -5,7 +5,7 @@ Zero domain literals. Portable directly into any epidemiological modeling harnes
 from __future__ import annotations
 
 import hashlib
-import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -45,14 +45,18 @@ class EvidenceManifest:
         dev_informed: list[dict[str, str]] = []
 
         seen_ids: set[str] = set()
+        by_id: dict[str, EvidenceSourceSpec] = {}
         for src in self.sources:
             if not src.source_id.strip():
                 errors.append("Blank source_id encountered")
             elif src.source_id in seen_ids:
                 errors.append(f"Duplicate source_id: {src.source_id}")
             seen_ids.add(src.source_id)
+            by_id[src.source_id] = src
             if not src.raw_origin.strip():
                 errors.append(f"{src.source_id}: blank raw_origin")
+            if not src.builder_script.strip():
+                errors.append(f"{src.source_id}: blank builder_script")
             if not src.cutoff_column.strip():
                 errors.append(f"{src.source_id}: blank cutoff_column")
             if not src.roles_by_block:
@@ -64,10 +68,11 @@ class EvidenceManifest:
                     errors.append(f"{src.source_id}: invalid role '{role}' for block '{blk}'")
 
         fit_like = {"Fit", "Joint", "Given"}
+        # Build undirected reuse adjacency graph to detect direct AND transitive holdout contamination!
+        adj: dict[str, set[str]] = {sid: set() for sid in seen_ids}
         for src in self.sources:
             roles_list = list(src.roles_by_block.values())
             roles_vals = set(roles_list)
-            # Hard error: holdout contamination (same empirical source used for BOTH fitting AND holdout Check!)
             if "Check" in roles_vals and bool(roles_vals & fit_like):
                 errors.append(
                     f"{src.source_id}: holdout contamination — same source has both Fit/Joint/Given and Check roles"
@@ -96,6 +101,8 @@ class EvidenceManifest:
                 elif parent_id not in seen_ids:
                     errors.append(f"{src.source_id}: unknown reuses_records_from parent '{parent_id}'")
                 else:
+                    adj[src.source_id].add(parent_id)
+                    adj[parent_id].add(src.source_id)
                     reused_pairs.append({
                         "source_id": src.source_id,
                         "parent_source_id": parent_id,
@@ -110,6 +117,30 @@ class EvidenceManifest:
                     "note": src.development_informed_notes.strip(),
                 })
                 warnings.append(f"{src.source_id} flagged as development-informed: {src.development_informed_notes}")
+
+        # Connected-component check: any Check source sharing records (directly or transitively) with a Fit source fails!
+        visited: set[str] = set()
+        for sid in sorted(seen_ids):
+            if sid in visited:
+                continue
+            comp: list[str] = []
+            stack = [sid]
+            visited.add(sid)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in adj.get(cur, ()):
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack.append(nxt)
+            if len(comp) >= 2:
+                check_nodes = sorted(s for s in comp if "Check" in set(by_id[s].roles_by_block.values()))
+                fit_nodes = sorted(s for s in comp if bool(set(by_id[s].roles_by_block.values()) & fit_like))
+                if check_nodes and fit_nodes:
+                    errors.append(
+                        f"Transitive holdout contamination via reuses_records_from: "
+                        f"Check source(s) {check_nodes} share records with Fit/Joint/Given source(s) {fit_nodes}"
+                    )
 
         return {
             "pass": len(errors) == 0,
@@ -143,19 +174,51 @@ class EvidenceManifest:
         }
 
 
+def _is_pandas_obj(v: Any) -> bool:
+    mod = type(v).__module__
+    return (mod == "pandas" or mod.startswith("pandas.")) and hasattr(v, "to_numpy")
+
+
 def _update_hash_value(h: Any, v: Any, ctx: str) -> None:
     """Recursively hash supported deterministic scientific data types (strict, no truncated str fallback)."""
-    if v is None or isinstance(v, (bool, int, float, str)):
-        jb = json.dumps(v, sort_keys=True, allow_nan=False).encode("utf-8")
-        h.update(f"P:{type(v).__name__}:{len(jb)}:".encode("ascii"))
-        h.update(jb)
+    if v is None:
+        h.update(b"N:")
+        return
+    if isinstance(v, bool):
+        h.update(b"BOOL:1:" if v else b"BOOL:0:")
+        return
+    if isinstance(v, int):
+        ib = str(v).encode("ascii")
+        h.update(f"INT:{len(ib)}:".encode("ascii"))
+        h.update(ib)
+        return
+    if isinstance(v, float):
+        if math.isnan(v):
+            h.update(b"FLT:NaN:")
+        elif math.isinf(v):
+            h.update(b"FLT:+Inf:" if v > 0 else b"FLT:-Inf:")
+        else:
+            raw_f = np.float64(v).tobytes()
+            h.update(b"FLT:8:")
+            h.update(raw_f)
+        return
+    if isinstance(v, str):
+        sb = v.encode("utf-8")
+        h.update(f"STR:{len(sb)}:".encode("ascii"))
+        h.update(sb)
         return
     if isinstance(v, (bytes, bytearray)):
         h.update(f"B:{len(v)}:".encode("ascii"))
         h.update(v)
         return
     if isinstance(v, np.generic):
-        _update_hash_value(h, v.item(), ctx)
+        h.update(f"NP:{v.dtype.str}:".encode("ascii"))
+        if v.dtype == object:
+            _update_hash_value(h, v.item(), ctx)
+        else:
+            raw = v.tobytes()
+            h.update(f"{len(raw)}:".encode("ascii"))
+            h.update(raw)
         return
     if isinstance(v, np.ndarray):
         h.update(f"A:{v.dtype.str}:{v.shape}:".encode("ascii"))
@@ -167,15 +230,27 @@ def _update_hash_value(h: Any, v: Any, ctx: str) -> None:
             h.update(f"{len(raw)}:".encode("ascii"))
             h.update(raw)
         return
-    # Pandas DataFrame / Series support without hard-importing pandas
-    mod = type(v).__module__
-    if mod.startswith("pandas.") and hasattr(v, "to_numpy"):
-        h.update(f"PD:{type(v).__name__}:".encode("ascii"))
-        if hasattr(v, "columns"):
-            _update_hash_value(h, list(v.columns), f"{ctx}.columns")
+    # Pandas DataFrame / Series (compatible with pandas 2.x and 3.x; hashes column-by-column preserving dtypes!)
+    if _is_pandas_obj(v):
+        cls_name = type(v).__name__
+        h.update(f"PD:{cls_name}:".encode("ascii"))
         if hasattr(v, "index"):
             _update_hash_value(h, v.index.to_numpy(), f"{ctx}.index")
-        _update_hash_value(h, v.to_numpy(), f"{ctx}.values")
+        if hasattr(v, "columns"):
+            cols = list(v.columns)
+            h.update(f"COLS:{len(cols)}:".encode("ascii"))
+            for ci, col in enumerate(cols):
+                _update_hash_value(h, col, f"{ctx}.col[{ci}]")
+                ser = v.iloc[:, ci]
+                h.update(f"DTYPE:{str(ser.dtype)}:".encode("ascii"))
+                _update_hash_value(h, ser.to_numpy(), f"{ctx}.col[{ci}].vals")
+        else:
+            h.update(f"DTYPE:{str(getattr(v, 'dtype', ''))}:".encode("ascii"))
+            _update_hash_value(h, v.to_numpy(), f"{ctx}.vals")
+        return
+    # Handle pandas NA / NaT cleanly without hard-importing pandas
+    if type(v).__module__.startswith("pandas") and type(v).__name__ in ("NAType", "NaTType"):
+        h.update(f"PDNA:{type(v).__name__}:".encode("ascii"))
         return
     if isinstance(v, (list, tuple)):
         h.update(f"L:{type(v).__name__}:{len(v)}:".encode("ascii"))
@@ -183,11 +258,12 @@ def _update_hash_value(h: Any, v: Any, ctx: str) -> None:
             _update_hash_value(h, item, f"{ctx}[{idx}]")
         return
     if isinstance(v, Mapping):
-        items = sorted(((str(k), val) for k, val in v.items()), key=lambda kv: kv[0])
+        # Preserve exact key types via deterministic (type_name, repr) sort + typed key hashing
+        items = sorted(v.items(), key=lambda kv: (type(kv[0]).__name__, repr(kv[0])))
         h.update(f"M:{len(items)}:".encode("ascii"))
         for k, val in items:
             _update_hash_value(h, k, f"{ctx}.key")
-            _update_hash_value(h, val, f"{ctx}[{k}]")
+            _update_hash_value(h, val, f"{ctx}[{k!r}]")
         return
     raise TypeError(f"Unsupported non-deterministic type `{type(v).__name__}` in hash_array_bundle at `{ctx}`")
 

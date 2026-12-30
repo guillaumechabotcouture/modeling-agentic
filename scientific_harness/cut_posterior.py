@@ -1,9 +1,9 @@
 """Domain-agnostic Block-Triangular Cut-Posterior Engine & Convergence Diagnostics.
 
-Implements Carmona & Nicholls (2020) equal-weight cut propagation, exact 1D numerical quadrature,
-strict conditional rank-normalized split R-hat / Vehtari et al. (2021) bulk & quantile-indicator
-tail ESS (never pooling across upstream conditional targets!), and Single-Path Feedback Ablation
-accounting.
+Implements Carmona & Nicholls (2020) equal-weight cut propagation, exact piecewise-linear 1D
+quadrature with analytic quadratic CDF inversion, strict conditional rank-normalized split
+R-hat / Vehtari et al. (2021) bulk & quantile-indicator tail ESS (never pooling across upstream
+conditional targets!), and Single-Path Feedback Ablation accounting.
 
 Zero domain literals.
 """
@@ -15,6 +15,29 @@ from typing import Any, Callable
 import numpy as np
 from scipy.special import ndtri
 from scipy.stats import rankdata
+
+
+def _invert_piecewise_linear_cdf(q: float, g: np.ndarray, p: np.ndarray, cdf: np.ndarray, z: float) -> float:
+    """Exact analytic quantile inversion for a continuous piecewise-linear density on grid g."""
+    if q <= 0.0:
+        return float(g[0])
+    if q >= 1.0:
+        return float(g[-1])
+    i = int(np.searchsorted(cdf, q, side="right")) - 1
+    i = max(0, min(i, len(g) - 2))
+    rem_area = (q - float(cdf[i])) * z
+    dg = float(g[i + 1] - g[i])
+    p0 = float(p[i])
+    p1 = float(p[i + 1])
+    dp = p1 - p0
+    # Solve dg * (p0 * u + 0.5 * dp * u^2) = rem_area for u in [0, 1]
+    if abs(dp) <= 1e-14 * max(p0 + p1, 1.0):
+        u = rem_area / max(dg * p0, 1e-300)
+    else:
+        disc = max(p0 * p0 + 2.0 * dp * (rem_area / max(dg, 1e-300)), 0.0)
+        u = (-p0 + math.sqrt(disc)) / dp
+    u = max(0.0, min(1.0, u))
+    return float(g[i] + u * dg)
 
 
 def quadrature_1d_posterior(
@@ -37,7 +60,6 @@ def quadrature_1d_posterior(
     lp_max = float(np.max(lps))
     p = np.exp(np.clip(lps - lp_max, -700.0, 0.0))
 
-    # Exact cumulative trapezoidal CDF for continuous piecewise-linear density
     dg = np.diff(g)
     seg = 0.5 * (p[:-1] + p[1:]) * dg
     z = float(np.sum(seg))
@@ -46,22 +68,26 @@ def quadrature_1d_posterior(
     cdf = np.concatenate(([0.0], np.cumsum(seg) / z))
     cdf[-1] = 1.0
 
-    # Matching trapezoidal quadrature weights (sum(w) == 1.0 identically)
-    dx = np.empty_like(g)
-    dx[0] = 0.5 * dg[0]
-    dx[-1] = 0.5 * dg[-1]
-    if len(g) > 2:
-        dx[1:-1] = 0.5 * (dg[:-1] + dg[1:])
-    w = (p * dx) / z
+    # Exact first and second moments of the continuous piecewise-linear density on each segment
+    # Int_{g0}^{g1} x * p(x) dx = dg * (g0*(2*p0 + p1) + g1*(p0 + 2*p1)) / 6
+    g0, g1 = g[:-1], g[1:]
+    p0, p1 = p[:-1], p[1:]
+    mean = float(np.sum(dg * (g0 * (2.0 * p0 + p1) + g1 * (p0 + 2.0 * p1)) / 6.0)) / z
+    # Int_{0}^{1} (g0 + dg*u - mean)^2 * (p0 + (p1-p0)*u) dg du via exact 3-point Gauss-Legendre
+    gl_u = np.array([0.5 - math.sqrt(0.15), 0.5, 0.5 + math.sqrt(0.15)], dtype=np.float64)
+    gl_w = np.array([5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0], dtype=np.float64)
+    x_gl = g0[:, None] + dg[:, None] * gl_u[None, :]
+    p_gl = p0[:, None] + (p1 - p0)[:, None] * gl_u[None, :]
+    var = float(np.sum(dg[:, None] * gl_w[None, :] * p_gl * ((x_gl - mean) ** 2))) / z
+    sd = math.sqrt(max(var, 0.0))
 
     q_probs = (np.arange(n_stratified, dtype=np.float64) + 0.5) / float(n_stratified)
-    strat_draws = [float(np.interp(qp, cdf, g)) for qp in q_probs]
-    mean = float(np.sum(w * g))
-    sd = math.sqrt(max(float(np.sum(w * (g - mean) ** 2)), 0.0))
+    strat_draws = [_invert_piecewise_linear_cdf(float(qp), g, p, cdf, z) for qp in q_probs]
+    qs = [round(_invert_piecewise_linear_cdf(q, g, p, cdf, z), 6) for q in (0.05, 0.50, 0.95)]
     return {
         "mean": round(mean, 6),
         "sd": round(sd, 6),
-        "q05_50_95": [round(float(np.interp(q, cdf, g)), 6) for q in (0.05, 0.50, 0.95)],
+        "q05_50_95": qs,
         "map_x": round(float(g[int(np.argmax(lps))]), 6),
         "map_lp": round(lp_max, 4),
         "log_z": round(lp_max + math.log(max(z, 1e-300)), 4),
@@ -98,13 +124,11 @@ def _split_rhat_and_ess_1d(chains_2d: np.ndarray) -> tuple[float, float]:
     w_var = float(np.mean(ch_vars))
     b_var = float(n * np.var(ch_means, ddof=1))
     if w_var <= 1e-18:
-        # Constant identical chains carry zero effective draws; separated constant chains fail R-hat.
         return (1.0 if b_var <= 1e-18 else float("inf")), 0.0
 
     var_hat = ((n - 1.0) / n) * w_var + (1.0 / n) * b_var
     rhat = math.sqrt(max(var_hat / w_var, 1.0))
 
-    # Fast FFT autocovariance per split chain (Vehtari et al. 2021 Eq. 10)
     acov_mean = np.zeros(n, dtype=np.float64)
     nfft = 1 << int(math.ceil(math.log2(2 * n)))
     for i in range(m):
@@ -116,7 +140,7 @@ def _split_rhat_and_ess_1d(chains_2d: np.ndarray) -> tuple[float, float]:
 
     rho = 1.0 - (w_var - acov_mean) / max(var_hat, 1e-18)
     rho[0] = 1.0
-    # Geyer (1992) monotone initial positive sequence
+    # Geyer (1992) monotone initial positive sequence (allows super-efficient antithetic ESS > M*N)
     tau = -1.0
     prev_pk = float("inf")
     for k in range(0, n - 1, 2):
@@ -126,9 +150,9 @@ def _split_rhat_and_ess_1d(chains_2d: np.ndarray) -> tuple[float, float]:
         pk = min(pk, prev_pk)
         prev_pk = pk
         tau += 2.0 * pk
-    tau = max(tau, 1.0)
-    ess = float(m * n) / tau
-    return float(rhat), float(min(ess, float(m * n)))
+    # Stan/Vehtari stability floor: cap super-efficiency at 1 / (M*N) >= 1 / (log10(M*N) * M*N) -> tau >= 1/(4)
+    ess = float(m * n) / max(tau, 1.0 / max(math.log10(float(m * n)), 1.0))
+    return float(rhat), float(ess)
 
 
 def conditional_chain_diagnostics(chains_3d: np.ndarray, param_names: list[str] | None = None) -> dict[str, Any]:
@@ -221,17 +245,16 @@ def combine_equal_weight_cut_summaries(per_upstream_draws: list[np.ndarray]) -> 
         w_list.append(np.full(len(a), (1.0 / k) / len(a), dtype=np.float64))
     all_v = np.concatenate(vals_list)
     all_w = np.concatenate(w_list)
-    order = np.argsort(all_v, kind="mergesort")
-    sv = all_v[order]
-    sw = np.cumsum(all_w[order])
-    sw /= max(float(sw[-1]), 1e-12)
     mean = float(np.mean(per_k_means))
     var_tot = float(np.sum(all_w * (all_v - mean) ** 2))
 
-    # Exact midpoint empirical CDF (unbiased for both 2-point mixtures and continuous samples)
-    sorted_w = all_w[order]
-    sw_mid = sw - 0.5 * sorted_w
-    qs = [round(float(np.interp(q, sw_mid, sv)), 6) for q in (0.05, 0.50, 0.95)]
+    # Consolidate equal support values BEFORE midpoint CDF interpolation so uneven replication
+    # (e.g. [[0]*10, [10]]) never distorts weighted quantiles!
+    uniq_v, inv = np.unique(all_v, return_inverse=True)
+    uniq_w = np.bincount(inv, weights=all_w).astype(np.float64)
+    uniq_w /= max(float(np.sum(uniq_w)), 1e-12)
+    sw_mid = np.cumsum(uniq_w) - 0.5 * uniq_w
+    qs = [round(float(np.interp(q, sw_mid, uniq_v)), 6) for q in (0.05, 0.50, 0.95)]
     return {
         "n_upstream_cuts": k,
         "mean": round(mean, 6),
@@ -253,13 +276,26 @@ def summarize_feedback_shift(
         if pname not in alt_stats:
             continue
         a_s = alt_stats[pname]
-        cut_sd = max(float(cs["sd"]), 1e-9)
-        shift_sd = (float(a_s["mean"]) - float(cs["mean"])) / cut_sd
-        width_ratio = float(a_s["sd"]) / cut_sd
+        c_m, c_sd = float(cs["mean"]), float(cs["sd"])
+        a_m, a_sd = float(a_s["mean"]), float(a_s["sd"])
+        if not (math.isfinite(c_m) and math.isfinite(c_sd) and math.isfinite(a_m) and math.isfinite(a_sd)):
+            rows.append({
+                "param": pname,
+                "cut_mean": c_m,
+                "alt_mean": a_m,
+                "shift_in_cut_sds": float("nan"),
+                "sd_ratio_alt_over_cut": float("nan"),
+                "flagged_gt_thresh": True,
+            })
+            flagged.append(pname)
+            continue
+        cut_sd = max(c_sd, 1e-9)
+        shift_sd = (a_m - c_m) / cut_sd
+        width_ratio = a_sd / cut_sd
         row = {
             "param": pname,
-            "cut_mean": round(float(cs["mean"]), 5),
-            "alt_mean": round(float(a_s["mean"]), 5),
+            "cut_mean": round(c_m, 5),
+            "alt_mean": round(a_m, 5),
             "shift_in_cut_sds": round(shift_sd, 3),
             "sd_ratio_alt_over_cut": round(width_ratio, 3),
             "flagged_gt_thresh": abs(shift_sd) > flag_sd_thresh,

@@ -86,15 +86,20 @@ def run_blind_forensic_audit(
             "error": str(exc),
         }
 
-    if not out_resolved.is_file() or not out_resolved.read_text(encoding="utf-8").strip():
-        out_resolved.write_text(cp.stdout or cp.stderr or "", encoding="utf-8")
-    txt = out_resolved.read_text(encoding="utf-8") if out_resolved.is_file() else ""
-    rc = int(cp.returncode) if txt.strip() else max(int(cp.returncode), 1)
+    # Never treat stderr diagnostics as a valid audit report!
+    report_txt = out_resolved.read_text(encoding="utf-8") if out_resolved.is_file() else ""
+    if not report_txt.strip() and (cp.stdout or "").strip():
+        report_txt = cp.stdout
+        out_resolved.write_text(report_txt, encoding="utf-8")
+    has_report = bool(report_txt.strip())
+    rc = int(cp.returncode) if has_report else max(int(cp.returncode), 1)
+    if not has_report:
+        out_resolved.write_text(f"FORENSIC AUDIT EMPTY OUTPUT (rc={rc}):\n{cp.stderr or ''}\n", encoding="utf-8")
     return {
         "auditor": "blind_forensic_codex",
         "model": model,
         "rc": rc,
         "elapsed_s": round(time.monotonic() - t0, 1),
         "output": str(out_resolved),
-        "chars": len(txt),
+        "chars": len(report_txt) if has_report else 0,
     }

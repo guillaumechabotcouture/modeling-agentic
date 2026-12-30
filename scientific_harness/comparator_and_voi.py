@@ -11,12 +11,15 @@ Zero domain literals.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 import numpy as np
+
+_MISSING = object()
 
 
 def _flatten_cfg(cfg: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -45,7 +48,10 @@ def verify_one_factor_comparators(
     violations: list[str] = []
     for cid, cfg in comparators.items():
         c_flat = {k: v for k, v in _flatten_cfg(cfg).items() if k.split(".")[0] not in ignored_keys}
-        changed = [k for k in set(ref_flat) | set(c_flat) if ref_flat.get(k) != c_flat.get(k)]
+        changed = [
+            k for k in set(ref_flat) | set(c_flat)
+            if ref_flat.get(k, _MISSING) != c_flat.get(k, _MISSING)
+        ]
         diffs[cid] = sorted(changed)
         if len(changed) != 1:
             violations.append(f"{cid}: expected exactly 1 changed field vs reference, got {len(changed)} ({changed})")
@@ -72,7 +78,7 @@ def check_posterior_screen_drift(
 
 @dataclass(frozen=True)
 class PureObservableBundle:
-    """Immutable, type-enforced container holding ONLY forward-simulated observable study records.
+    """Immutable, picklable container holding ONLY forward-simulated observable study records.
 
     By construction, VOI study scoring accepts ONLY `PureObservableBundle` instances—never raw
     parameter dicts or latent states. All observable values must be finite floats.
@@ -92,6 +98,15 @@ class PureObservableBundle:
         object.__setattr__(self, "draw_index", int(self.draw_index))
         object.__setattr__(self, "model_id", str(self.model_id))
         object.__setattr__(self, "observables", MappingProxyType(clean))
+
+    def __getstate__(self) -> tuple[int, str, dict[str, float]]:
+        return (self.draw_index, self.model_id, dict(self.observables))
+
+    def __setstate__(self, state: tuple[int, str, dict[str, float]]) -> None:
+        idx, mid, obs = state
+        object.__setattr__(self, "draw_index", int(idx))
+        object.__setattr__(self, "model_id", str(mid))
+        object.__setattr__(self, "observables", MappingProxyType(dict(obs)))
 
 
 def build_pure_observable_bundle(
@@ -128,6 +143,11 @@ def find_pareto_undominated_arms(
     return hull
 
 
+def _study_seed(base_seed: int, study_id: str) -> int:
+    digest = hashlib.sha256(f"{base_seed}:{study_id}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
 def compute_crossfit_evpi_evsi(
     bundles: list[PureObservableBundle],
     arm_names: list[str],
@@ -144,13 +164,13 @@ def compute_crossfit_evpi_evsi(
 ) -> dict[str, Any]:
     """Repeated split-half cross-fitted EVPI & Leave-One-Out per-dataset Bayesian EVSI.
 
-    For each simulated study dataset y_{i,m} = mu_i + eps_{i,m} (m = 16 antithetic pairs per draw),
-    computes exact Leave-One-Out row-normalized Bayesian posterior weights w_loo(j | y_{i,m}) over
-    j != i (preventing self-matching posterior collapse on worthless high-dimensional studies!),
-    selects a*(y_{i,m}) = argmax_a (w_loo @ u_sel), and evaluates on the true generating draw i's
-    held-out utility u_ev[i, a*(y_{i,m})] - u_ev[i, a0]. Guarantees exact deterministic
-    evsi_raw <= evpi_raw, consistent prior no-info baseline, Kish posterior ESS reporting, and
-    exact signed identity (EVSI - Cost == ENBS).
+    For each simulated study dataset y_{i,m} = mu_i + eps_{i,m} (8 antithetic pairs = 16 simulated
+    datasets per draw, with study-order-independent RNG), computes exact Leave-One-Out
+    row-normalized Bayesian posterior weights w_loo(j | y_{i,m}) over j != i (preventing
+    self-matching posterior collapse!), selects a*(y_{i,m}) = argmax_a (w_loo @ u_sel), and
+    evaluates on the true generating draw i's held-out utility u_ev[i, a*(y_{i,m})] - u_ev[i, a0].
+    Guarantees deterministic evsi_raw <= evpi_raw, consistent prior no-info baseline, Kish
+    posterior ESS reporting, and exact float-consistent EVSI - Cost == ENBS.
     """
     out_arr = np.asarray(outcome_draws, dtype=np.float64)
     cost_arr = np.asarray(cost_draws, dtype=np.float64)
@@ -166,6 +186,8 @@ def compute_crossfit_evpi_evsi(
         raise ValueError("n_splits must be >= 1")
     if delay_horizon_mo <= 0.0 or not math.isfinite(delay_horizon_mo):
         raise ValueError("delay_horizon_mo must be finite and > 0")
+    if not (math.isfinite(lambda_outcome_musd) and math.isfinite(v_morbidity_musd)):
+        raise ValueError("lambda_outcome_musd and v_morbidity_musd must be finite")
     if not (np.all(np.isfinite(out_arr)) and np.all(np.isfinite(cost_arr)) and np.all(np.isfinite(morb_arr))):
         raise ValueError("outcome_draws, cost_draws, and morbidity_draws must be finite")
     if len(bundles) != n_d or len(arm_names) != n_a:
@@ -182,6 +204,12 @@ def compute_crossfit_evpi_evsi(
         if sid in seen_sids:
             raise ValueError(f"Duplicate study_id: `{sid}`")
         seen_sids.add(sid)
+        delay_mo = float(st.get("delay_mo", 0.0))
+        cost_st = float(st["cost_musd"])
+        if not math.isfinite(delay_mo) or delay_mo < 0.0:
+            raise ValueError(f"Study `{sid}` requires finite delay_mo >= 0, got {delay_mo}")
+        if not math.isfinite(cost_st):
+            raise ValueError(f"Study `{sid}` requires finite cost_musd, got {cost_st}")
         for k, sd in st["obs_specs"]:
             sd_f = float(sd)
             if sd_f <= 0.0 or not math.isfinite(sd_f):
@@ -194,9 +222,9 @@ def compute_crossfit_evpi_evsi(
     no_info_arm_idx = int(np.argmax(np.mean(u_bar, axis=0)))
     evpi_raw = float(np.mean(np.max(u_bar, axis=1) - u_bar[:, no_info_arm_idx]))
 
-    rng = np.random.default_rng(seed)
+    rng_splits = np.random.default_rng(seed)
     half = m_r // 2
-    splits = [rng.permutation(m_r) for _ in range(n_splits)]
+    splits = [rng_splits.permutation(m_r) for _ in range(n_splits)]
     ua_list = [np.mean(u_full[:, :, p[:half]], axis=2) for p in splits]
     ub_list = [np.mean(u_full[:, :, p[half:2 * half]], axis=2) for p in splits]
 
@@ -228,18 +256,18 @@ def compute_crossfit_evpi_evsi(
             med_ess = float(n_d)
             ev_arr = np.zeros(n_splits, dtype=np.float64)
         else:
+            st_rng = np.random.default_rng(_study_seed(seed, sid))
             mat = np.zeros((n_d, len(specs)), dtype=np.float64)
             for j, (k, sd) in enumerate(specs):
                 mat[:, j] = np.array([b.observables[k] for b in bundles], dtype=np.float64) / float(sd)
             w_loo = np.empty((m_noise, n_d, n_d), dtype=np.float64)
             ess_mat = np.empty((m_noise, n_d), dtype=np.float64)
             for p_idx in range(m_pairs):
-                eps = rng.standard_normal(mat.shape)
+                eps = st_rng.standard_normal(mat.shape)
                 for sgn_i, sgn in enumerate((1.0, -1.0)):
                     y_sim = mat + sgn * eps
                     diff = y_sim[:, None, :] - mat[None, :, :]
                     ll = -0.5 * np.sum(diff * diff, axis=2)
-                    # Leave-One-Out (exclude generating draw i from its own posterior!)
                     np.fill_diagonal(ll, -np.inf)
                     ll -= np.max(ll, axis=1, keepdims=True)
                     w_m = np.exp(ll)
@@ -251,7 +279,6 @@ def compute_crossfit_evpi_evsi(
             med_ess = float(np.median(ess_mat))
             eu_post = w_loo @ u_bar  # (M, n_d, n_a)
             best_post = np.argmax(eu_post, axis=2)  # (M, n_d)
-            # Pointwise u_bar[i, best_post] <= max_a u_bar[i, a] => exact EVSI_raw <= EVPI_raw!
             evsi_r = max(0.0, float(np.mean(u_bar[draw_idx_grid, best_post] - u_bar[:, no_info_arm_idx][None, :])))
             p_switch = float(np.mean(best_post != no_info_arm_idx))
 
@@ -273,11 +300,11 @@ def compute_crossfit_evpi_evsi(
         studies_out[sid] = {
             "cost_musd": cost_st,
             "delay_mo": delay_mo,
-            "evsi_raw_delay_adj_musd": round(evsi_r * delay_mult, 6),
+            "evsi_raw_delay_adj_musd": float(evsi_r * delay_mult),
             "p_switch_decision": round(p_switch, 4),
-            "evsi_cf_signed_delay_adj_mean_musd": round(ev_mean, 6),
-            "enbs_cf_signed_mean_musd": round(en_mean, 6),
-            "split_sd_musd": round(sd_val, 6),
+            "evsi_cf_signed_delay_adj_mean_musd": ev_mean,
+            "enbs_cf_signed_mean_musd": en_mean,
+            "split_sd_musd": sd_val,
             "median_posterior_ess": round(med_ess, 2),
             "low_ess_warning": bool(len(specs) > 0 and med_ess < 10.0),
         }
@@ -288,8 +315,8 @@ def compute_crossfit_evpi_evsi(
         "delay_horizon_mo": float(delay_horizon_mo),
         "arms_evaluated": list(arm_names),
         "no_info_optimal_arm": arm_names[no_info_arm_idx],
-        "evpi_raw_musd": round(evpi_raw, 6),
-        "evpi_cf_signed_mean_musd": round(float(np.mean(evpi_splits)), 6),
-        "evpi_cf_signed_split_sd_musd": round(float(np.std(evpi_splits, ddof=1)) if n_splits > 1 else 0.0, 6),
+        "evpi_raw_musd": evpi_raw,
+        "evpi_cf_signed_mean_musd": float(np.mean(evpi_splits)),
+        "evpi_cf_signed_split_sd_musd": float(np.std(evpi_splits, ddof=1)) if n_splits > 1 else 0.0,
         "studies": studies_out,
     }
