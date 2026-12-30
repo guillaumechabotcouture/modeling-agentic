@@ -33,8 +33,9 @@ def build_phase_prompt(instruction: str, *, soft_minutes: int, hard_minutes: int
         "- **Fast Offline Replay (`<120s`):** `model/reproduce.py` runs offline (`DMB_DATA_DIR` -> `DMB_OUT_DIR`) in <120s "
         "(save fitted draws under `model/` so replay recomputes without long chains).\n"
         "- **Clean Machine-Readable Outputs:** Strictly valid JSON (`allow_nan=False`); keep exact task scenario/metric/parameter names "
-        "and base units across `scenarios.csv`, `calibration.json` (explicit top-level summaries; `identifiability` as dict if present), "
-        "`model_spec.yaml`, and flat finite `answer.json[\"scalar_outputs\"]`; cite bibliography IDs/DOIs in `report.md` (`[@id]`).\n"
+        "and base units (do not rename keys or rescale counts to thousands) across `scenarios.csv`, `calibration.json` "
+        "(explicit top-level summaries; `identifiability` as dict if present), `model_spec.yaml`, and flat finite "
+        "`answer.json[\"scalar_outputs\"]`; cite bibliography IDs/DOIs in `report.md` (`[@id]`).\n"
     )
 
 

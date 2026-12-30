@@ -352,8 +352,9 @@ def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns
         "    assert abs(cap_val - 7.0) < 1e-6, f'Expected 70% build cap 7.0, got {cap_val}'\n"
         "    print(json.dumps({'type': 'system', 'session_id': 'sess-cap'}), flush=True)\n"
         "    sys.exit(1)\n"
-        "assert abs(cap_val - 10.0) < 1e-6, f'Expected full cap 10.0 on resumed turn, got {cap_val}'\n"
         "if not (cwd / 'model' / 'reproduce.py').exists():\n"
+        "    # Resumed 01b_wrapup gets ONLY remaining $3.00 ($10.00 - $7.00 unsaved build share)!\n"
+        "    assert abs(cap_val - 3.0) < 1e-6, f'Expected remaining cap 3.0 on wrapup, got {cap_val}'\n"
         "    (cwd / 'model' / 'reproduce.py').write_text("
         "\"import os, pathlib\\n(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv')"
         ".write_text('scenario,metric,point\\\\na,m,10\\\\n')\\n\")\n"
@@ -363,6 +364,8 @@ def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns
         "    (cwd / 'output' / 'bibliography.json').write_text(json.dumps({'papers': [{'id': 'paper1', 'doi': '10.1/a'}]}))\n"
         "    (cwd / 'output' / 'answer.json').write_text(json.dumps({'decision': 'ADOPT', 'scalar_outputs': {'x': 1.0}}))\n"
         "else:\n"
+        "    # Resumed 03_writeup gets ONLY remaining $1.50 ($10.00 - ($7.00 unsaved + $1.50 wrapup))!\n"
+        "    assert abs(cap_val - 1.5) < 1e-6, f'Expected remaining cap 1.5 on writeup, got {cap_val}'\n"
         "    (cwd / 'output' / 'report.md').write_text('# Final report [@paper1]\\n')\n"
         "    (cwd / 'output' / 'publication_brief.md').write_text('# Brief\\n')\n"
         "print(json.dumps({'type': 'result', 'session_id': 'sess-cap', 'total_cost_usd': 1.5, 'num_turns': 2}), flush=True)\n",
@@ -376,8 +379,8 @@ def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns
     phase_names = [p["phase"] for p in rec["phases"]]
     assert "01b_wrapup" in phase_names and "03_writeup" in phase_names, f"Follow-up turns skipped: {phase_names}"
     assert "01_build" in rec["cost_unknown_phases"]
-    # Proves the 70% build share ($7.00) was charged even when resumed turn reported only $1.50!
-    assert rec["total_cost_usd"] == pytest.approx(7.0)
+    # Conservative total = $7.00 unsaved build share + $1.50 resumed session total = $8.50 <= $10.00!
+    assert rec["total_cost_usd"] == pytest.approx(8.5)
     assert rec["status"] == "completed" and rec["verify"]["ok"], f"Expected completed/ok, got {rec}"
 
     # Repeated unknown cost on a RESUMED turn must fail closed at full cap ($10.00) so no further turns run!

@@ -85,7 +85,7 @@ def run_study(
         "critic": {"skipped": skip_critic}, "pre_repro": {}, "verify": {"ok": False, "failed": []},
         "n_frozen_files": 0, "total_cost_usd": 0.0, "cost_unknown_phases": [], "phases": [],
     }
-    total_cost = 0.0
+    total_cost, unsaved = 0.0, 0.0
     try:
         for d in (app_dir, app_dir / "model", app_dir / "policy", app_dir / "output", vault_dir, logs_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -107,8 +107,8 @@ def run_study(
         def _run_turn(
             name: str, prompt: str, soft_s: int, hard_s: int, sid: str | None, *, graces: int = 0, share: float = 1.0,
         ) -> WatchdogResult:
-            nonlocal total_cost
-            turn_cap = round(max(0.01, max_budget_usd * share), 2) if (max_budget_usd is not None and not sid) else max_budget_usd
+            nonlocal total_cost, unsaved
+            turn_cap = None if max_budget_usd is None else round(max(0.01, max_budget_usd * share - total_cost), 2)
             res = run_monitored_claude(
                 _claude_cmd(
                     prompt, model=model, claude_bin=claude_bin, session_id=sid,
@@ -118,10 +118,11 @@ def run_study(
                 soft_deadline_s=soft_s, hard_deadline_s=hard_s, max_graces=graces,
             )
             if isinstance(res.cost_usd, (int, float)):
-                total_cost = max(total_cost, float(res.cost_usd)) if sid else (total_cost + float(res.cost_usd))
+                total_cost = max(total_cost, unsaved + float(res.cost_usd)) if sid else (total_cost + float(res.cost_usd))
             else:
                 receipt["cost_unknown_phases"].append(name)
-                total_cost = max(total_cost, turn_cap) if turn_cap is not None else total_cost
+                if turn_cap is not None:
+                    total_cost = unsaved = max_budget_usd if sid else turn_cap
             receipt["phases"].append({
                 "phase": name, "rc": res.rc, "elapsed_s": res.elapsed_s, "cost_usd": res.cost_usd,
                 "timed_out": res.timed_out, "hard_stopped": res.hard_stopped,
