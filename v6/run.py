@@ -85,7 +85,7 @@ def run_study(
         "critic": {"skipped": skip_critic}, "pre_repro": {}, "verify": {"ok": False, "failed": []},
         "n_frozen_files": 0, "total_cost_usd": 0.0, "cost_unknown_phases": [], "phases": [],
     }
-    total_cost = 0.0
+    total_cost, unsaved = 0.0, 0.0
     try:
         for d in (app_dir, app_dir / "model", app_dir / "policy", app_dir / "output", vault_dir, logs_dir):
             d.mkdir(parents=True, exist_ok=True)
@@ -94,21 +94,21 @@ def run_study(
             vault_state = apply_pre_access_seal(
                 local_data_dir, seal_yaml, app_dir / "local_data", vault_dir, workspace_dir=app_dir,
             )
-            vault_idx_rel: str | None = "local_data/vault_index.csv"
         else:
             (app_dir / "data_collected").mkdir(parents=True, exist_ok=True)
             vault_state = init_public_retrospective_vault(vault_dir, workspace_dir=app_dir)
-            vault_idx_rel = None
         receipt.update({"seal_mode": vault_state["seal_mode"], "seal_isolation": vault_state["seal_isolation"]})
         env = _build_scientist_env()
         use_bare = has_vault and bool(env.get("ANTHROPIC_API_KEY", "").strip())
 
         def _budget_ok() -> bool:
-            return max_budget_usd is None or (not receipt["cost_unknown_phases"] and total_cost < max_budget_usd)
+            return max_budget_usd is None or total_cost < max_budget_usd
 
-        def _run_turn(name: str, prompt: str, soft_s: int, hard_s: int, sid: str | None, *, graces: int = 0) -> WatchdogResult:
-            nonlocal total_cost
-            turn_cap = max_budget_usd if sid else (max(0.01, max_budget_usd - total_cost) if max_budget_usd is not None else None)
+        def _run_turn(
+            name: str, prompt: str, soft_s: int, hard_s: int, sid: str | None, *, graces: int = 0, share: float = 1.0,
+        ) -> WatchdogResult:
+            nonlocal total_cost, unsaved
+            turn_cap = None if max_budget_usd is None else round(max(0.01, max_budget_usd * share - total_cost), 2)
             res = run_monitored_claude(
                 _claude_cmd(
                     prompt, model=model, claude_bin=claude_bin, session_id=sid,
@@ -118,9 +118,11 @@ def run_study(
                 soft_deadline_s=soft_s, hard_deadline_s=hard_s, max_graces=graces,
             )
             if isinstance(res.cost_usd, (int, float)):
-                total_cost = max(total_cost, float(res.cost_usd)) if sid else (total_cost + float(res.cost_usd))
+                total_cost = max(total_cost, unsaved + float(res.cost_usd)) if sid else (total_cost + float(res.cost_usd))
             else:
                 receipt["cost_unknown_phases"].append(name)
+                if turn_cap is not None:
+                    total_cost = unsaved = max_budget_usd if sid else turn_cap
             receipt["phases"].append({
                 "phase": name, "rc": res.rc, "elapsed_s": res.elapsed_s, "cost_usd": res.cost_usd,
                 "timed_out": res.timed_out, "hard_stopped": res.hard_stopped,
@@ -128,12 +130,12 @@ def run_study(
             })
             return res
 
-        # 1. BUILD (+LLM progress watchdog grace)
+        # 1. BUILD (+LLM progress watchdog grace; 70% cap share reserves room for wrapup/repair/writeup)
         build_prompt = build_phase_prompt(
             instruction, soft_minutes=max(1, soft_deadline_s // 60),
-            hard_minutes=max(2, hard_deadline_s // 60), has_vault=has_vault, vault_index_rel=vault_idx_rel,
+            hard_minutes=max(2, hard_deadline_s // 60), has_vault=has_vault,
         )
-        build_res = _run_turn("01_build", build_prompt, soft_deadline_s, hard_deadline_s, None, graces=2)
+        build_res = _run_turn("01_build", build_prompt, soft_deadline_s, hard_deadline_s, None, graces=2, share=0.70)
         session_id = build_res.session_id
         if session_id and _budget_ok() and not build_res.hard_stopped and (build_res.timed_out or build_res.rc != 0):
             nudge = build_res.nudge_message or f"Previous turn exited rc={build_res.rc}; finalize complete outputs."

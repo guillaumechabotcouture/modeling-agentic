@@ -5,14 +5,12 @@ import json
 from typing import Any
 
 
-def build_phase_prompt(
-    instruction: str, *, soft_minutes: int, hard_minutes: int, has_vault: bool, vault_index_rel: str | None = None,
-) -> str:
+def build_phase_prompt(instruction: str, *, soft_minutes: int, hard_minutes: int, has_vault: bool) -> str:
     """Wrap the verbatim task instruction with minimal, non-intrusive custody & replay rules."""
     if has_vault:
         vault_note = (
-            f"\n- **Physical Pre-Access Seal:** Holdout/trial outcomes are physically sealed outside your workspace. "
-            f"Inspect `{vault_index_rel}` for exact `(file, row, column, role)` targets and write pre-unlock "
+            "\n- **Physical Pre-Access Seal:** Holdout/trial outcomes are physically sealed outside your workspace. "
+            "Inspect `local_data/vault_index.csv` for exact `(file, row, column, role)` targets and write pre-unlock "
             "predictions for every listed `(file, row, column)` to `output/forecast.csv` with exact columns "
             "`target,role,file,row,column,point,lo95,hi95` before finishing this phase. Do NOT guess or fabricate "
             "held-out values; predict strictly from visible data."
@@ -25,25 +23,19 @@ def build_phase_prompt(
             "honestly without claiming pre-access blinding)."
         )
     return (
-        f"{instruction.strip()}\n\n"
-        "---\n"
-        "## Operational Custody & Reproducibility Contract\n"
-        f"- **Time Budget:** Soft target **{soft_minutes} min** (hard cap **{hard_minutes} min**). Write complete "
-        "(non-quick) deliverables well before the soft limit.\n"
-        "- **Native Ownership:** Write clean scientific code under `model/` and native outputs under `output/` "
+        f"{instruction.strip()}\n\n---\n## Operational Custody & Reproducibility Contract\n"
+        f"- **Time Budget:** Soft target **{soft_minutes} min** (hard cap **{hard_minutes} min**); finish deliverables before soft limit.\n"
+        "- **Native Ownership:** Write scientific code under `model/` and outputs under `output/` "
         "(`model_spec.yaml`, `bibliography.json`, `calibration.json`, `calibration_fit.csv`, `sensitivity.json`, "
-        "`answer.json`, `report.md`). Stage candidate policy table at `policy/scenarios.csv` with columns "
-        "`scenario,metric,perspective,point,ci_low,ci_high` (the host promotes or quarantines it at release)."
+        "`answer.json`, `report.md`). Stage `policy/scenarios.csv` (`scenario,metric,perspective,point,ci_low,ci_high`; "
+        "host promotes or quarantines at release)."
         f"{vault_note}\n"
-        "- **Fast Offline Replay (`<120s`):** `model/reproduce.py` must run offline reading `DMB_DATA_DIR` and "
-        "writing to `DMB_OUT_DIR` in <120s (save fitted draws under `model/` so replay recomputes outputs without "
-        "re-running long MCMC/SMC chains).\n"
-        "- **Clean Machine-Readable Outputs:** Strictly valid JSON (`allow_nan=False`, never `NaN`/`Infinity`); "
-        "use exact scenario, metric, and parameter names and base units stated in the task instruction across "
-        "`scenarios.csv`, `calibration.json` (with explicit top-level fitted summary values), `model_spec.yaml`, and "
-        "`answer.json[\"scalar_outputs\"]` (flat finite top-level headline numbers; do not rename keys or rescale "
-        "counts to thousands); format `calibration.json[\"identifiability\"]` (if present) as a JSON object/dict; "
-        "reference bibliography IDs/DOIs directly in `report.md` (e.g. `[@id]` or DOI).\n"
+        "- **Fast Offline Replay (`<120s`):** `model/reproduce.py` runs offline (`DMB_DATA_DIR` -> `DMB_OUT_DIR`) in <120s "
+        "(save fitted draws under `model/` so replay recomputes without long chains).\n"
+        "- **Clean Machine-Readable Outputs:** Strictly valid JSON (`allow_nan=False`); keep exact task scenario/metric/parameter names "
+        "and base units (do not rename keys or rescale counts to thousands) across `scenarios.csv`, `calibration.json` "
+        "(explicit top-level summaries; `identifiability` as dict if present), `model_spec.yaml`, and flat finite "
+        "`answer.json[\"scalar_outputs\"]`; cite bibliography IDs/DOIs in `report.md` (`[@id]`).\n"
     )
 
 
