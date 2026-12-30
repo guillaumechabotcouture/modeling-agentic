@@ -208,8 +208,8 @@ def compute_crossfit_evpi_evsi(
         cost_st = float(st["cost_musd"])
         if not math.isfinite(delay_mo) or delay_mo < 0.0:
             raise ValueError(f"Study `{sid}` requires finite delay_mo >= 0, got {delay_mo}")
-        if not math.isfinite(cost_st):
-            raise ValueError(f"Study `{sid}` requires finite cost_musd, got {cost_st}")
+        if not math.isfinite(cost_st) or cost_st < 0.0:
+            raise ValueError(f"Study `{sid}` requires finite cost_musd >= 0, got {cost_st}")
         for k, sd in st["obs_specs"]:
             sd_f = float(sd)
             if sd_f <= 0.0 or not math.isfinite(sd_f):

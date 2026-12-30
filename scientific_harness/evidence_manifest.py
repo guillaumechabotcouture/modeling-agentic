@@ -179,6 +179,24 @@ def _is_pandas_obj(v: Any) -> bool:
     return (mod == "pandas" or mod.startswith("pandas.")) and hasattr(v, "to_numpy")
 
 
+def _hash_pandas_series_values(h: Any, ser: Any, ctx: str) -> None:
+    """Hash Series/column preserving nullable extension dtypes (e.g. Int64) without float64 downcast."""
+    h.update(f"DTYPE:{str(ser.dtype)}:".encode("ascii"))
+    arr = getattr(ser, "array", None)
+    if arr is not None and hasattr(arr, "_data") and hasattr(arr, "_mask"):
+        mask = np.asarray(arr._mask, dtype=bool)
+        data = np.asarray(arr._data)
+        # Canonicalize masked slots so arbitrary garbage bytes under pd.NA never cause false diffs!
+        clean_data = np.where(mask, data.dtype.type(0), data) if data.dtype.kind in ("i", "u", "f", "b") else data
+        h.update(b"MASKED:")
+        _update_hash_value(h, clean_data, f"{ctx}.data")
+        _update_hash_value(h, mask, f"{ctx}.mask")
+    elif not isinstance(getattr(ser, "dtype", None), np.dtype):
+        _update_hash_value(h, ser.to_numpy(dtype=object), f"{ctx}.obj")
+    else:
+        _update_hash_value(h, ser.to_numpy(), f"{ctx}.vals")
+
+
 def _update_hash_value(h: Any, v: Any, ctx: str) -> None:
     """Recursively hash supported deterministic scientific data types (strict, no truncated str fallback)."""
     if v is None:
@@ -241,12 +259,9 @@ def _update_hash_value(h: Any, v: Any, ctx: str) -> None:
             h.update(f"COLS:{len(cols)}:".encode("ascii"))
             for ci, col in enumerate(cols):
                 _update_hash_value(h, col, f"{ctx}.col[{ci}]")
-                ser = v.iloc[:, ci]
-                h.update(f"DTYPE:{str(ser.dtype)}:".encode("ascii"))
-                _update_hash_value(h, ser.to_numpy(), f"{ctx}.col[{ci}].vals")
+                _hash_pandas_series_values(h, v.iloc[:, ci], f"{ctx}.col[{ci}]")
         else:
-            h.update(f"DTYPE:{str(getattr(v, 'dtype', ''))}:".encode("ascii"))
-            _update_hash_value(h, v.to_numpy(), f"{ctx}.vals")
+            _hash_pandas_series_values(h, v, ctx)
         return
     # Handle pandas NA / NaT cleanly without hard-importing pandas
     if type(v).__module__.startswith("pandas") and type(v).__name__ in ("NAType", "NaTType"):

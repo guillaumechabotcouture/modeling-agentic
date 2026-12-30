@@ -168,6 +168,10 @@ def test_evidence_manifest_validation_transitive_contamination_and_hashing(tmp_p
     ser2 = ser1.copy()
     ser2.iloc[2500] = -1
     assert hash_array_bundle({"s": ser1}, ("s",)) != hash_array_bundle({"s": ser2}, ("s",))
+    # Nullable Int64 extension dtype MUST preserve 64-bit precision alongside pd.NA!
+    n1 = pd.Series([2**53, pd.NA], dtype="Int64")
+    n2 = pd.Series([2**53 + 1, pd.NA], dtype="Int64")
+    assert hash_array_bundle({"n": n1}, ("n",)) != hash_array_bundle({"n": n2}, ("n",))
 
     with pytest.raises(FileNotFoundError):
         scan_builder_for_suspicious_overrides(tmp_path / "missing.py", (r"hack",))
@@ -330,12 +334,19 @@ def test_comparators_pareto_and_loo_pure_observable_evsi_oracles() -> None:
     assert st_n["low_ess_warning"] is True
     assert st_n["evsi_cf_signed_delay_adj_mean_musd"] < 0.25 * res["evpi_raw_musd"]
 
-    # Negative delay and NaN delay raise ValueError!
+    # Negative/NaN delay and negative/NaN/Inf cost MUST raise ValueError!
     for bad_delay in (-10.0, float("nan")):
         with pytest.raises(ValueError):
             compute_crossfit_evpi_evsi(
                 bundles, ["Zero", "Linear"], out, cost, morb,
                 [{"study_id": "BAD_D", "cost_musd": 0.0, "delay_mo": bad_delay, "obs_specs": [("obs_sig", 1.0)]}],
+                lambda_outcome_musd=100.0,
+            )
+    for bad_cost in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            compute_crossfit_evpi_evsi(
+                bundles, ["Zero", "Linear"], out, cost, morb,
+                [{"study_id": "BAD_C", "cost_musd": bad_cost, "delay_mo": 0.0, "obs_specs": [("obs_sig", 1.0)]}],
                 lambda_outcome_musd=100.0,
             )
 
