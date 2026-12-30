@@ -1,0 +1,724 @@
+"""Layer-2 host reference-number rendering and Stage-5 publication brief substitution.
+
+Renders immutable `output/host_numbers.json` tokens and deterministically substitutes
+`{{R:...}}` placeholders in `output/publication_brief.md` with malformed-token scanning,
+symlink refusal, and template archival. Zero domain literals.
+"""
+from __future__ import annotations
+
+import csv, dataclasses, hashlib, json, math, os, re, stat, threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from v3.error_codes import FailureCode, PolicyThresholds, fail_v, fin_float
+from v3.host_cleanroom import (
+    CleanroomError,
+    CleanroomForecastProxy,
+    audit_all_posteriors,
+    compute_bundle_digest,
+    load_ensemble_draws,
+    load_hyp_posterior_cols,
+    read_text_nofollow,
+    viol_to_dict,
+    write_json_atomic,
+    write_text_atomic,
+)
+from v3.lib.v5_audit_helpers import (
+    audit_untokenized_brief_numbers,
+    canonical_cols_equal,
+    posteriors_distributionally_duplicate,
+)
+from v3.prompts.v5_templates import (
+    V5_CRITIC_CLOSURE_PROMPT,
+    V5_CRITIC_REPAIR_PROMPT,
+    V5_CROSS_FAMILY_CRITIC_PROMPT,
+    V5_STAGE2A_BUILD_PROMPT,
+    V5_STAGE2A_REPAIR_PROMPT,
+    V5_STAGE5_PUBLISH_PROMPT,
+)
+from v3.schema import ManifestV2, ReviewFinding, SchemaError
+
+__all__ = [
+    "canonical_cols_equal",
+    "compose_build_prompt",
+    "compose_critic_closure_prompt",
+    "compose_critic_prompt",
+    "compose_critic_repair_prompt",
+    "compose_publish_prompt",
+    "compose_repair_prompt",
+    "extract_wape",
+    "fold_duplicates_full",
+    "get_field",
+    "overlay_repair_support",
+    "rank_key_json",
+    "receipt_to_dict",
+    "render_brief_checked",
+    "render_host_numbers",
+    "render_publication_brief",
+    "run_builder_with_deadline",
+    "run_preflight",
+    "short_err",
+    "snapshot_repair_support",
+    "validate_opt_timeout",
+    "write_json_nofollow",
+]
+
+_SUPPORT_MAX_BYTES = 2 * 1024 * 1024
+
+_POINT_COLS = ("point", "median", "mean", "value", "p50")
+_LO_COLS = ("ci_low", "lo", "p05", "ci_lo", "q05", "low")
+_HI_COLS = ("ci_high", "hi", "p95", "ci_hi", "q95", "high")
+_BRIEF_TOKEN_RE = re.compile(r"\{\{(R:[^{}\s]+)\}\}")
+_RESIDUAL_REF_RE = re.compile(r"\{\{\s*R:[^}]*\}\}")
+_UNCLOSED_REF_RE = re.compile(r"\{\{\s*R:[^\n]*")
+
+
+def get_field(obj: Any, name: str, default: Any = None) -> Any:
+    """Safely read a key or attribute from a mapping or dataclass."""
+    return default if obj is None else (obj.get(name, default) if isinstance(obj, Mapping) else getattr(obj, name, default))
+
+
+def write_json_nofollow(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Unlink symlink target if present and atomically write JSON payload."""
+    if path.is_symlink():
+        path.unlink()
+    write_json_atomic(path, payload)
+    return path
+
+
+def extract_wape(report: Any, *, conservative: bool = False) -> float | None:
+    """Extract finite WAPE scalar from a split report mapping or dataclass."""
+    if report is None:
+        return None
+    if conservative and (vals := [v for k in ("pooled_wape", "equal_group_wape") if (v := fin_float(get_field(report, k))) is not None]):
+        return max(vals)
+    return next(
+        (
+            v
+            for k in ("pooled_wape", "equal_group_wape", "wape", "overall_wape", "mean_wape")
+            if (v := fin_float(get_field(report, k))) is not None
+        ),
+        None,
+    )
+
+
+def _first_float(row, keys):
+    return next((v for k in keys if (v := fin_float(row.get(k))) is not None), None)
+
+
+def _populate_long_scenarios(rows, tgt_col, tokens, skip_targets=frozenset()):
+    grouped = {}
+    for row in rows:
+        scen, tgt = str(row.get("scenario", "")).strip(), str(row.get(tgt_col, "")).strip()
+        if scen and tgt and tgt not in skip_targets:
+            grouped.setdefault((scen, tgt), []).append(row)
+    for (scen, tgt), grp in sorted(grouped.items()):
+        if len(grp) == 1:
+            for suf, cols in (("point", _POINT_COLS), ("lo", _LO_COLS), ("hi", _HI_COLS)):
+                if (val := _first_float(grp[0], cols)) is not None:
+                    tokens[f"R:scen:{scen}:{tgt}:{suf}"] = val
+        else:
+            for row in grp:
+                per = str(row.get("period", "")).strip()
+                if per and (pt := _first_float(row, _POINT_COLS)) is not None:
+                    tokens[f"R:scen:{scen}:{tgt}:{per}:point"] = pt
+
+
+def _load_scenario_rows(receipt, app_dir):
+    if rows := list(get_field(receipt, "scenarios_rows") or ()):
+        return rows
+    if not (csv_path_raw := get_field(receipt, "scenarios_csv_path")):
+        return []
+    csv_path = Path(csv_path_raw) if Path(csv_path_raw).is_absolute() else (Path(app_dir) / str(csv_path_raw))
+    if not csv_path.is_file() or csv_path.is_symlink():
+        return []
+    expected_sha = str(get_field(receipt, "scenarios_sha256", "") or "")
+    if expected_sha and (actual_sha := f"sha256:{hashlib.sha256(csv_path.read_bytes()).hexdigest()}") != expected_sha:
+        raise SchemaError(f"scenarios.csv digest mismatch: {actual_sha} != {expected_sha}")
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _populate_scenario_tokens(receipt, tokens, app_dir, skip_targets=frozenset()):
+    rows = _load_scenario_rows(receipt, app_dir)
+    if not rows or "scenario" not in rows[0]:
+        return
+    fnames = list(rows[0].keys())
+    if tgt_col := next((c for c in ("target_id", "target", "metric") if c in fnames), ""):
+        _populate_long_scenarios(rows, tgt_col, tokens, skip_targets)
+        return
+    idx_cols = {"scenario", "period", "seed", "draw_id", "stratum"}
+    t_cols = [c for c in fnames if c and c not in idx_cols and c not in skip_targets]
+    by_scen = {}
+    for row in rows:
+        if scen := str(row.get("scenario", "")).strip():
+            by_scen.setdefault(scen, []).append(row)
+    for scen, grp in sorted(by_scen.items()):
+        if len(grp) == 1:
+            tokens.update({f"R:scen:{scen}:{c}:point": v for c in t_cols if (v := fin_float(grp[0].get(c))) is not None})
+
+
+def _populate_holdout_tokens(report, tokens):
+    if (wape := extract_wape(report)) is not None:
+        tokens["R:holdout_wape"] = wape
+    for attr, tok in (
+        ("coverage_95", "R:holdout_coverage"), ("coverage_90", "R:holdout_coverage"),
+        ("coverage", "R:holdout_coverage"), ("mean_crps", "R:holdout_crps"), ("crps", "R:holdout_crps"),
+    ):
+        if tok not in tokens and (val := fin_float(get_field(report, attr))) is not None:
+            tokens[tok] = val
+    for field_name, tmpl in (("per_target", "R:holdout:{}:wape"), ("per_stratum", "R:holdout:stratum:{}:wape")):
+        if isinstance(sub_map := get_field(report, field_name), Mapping):
+            for sid, sub in sorted(sub_map.items()):
+                if (w := extract_wape(sub)) is not None:
+                    tokens[tmpl.format(sid)] = w
+
+
+def _set_scalar_token(tokens, key, val):
+    if (num := fin_float(val)) is not None:
+        tokens[key] = num
+    elif isinstance(val, str):
+        tokens[key] = val
+
+
+def _emit_table_tokens(rows, id_key, prefix, fields, tokens):
+    if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+        return
+    for row in rows:
+        if isinstance(row, Mapping) and isinstance(rid := row.get(id_key), str) and rid:
+            for fk, suf in fields:
+                if row.get(fk) is not None:
+                    _set_scalar_token(tokens, f"{prefix}:{rid}:{suf}", row[fk])
+
+
+def _populate_cea_tokens(cea, tokens, *, withheld=False):
+    if not isinstance(cea, Mapping):
+        return
+    if withheld:
+        est_rows = cea.get("estimands")
+        if isinstance(est_rows, Sequence) and not isinstance(est_rows, (str, bytes)):
+            for row in est_rows:
+                if isinstance(row, Mapping) and isinstance(rid := row.get("estimand_id"), str) and rid:
+                    tokens[f"R:est:{rid}:status"] = "withheld"
+        return
+    f_cols = tuple((k, k) for k in ("cost", "effect", "inc_cost", "inc_effect", "icer", "comparator", "status"))
+    e_cols = (("point", "point"), ("ci_low", "lo"), ("ci_high", "hi"), ("status", "status"), ("reason", "reason"))
+    for key, val in sorted(cea.items()):
+        if isinstance(val, Mapping):
+            for sk, sv in sorted(val.items()):
+                _set_scalar_token(tokens, f"R:cea:{key}:{sk}", sv)
+        elif key == "frontier":
+            _emit_table_tokens(val, "strategy", "R:cea:frontier", f_cols, tokens)
+        elif key == "estimands":
+            _emit_table_tokens(val, "estimand_id", "R:est", e_cols, tokens)
+        else:
+            _set_scalar_token(tokens, f"R:cea:{key}", val)
+
+
+def render_host_numbers(app_dir: Path, holdout_receipt: Any) -> Path:
+    """Render authoritative immutable output/host_numbers.json reference tokens."""
+    decision = holdout_receipt.decision
+    withheld = decision.verdict.value == "WITHHELD"
+    tokens = {
+        "R:meta:committed_digest": str(holdout_receipt.committed_digest),
+        "R:meta:holdout_looks": int(holdout_receipt.holdout_looks),
+        "R:decision:verdict": decision.verdict.value,
+        "R:decision:stage2a_unlock_allowed": bool(decision.stage2a_unlock_allowed),
+        **{f"R:claim:{cid}:tier": tier.value for cid, tier in sorted(decision.claim_tiers.items())},
+    }
+    if (cutoff := get_field(holdout_receipt, "policy_information_cutoff")) is not None:
+        tokens["R:meta:policy_information_cutoff"] = (
+            cutoff if isinstance(cutoff, (int, float, str)) and not isinstance(cutoff, bool) else str(cutoff)
+        )
+    cea = get_field(holdout_receipt, "cea_summary")
+    _populate_holdout_tokens(get_field(holdout_receipt, "holdout_report"), tokens)
+    if not withheld:
+        _populate_scenario_tokens(holdout_receipt, tokens, Path(app_dir))
+    _populate_cea_tokens(cea, tokens, withheld=withheld)
+    return write_json_nofollow(Path(app_dir) / "output" / "host_numbers.json", tokens)
+
+
+def _format_brief_value(val):
+    if not isinstance(val, float) or not math.isfinite(val):
+        return str(val)
+    if val == 0.0:
+        return "0"
+    av = abs(val)
+    if 1.0 <= av < 1e6 and abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.2f}".rstrip("0").rstrip(".") if 1e3 <= av < 1e6 else f"{val:.4g}"
+
+
+def _find_malformed_tokens(rendered, unmatched):
+    unmatched_full = {f"{{{{{k}}}}}" for k in unmatched}
+    bad = [m for m in _RESIDUAL_REF_RE.findall(rendered) if m not in unmatched_full]
+    stripped = re.sub(r"\{\{[^}]*\}\}", "", rendered)
+    bad.extend(m.strip() for m in _UNCLOSED_REF_RE.findall(stripped))
+    return list(dict.fromkeys(bad))
+
+
+def _resolve_brief_source(src_brief, template_path, dest, replace_primary):
+    src_text = read_text_nofollow(src_brief)
+    has_refs = bool(_BRIEF_TOKEN_RE.search(src_text) or _RESIDUAL_REF_RE.search(src_text) or _UNCLOSED_REF_RE.search(src_text))
+    reuse = bool(replace_primary and template_path.is_file() and dest.is_file() and not has_refs and src_text == read_text_nofollow(dest))
+    return (read_text_nofollow(template_path) if reuse else src_text), reuse
+
+
+def render_publication_brief(
+    brief_path: Path,
+    host_numbers_path: Path,
+    out_path: Path | None = None,
+    *,
+    replace_primary: bool = False,
+) -> dict[str, Any]:
+    """Deterministically substitute {{R:...}} tokens from host_numbers.json into rendered publication brief."""
+    src_brief, src_nums = Path(brief_path), Path(host_numbers_path)
+    dest = Path(out_path) if out_path is not None else src_brief.with_name("publication_brief_rendered.md")
+    template_path = src_brief.with_name("publication_brief.template.md")
+    for label, p in (
+        ("brief", src_brief), ("host_numbers", src_nums), ("output brief", dest),
+        *((("template brief", template_path),) if replace_primary else ()),
+    ):
+        if p.is_symlink():
+            raise SchemaError(f"Refusing symlink {label} path: {p}")
+    raw_brief, reuse_archived = _resolve_brief_source(src_brief, template_path, dest, replace_primary)
+    numbers = json.loads(read_text_nofollow(src_nums))
+    if not isinstance(numbers, Mapping):
+        raise SchemaError("host_numbers.json must contain a JSON object")
+    replaced, unmatched = 0, []
+
+    def _sub(match):
+        nonlocal replaced
+        key = match.group(1)
+        if key in numbers:
+            replaced += 1
+            return _format_brief_value(numbers[key])
+        unmatched.append(key)
+        return match.group(0)
+
+    rendered = _BRIEF_TOKEN_RE.sub(_sub, raw_brief)
+    unmatched_dedup = list(dict.fromkeys(unmatched))
+    malformed = _find_malformed_tokens(rendered, unmatched_dedup)
+    untok = audit_untokenized_brief_numbers(raw_brief)
+    write_text_atomic(dest, rendered)
+    render_ok = not unmatched_dedup and not malformed
+    if replace_primary:
+        if not reuse_archived:
+            write_text_atomic(template_path, raw_brief)
+        if render_ok:
+            write_text_atomic(src_brief, rendered)
+    return {
+        "rendered_path": str(dest),
+        "primary_replaced": bool(replace_primary and render_ok),
+        "template_path": str(template_path) if replace_primary else None,
+        "n_replaced": replaced,
+        "unmatched_tokens": unmatched_dedup,
+        "malformed_tokens": malformed,
+        "untokenized_numbers": untok,
+        "render_ok": render_ok,
+    }
+
+
+def _brief_err(msg):
+    return {
+        "rendered_path": None, "primary_replaced": False, "template_path": None, "n_replaced": 0,
+        "unmatched_tokens": [], "malformed_tokens": [], "untokenized_numbers": [], "render_ok": False, "error": msg,
+    }, f"brief_render: {msg}"
+
+
+def render_brief_checked(out_dir: Path, numbers_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Render output/publication_brief.md in place with template archival; return (summary, error_or_None)."""
+    brief_path = out_dir / "publication_brief.md"
+    if not brief_path.is_symlink() and not brief_path.is_file():
+        return None, None
+    if brief_path.is_symlink():
+        return _brief_err("refused symlink")
+    try:
+        br = render_publication_brief(brief_path, numbers_path, replace_primary=True)
+    except Exception as exc:
+        return _brief_err(short_err(exc))
+    if br.get("error"):
+        return br, f"brief_render: {br['error']}"
+    unm, malf = br.get("unmatched_tokens") or [], br.get("malformed_tokens") or []
+    return (br, f"brief_render: unmatched={unm}, malformed={malf}") if (unm or malf) else (br, None)
+
+
+def _deadline_note(deadline_s):
+    if deadline_s is None:
+        return ""
+    dl_min = max(1, int(round(deadline_s / 60.0)))
+    return f"Wall-clock deadline: ~{dl_min} min ({int(deadline_s)}s); finish preflight and stop cleanly before timeout.\n"
+
+
+def _json_block(items):
+    return f"```json\n{json.dumps(items, indent=2, sort_keys=True)}\n```\n"
+
+
+def compose_build_prompt(work_dir: Path, branch_id: str, branch_deadline_s: float | None = None) -> str:
+    """Compose the Stage-2a builder prompt with optional wall-clock branch deadline guidance."""
+    return f"{V5_STAGE2A_BUILD_PROMPT}\nWorkspace: `{work_dir}`\nCandidate branch: `{branch_id}`\n{_deadline_note(branch_deadline_s)}"
+
+
+def compose_repair_prompt(work_dir: Path, round_num: int, receipt: Any) -> str:
+    """Compose a typed Stage-2a repair prompt from deduplicated host violations."""
+    viols = tuple(getattr(receipt, "violations", ()) or ()) + tuple(receipt.decision.blocking_violations)
+    items = [viol_to_dict(v) for v in {(v.code, v.subject, v.detail): v for v in viols}.values()]
+    return f"{V5_STAGE2A_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (repair round {round_num})\n{_json_block(items)}"
+
+
+def compose_critic_prompt(app_dir: Path, committed_digest: str, claim_ids: Sequence[str], s2a_path: Path) -> str:
+    """Compose the cross-family read-only critic audit prompt."""
+    return (
+        f"{V5_CROSS_FAMILY_CRITIC_PROMPT}\nWorkspace: `{app_dir}`\nCommitted artifact_digest: `{committed_digest}`\n"
+        f"Declared claim_ids: {json.dumps(list(claim_ids))}\nPre-holdout host diagnostics: `{s2a_path}`\n"
+    )
+
+
+def compose_critic_repair_prompt(
+    work_dir: Path,
+    round_num: int,
+    findings: Sequence[ReviewFinding],
+    deadline_s: float | None = None,
+    *,
+    has_support: bool = False,
+    prior_rejection_reason: str | None = None,
+    reused_workspace: bool = False,
+) -> str:
+    """Compose the bounded pre-holdout critic repair prompt for repairable pivotal findings."""
+    sup = "Winning calibration/analysis sources (`scripts/`, `calib/`, `analysis/`) are staged locally.\n" if has_support else ""
+    dl = _deadline_note(deadline_s)
+    if not prior_rejection_reason:
+        rej = ""
+    elif prior_rejection_reason.startswith("unlock_denied"):
+        ws = "workspace starts from the rejected round—" if reused_workspace else "workspace starts from the incumbent—"
+        rej = (
+            f"Prior repair round failed Stage-2a unlock ({prior_rejection_reason}); "
+            f"{ws}fix these blocking violations while preserving your repairs.\n"
+        )
+    else:
+        rej = (
+            f"Prior repair round rejected on rolling OOS regression ({prior_rejection_reason}); "
+            "resolve findings without degrading rolling OOS fit.\n"
+        )
+    return (
+        f"{V5_CRITIC_REPAIR_PROMPT}\nWorkspace: `{work_dir}` (critic repair round {round_num})\n"
+        f"{sup}{dl}{rej}{_json_block([f.to_dict() for f in findings])}"
+    )
+
+
+def compose_critic_closure_prompt(
+    work_dir: Path,
+    digests: tuple[str, str],
+    s2a_path: Path,
+    open_findings: Sequence[ReviewFinding],
+    claim_ids: Sequence[str],
+    prior_resolved: Sequence[ReviewFinding] = (),
+) -> str:
+    """Compose the cross-family read-only critic closure prompt for a repaired digest."""
+    prev_d, new_d = digests
+    extra = (
+        "\nPreviously resolved findings to re-verify on new digest (emit 'resolved' only if still fixed):\n"
+        f"{_json_block([f.to_dict() for f in prior_resolved])}"
+        if prior_resolved else ""
+    )
+    return (
+        f"{V5_CRITIC_CLOSURE_PROMPT}\nWorkspace: `{work_dir}`\nPrevious artifact_digest: `{prev_d}`\n"
+        f"New artifact_digest: `{new_d}`\nDeclared claim_ids: {json.dumps(list(claim_ids))}\n"
+        f"Updated pre-holdout diagnostics: `{s2a_path}`\nOpen findings to re-audit:\n{_json_block([f.to_dict() for f in open_findings])}"
+        f"{extra}"
+    )
+
+
+def compose_publish_prompt(app_dir: Path, numbers_path: Path, decision_path: Path) -> str:
+    """Compose the Stage-5 narrative publisher prompt referencing locked host outputs."""
+    return f"{V5_STAGE5_PUBLISH_PROMPT}\nWorkspace: `{app_dir}`\nHost numbers: `{numbers_path}`\nHost decision: `{decision_path}`\n"
+
+
+def _filter_cal_cols(cols, cal):
+    return {k: v for k, v in cols.items() if k in cal or k.split("[", 1)[0] in cal} if cal else cols
+
+
+def fold_duplicates_full(app_root: Path, manifest: Any, fold_key: str) -> bool:
+    """Return True if any active hypothesis's calibrated fold posterior duplicates or closely mirrors full posterior."""
+    for hyp in manifest.active_hypotheses:
+        if not (fold_rel := hyp.fold_posteriors.get(fold_key)):
+            continue
+        full_cols, n_full, _ = load_hyp_posterior_cols(app_root, hyp, manifest)
+        fold_cols, n_fold, _ = load_hyp_posterior_cols(app_root, hyp, manifest, artifact_override=fold_rel)
+        cal = {
+            p.name for p in manifest.parameters
+            if p.role == "calibrated" and (not p.hypothesis_ids or hyp.id in p.hypothesis_ids)
+        }
+        full_cols, fold_cols = _filter_cal_cols(full_cols, cal), _filter_cal_cols(fold_cols, cal)
+        if n_full > 0 and n_fold > 0 and (
+            (n_full == n_fold and canonical_cols_equal(full_cols, fold_cols))
+            or posteriors_distributionally_duplicate(full_cols, fold_cols)
+        ):
+            return True
+    return False
+
+
+def validate_opt_timeout(val: float | None, name: str, *, allow_zero: bool = False) -> float | None:
+    """Validate an optional finite timeout scalar."""
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be None or a finite number, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv) or (fv < 0.0 if allow_zero else fv <= 0.0):
+        cmp_s = ">= 0" if allow_zero else "> 0"
+        raise ValueError(f"{name} must be finite {cmp_s}, got {val!r}")
+    return fv
+
+
+def short_err(exc: Exception) -> str:
+    """Format a compact single-line exception description."""
+    msg = " ".join(str(exc).split())[:200]
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def receipt_to_dict(receipt: Any) -> dict[str, Any] | None:
+    """Convert receipt dataclass/object to a JSON-safe mapping."""
+    if receipt is None:
+        return None
+    if hasattr(receipt, "to_dict") and callable(receipt.to_dict):
+        return receipt.to_dict()
+    if dataclasses.is_dataclass(receipt):
+        return dataclasses.asdict(receipt)
+    return {"repr": repr(receipt)}
+
+
+def rank_key_json(rank_key: tuple[int, int, int, int, int, float]) -> list[Any]:
+    """Serialize 6-tuple workflow rank key to JSON-safe list."""
+    return [
+        rank_key[0], rank_key[1], rank_key[2], rank_key[3], rank_key[4],
+        rank_key[5] if math.isfinite(rank_key[5]) else None,
+    ]
+
+
+def _has_symlink_ancestor(path, stop_at):
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == stop_at or cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+_O_NF = getattr(os, "O_NOFOLLOW", 0)
+_O_DIR = getattr(os, "O_DIRECTORY", 0)
+_SUPPORT_EXTS = {".py", ".yaml", ".yml", ".json", ".toml", ".txt", ".md", ".sh", ".cfg", ".ini", ".r", ".R"}
+
+
+def _iter_support_rels(root):
+    for sub in ("scripts", "calib", "analysis"):
+        sub_root = root / sub
+        if sub_root.is_symlink() or not sub_root.is_dir():
+            continue
+        for item in sorted(sub_root.rglob("*")):
+            if (
+                not _has_symlink_ancestor(item, sub_root) and item.is_file()
+                and not any(p.startswith(".") or p == "__pycache__" for p in item.relative_to(sub_root).parts)
+                and item.suffix in _SUPPORT_EXTS
+            ):
+                try:
+                    if item.stat().st_size <= _SUPPORT_MAX_BYTES:
+                        yield Path(sub) / item.relative_to(sub_root)
+                except OSError:
+                    pass
+
+
+def _open_dir_confined(root, parts, *, create):
+    """Open root/parts via chained dir_fd + O_DIRECTORY | O_NOFOLLOW; raises OSError on any symlink."""
+    cur_fd = os.open(root, os.O_RDONLY | _O_DIR | _O_NF)
+    try:
+        for part in parts:
+            if part in ("", ".", ".."):
+                raise OSError("invalid relative path part")
+            if create:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            nxt_fd = os.open(part, os.O_RDONLY | _O_DIR | _O_NF, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except OSError:
+        os.close(cur_fd)
+        raise
+
+
+def _safe_copy_confined(src_root: Path, src_rel: Path, dst_root: Path, dst_rel: Path) -> bool:
+    """Copy src_root/src_rel -> dst_root/dst_rel using dir_fd + O_NOFOLLOW on BOTH ends with byte cap."""
+    sdir = ddir = sfd = dfd = -1
+    created = False
+    try:
+        sdir = _open_dir_confined(src_root, src_rel.parts[:-1], create=False)
+        sfd = os.open(src_rel.name, os.O_RDONLY | _O_NF | getattr(os, "O_NONBLOCK", 0), dir_fd=sdir)
+        st = os.fstat(sfd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > _SUPPORT_MAX_BYTES:
+            return False
+        ddir = _open_dir_confined(dst_root, dst_rel.parts[:-1], create=True)
+        dfd = os.open(dst_rel.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NF, 0o644, dir_fd=ddir)
+        created, total = True, 0
+        with os.fdopen(sfd, "rb") as fin, os.fdopen(dfd, "wb") as fout:
+            sfd = dfd = -1
+            while chunk := fin.read(65536):
+                total += len(chunk)
+                if total > _SUPPORT_MAX_BYTES:
+                    raise ValueError("support_size_exceeded")
+                fout.write(chunk)
+        return True
+    except (OSError, ValueError):
+        if created and ddir >= 0:
+            try:
+                os.unlink(dst_rel.name, dir_fd=ddir)
+            except OSError:
+                pass
+        return False
+    finally:
+        for fd in (sfd, dfd, sdir, ddir):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _rmtree_at(parent_fd, name):
+    """Recursively delete name under parent_fd using dir_fd + O_NOFOLLOW (never follows symlinks)."""
+    fd = os.open(name, os.O_RDONLY | _O_DIR | _O_NF, dir_fd=parent_fd)
+    try:
+        for ent in list(os.scandir(fd)):
+            if ent.is_dir(follow_symlinks=False):
+                _rmtree_at(fd, ent.name)
+            else:
+                os.unlink(ent.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _is_plain_dir(p):
+    return p is not None and not p.is_symlink() and p.is_dir()
+
+
+def snapshot_repair_support(src_dir: Path, state_dir: Path, digest: str) -> Path | None:
+    """Snapshot symlink-free regular calibration/analysis source files privately under state_dir."""
+    safe_dig = re.sub(r"[^A-Za-z0-9_.-]+", "_", digest or "")
+    if not _is_plain_dir(src_dir) or not _is_plain_dir(state_dir) or safe_dig in ("", ".", ".."):
+        return None
+    sup_fd = -1
+    try:
+        sup_fd = _open_dir_confined(state_dir, ("repair_support",), create=False)
+        _rmtree_at(sup_fd, safe_dig)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    finally:
+        if sup_fd >= 0:
+            os.close(sup_fd)
+    copied = sum(
+        1 for rel in _iter_support_rels(src_dir)
+        if _safe_copy_confined(src_dir, rel, state_dir, Path("repair_support") / safe_dig / rel)
+    )
+    return (state_dir / "repair_support" / safe_dig) if copied > 0 else None
+
+
+def overlay_repair_support(support_dir: Path | None, repair_dir: Path, *, anchor_dir: Path | None = None) -> list[str]:
+    """Overlay private regular support files into repair_dir without following symlinks or overwriting."""
+    if not _is_plain_dir(support_dir) or not _is_plain_dir(repair_dir):
+        return []
+    src_anchor, base_rel = support_dir, Path()
+    if anchor_dir is not None:
+        if not _is_plain_dir(anchor_dir) or _has_symlink_ancestor(support_dir, anchor_dir):
+            return []
+        try:
+            base_rel, src_anchor = support_dir.relative_to(anchor_dir), anchor_dir
+        except ValueError:
+            return []
+    return [
+        rel.as_posix() for rel in _iter_support_rels(support_dir)
+        if _safe_copy_confined(src_anchor, base_rel / rel, repair_dir, rel)
+    ]
+
+
+def run_builder_with_deadline(
+    call_fn: Any, prompt: str, work_dir: Path, tag: str, deadline_s: float | None,
+    *, has_cancel: bool = False, cancel_grace_s: float | None = None,
+) -> tuple[Mapping[str, Any] | None, bool, bool]:
+    """Invoke a builder with a wall-clock deadline; requires affirmative reap_quiesced=True on cancel."""
+    if deadline_s is None:
+        return call_fn(prompt, work_dir, tag, None), False, True
+    grace_s = float(cancel_grace_s) if cancel_grace_s is not None else (12.0 if has_cancel else 0.25)
+    cancel_ev, pool, done_ok = threading.Event(), ThreadPoolExecutor(max_workers=1), False
+    fut = pool.submit(call_fn, prompt, work_dir, tag, cancel_ev)
+    try:
+        if wait({fut}, timeout=deadline_s)[0]:
+            done_ok = True
+            return fut.result(), False, True
+        cancel_ev.set()
+        if not wait({fut}, timeout=grace_s)[0]:
+            return None, True, False
+        done_ok = True
+        try:
+            res_c = fut.result()
+        except Exception:
+            return None, True, False
+        return None, True, isinstance(res_c, Mapping) and res_c.get("reap_quiesced") is True
+    finally:
+        pool.shutdown(wait=done_ok, cancel_futures=True)
+
+
+def _run_preflight_probes(app_root, manifest, pol, opts, probes_fn):
+    orig, hor, act = opts.get("origin"), opts.get("horizon"), opts.get("active")
+    if orig is None or hor is None or int(hor) < 1 or not act or not manifest.contract_levers:
+        msg = "--probes requires --origin, --horizon (>=1), --active, and declared contract_levers"
+        return {"ran": False, "levers": {}}, [fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight:probes", msg)]
+    try:
+        return probes_fn(app_root, manifest, load_ensemble_draws(app_root, manifest, 8), pol, opts)
+    except (CleanroomError, SchemaError) as exc:
+        fc = getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH)
+        return {"ran": False, "levers": {}}, [fail_v(fc, "preflight:probes", str(exc))]
+
+
+def run_preflight(
+    app_dir: Path,
+    *,
+    smoke: bool,
+    is_deep: bool,
+    timeout_s: int,
+    probe_opts: Mapping[str, Any] | None = None,
+    probes_fn: Any = None,
+) -> tuple[dict[str, Any], int]:
+    """Run local manifest, digest, posterior, optional cleanroom smoke, and optional probe checks."""
+    pol, app_root = PolicyThresholds(), app_dir.resolve()
+    payload = {
+        "ok": False, "app_dir": str(app_root), "committed_digest": None,
+        "manifest_ok": False, "posterior_ok": False, "smoke_ok": None, "probes_ok": None, "violations": [],
+    }
+    try:
+        manifest = ManifestV2.from_yaml_file(app_root / "output" / "manifest.yaml")
+        payload["manifest_ok"], payload["committed_digest"] = True, compute_bundle_digest(app_root)
+    except SchemaError as exc:
+        payload["violations"] = [viol_to_dict(fail_v(FailureCode.SCHEMA_VALIDATION_ERROR, "preflight", str(exc)))]
+        return payload, 1
+    p_viols, post_sum = audit_all_posteriors(app_root, manifest, pol, is_deep)
+    payload["posterior_summary"], payload["posterior_ok"] = post_sum, len(p_viols) == 0
+    all_v = list(p_viols)
+    if smoke:
+        try:
+            payload["smoke_ok"] = bool(CleanroomForecastProxy(app_root, timeout_s=timeout_s).smoke_check().get("ok"))
+        except (CleanroomError, SchemaError) as exc:
+            all_v.append(fail_v(getattr(exc, "failure_code", FailureCode.CLEANROOM_REPLAY_MISMATCH), "preflight:smoke", str(exc)))
+            payload["smoke_ok"] = False
+    if probe_opts and probe_opts.get("enabled") and probes_fn is not None:
+        p_sum, pv = _run_preflight_probes(app_root, manifest, pol, {**probe_opts, "timeout_s": timeout_s}, probes_fn)
+        payload["probe_summary"], payload["probes_ok"] = p_sum, not pv
+        all_v.extend(pv)
+    payload["violations"], payload["ok"] = [viol_to_dict(v) for v in all_v], not all_v
+    return payload, int(bool(all_v))

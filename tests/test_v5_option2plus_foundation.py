@@ -30,7 +30,6 @@ from v3.decide import (
     DEFAULT_REQUIRED_INVARIANTS,
     ExperimentEvidence,
     decide,
-    format_decision_summary,
 )
 from v3.error_codes import (
     HARD_INVARIANTS,
@@ -116,7 +115,6 @@ def test_eight_synthetic_archetypes_verdicts_and_claim_tiers() -> None:
     assert d1.verdict == StudyVerdict.CERTIFIED
     assert d1.stage2a_unlock_allowed is True
     assert d1.claim_tiers == {"c_epi": ClaimTier.CERTIFIED, "c_rank": ClaimTier.CERTIFIED, "c_cea": ClaimTier.CERTIFIED}
-    assert "Verdict: CERTIFIED" in format_decision_summary(d1)
 
     # Archetype 2: Scoped due to open pivotal_magnitude finding on c_cea
     d2 = decide(
@@ -1243,8 +1241,8 @@ def test_real_model_fixes_per_hyp_params_surrogate_io_and_summary(tmp_path: Path
         ExperimentEvidence(("c1",), ("c1",), "sha256:grp", invariant_states=ALL_INTEGRITY_PASS, has_cross_family_review=True),
         many_viols,
     )
-    summary = format_decision_summary(d_grp)
-    assert "POSTERIOR_RHAT_FAIL×12" in summary
+    assert len(d_grp.blocking_violations) == 12
+    assert all(v.code == FailureCode.POSTERIOR_RHAT_FAIL for v in d_grp.blocking_violations)
 
 
 def test_real_model_fixes_save_netcdf_and_attrs_fallback(tmp_path: Path) -> None:

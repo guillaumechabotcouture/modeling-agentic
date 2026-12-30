@@ -444,6 +444,71 @@ def test_coiled_upfront_lab_and_prepared_intake_passthrough() -> None:
             assert list((job_out / "app" / "model").iterdir()) == []
 
 
+def test_v6_agent_staging_and_vm_entrypoint_e2e() -> None:
+    """Verify agent_mode='v6' stages ONLY v6/ (zero v3/ or docs/) and runs full entrypoint E2E."""
+    import stat
+
+    with tempfile.TemporaryDirectory(prefix="ma_v6_cloud_") as td:
+        root = Path(td)
+        instr = root / "instruction.md"
+        instr.write_text("# Synthetic study\nEvaluate ArmX vs StatusQuo.\n", encoding="utf-8")
+        src_ld = root / "src_ld"
+        src_ld.mkdir()
+        (src_ld / "surv.csv").write_text("year,cases\n2019,100\n2020,120\n2021,125\n", encoding="utf-8")
+        (src_ld / "trial.csv").write_text("year,endpoint,estimate,ci_low,ci_high\n2022,eff,0.12,-0.04,0.26\n", encoding="utf-8")
+        seal = root / "pre_access_holdout_seal.yaml"
+        seal.write_text(
+            "holdout_seal:\n  rules:\n  - glob: surv.csv\n    column: year\n    op: '>='\n    value: 2021\n"
+            "  withhold_files:\n  - trial.csv\n",
+            encoding="utf-8",
+        )
+        staged = root / "staged_v6"
+        sweep.stage_blinded_payload(
+            repo_tree=Path(__file__).resolve().parents[1], instruction_path=instr, dest_dir=staged, agent_mode="v6",
+            local_data_src=src_ld, pre_access_seal_src=seal,
+        )
+        assert (staged / "v6" / "run.py").is_file()
+        assert not (staged / "v3").exists() and not (staged / "docs").exists()
+        assert (staged / ".dmb_payload" / "local_data" / "surv.csv").is_file()
+        assert (staged / ".dmb_payload" / "pre_access_holdout_seal.yaml").is_file()
+
+        bin_dir = root / "fake_bin"
+        bin_dir.mkdir()
+        fake_claude = bin_dir / "claude"
+        fake_claude.write_text(
+            f"#!{sys.executable}\nimport json, os, pathlib, sys\nargs = sys.argv[1:]\ncwd = pathlib.Path.cwd()\n"
+            "if '--resume' not in args:\n"
+            "    (cwd / 'model' / 'draws.pkl').write_bytes(b'FROZEN_PKL')\n"
+            "    (cwd / 'model' / 'reproduce.py').write_text("
+            "\"import os, pathlib\\n(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv')"
+            ".write_text('scenario,metric,point,ci_low,ci_high\\\\nArmX,icer,900,700,1100\\\\n')\\n\")\n"
+            "    (cwd / 'policy' / 'scenarios.csv').write_text('scenario,metric,point,ci_low,ci_high\\nArmX,icer,900,700,1100\\n')\n"
+            "    (cwd / 'output' / 'forecast.csv').write_text("
+            "'target,role,file,row,column,point,lo95,hi95\\nc21,holdout,surv.csv,2,cases,122,110,135\\ntr,trial,trial.csv,0,estimate,0.6,0.5,0.7\\n')\n"
+            "else:\n"
+            "    (cwd / 'output' / 'report.md').write_text('# Withheld report\\n')\n"
+            "    (cwd / 'output' / 'answer.json').write_text(json.dumps("
+            "{'decision':'WITHHOLD_ADOPTION_RECOMMENDATION','headline_icer':None,'holdout_looks':1}))\n"
+            "print(json.dumps({'type':'result','session_id':'s-v6','total_cost_usd':0.02,'num_turns':1}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_claude.chmod(fake_claude.stat().st_mode | stat.S_IXUSR)
+
+        job_out = root / "job_out"
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "OPENAI_API_KEY": ""}):
+            rc = vm_ep.main([
+                "--agent", "v6", "--instruction-file", str(instr), "--task-id", "s4-demo",
+                "--job-out", str(job_out), "--state-dir", str(root / "priv_state"),
+                "--local-data-dir", str(src_ld), "--pre-access-holdout-seal", str(seal),
+                "--run-deadline", "120", "--skip-cli-bootstrap",
+            ])
+        assert rc == 0, f"Expected rc=0 for v6 entrypoint, got {rc}"
+        summary = json.loads((job_out / "vm_run_summary.json").read_text(encoding="utf-8"))
+        assert summary["agent"] == "v6" and summary["verdict"] == "WITHHELD" and summary["verify_ok"] is True
+        assert (job_out / "v6_logs" / "v6_run_receipt.json").is_file()
+        assert (job_out / "app" / "model" / "draws.pkl").read_bytes() == b"FROZEN_PKL"
+
+
 def main() -> int:
     with no_cloud.refusing():
         for fn in (
@@ -453,6 +518,7 @@ def main() -> int:
             test_harbor_trial_assembly_and_vm_entrypoint_omp_sizing,
             test_bare_agent_staging_blob_sanitization_and_linux_repro,
             test_coiled_upfront_lab_and_prepared_intake_passthrough,
+            test_v6_agent_staging_and_vm_entrypoint_e2e,
         ):
             fn()
             print(f"PASS {fn.__name__}")

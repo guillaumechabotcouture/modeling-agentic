@@ -308,7 +308,7 @@ def stage_blinded_payload(
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    if agent_mode == "bare":
+    if agent_mode in ("bare", "v6"):
         (dest_dir / "cloud").mkdir(parents=True, exist_ok=True)
         (dest_dir / "scripts" / "lib").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / "cloud" / "dmb_vm_entrypoint.py", dest_dir / "cloud" / "dmb_vm_entrypoint.py")
@@ -318,6 +318,14 @@ def stage_blinded_payload(
             src_lf = REPO_ROOT / "scripts" / "lib" / lib_fn
             if src_lf.is_file():
                 shutil.copy2(src_lf, dest_dir / "scripts" / "lib" / lib_fn)
+        if agent_mode == "v6":
+            v6_src = repo_tree / "v6"
+            if not v6_src.is_dir() or v6_src.is_symlink():
+                raise FileNotFoundError(f"v6 package directory missing in repo_tree: {v6_src}")
+            shutil.copytree(
+                v6_src, dest_dir / "v6", symlinks=False,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", ".env*"),
+            )
     else:
         # Copy strictly tracked/clean repo subdirs (never .git, .venv, .claude, evals, or local secrets)
         for item in sorted(repo_tree.iterdir()):
@@ -555,7 +563,7 @@ def build_vm_job_command(
         cmd.extend(["--store-account", store_account])
     if keep_on_failure:
         cmd.append("--keep-on-failure")
-    if include_scratch_cache or agent_mode == "bare":
+    if include_scratch_cache or agent_mode in ("bare", "v6"):
         cmd.append("--include-scratch-cache")
     for sname in secret_env_names:
         cmd.extend(["--secret-env", sname])
@@ -589,7 +597,7 @@ def build_vm_job_command(
         cmd.append("--micro-smoke")
     if include_scratch_cache:
         cmd.append("--include-scratch-cache")
-    if agent_mode != "bare":
+    if agent_mode == "v3":
         eff_cache_mode = str(acquire_cache_mode or "").strip()
         eff_cache_prefix = str(acquire_cache_blob_prefix or "").strip()
         if eff_cache_mode:
@@ -1580,7 +1588,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_l.add_argument("--local-data-dir", default=None, help="Optional local folder of scientific papers & datasets to bundle and upload to the VM")
     p_l.add_argument("--local-data-exclude-regex", default=None, help="Optional case-insensitive regex to exclude matching files/content during local data ingest")
     p_l.add_argument("--intervention-contract", default=None, help="Optional shared intervention_contract.yaml to stage & validate across sibling studies")
-    p_l.add_argument("--agent", choices=["v3", "bare"], default="v3", help="Run v3 exoskeleton or unconstrained bare Claude baseline")
+    p_l.add_argument(
+        "--agent", choices=["v3", "bare", "v6"], default="v3",
+        help="Run v3 exoskeleton, unconstrained bare Claude baseline, or v6 thin trust shell",
+    )
     p_l.add_argument("--tree", default=str(REPO_ROOT), help="Clean git tree to ship")
     p_l.add_argument("--dmb-root", default=str(DEFAULT_DMB_ROOT))
     p_l.add_argument("--tasks-dir", default=None, help="Optional single tasks_dir override")
