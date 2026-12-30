@@ -365,7 +365,7 @@ def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns
         "else:\n"
         "    (cwd / 'output' / 'report.md').write_text('# Final report [@paper1]\\n')\n"
         "    (cwd / 'output' / 'publication_brief.md').write_text('# Brief\\n')\n"
-        "print(json.dumps({'type': 'result', 'session_id': 'sess-cap', 'total_cost_usd': 7.5, 'num_turns': 2}), flush=True)\n",
+        "print(json.dumps({'type': 'result', 'session_id': 'sess-cap', 'total_cost_usd': 1.5, 'num_turns': 2}), flush=True)\n",
         encoding="utf-8",
     )
     fake_cl.chmod(fake_cl.stat().st_mode | stat.S_IXUSR)
@@ -376,4 +376,34 @@ def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns
     phase_names = [p["phase"] for p in rec["phases"]]
     assert "01b_wrapup" in phase_names and "03_writeup" in phase_names, f"Follow-up turns skipped: {phase_names}"
     assert "01_build" in rec["cost_unknown_phases"]
+    # Proves the 70% build share ($7.00) was charged even when resumed turn reported only $1.50!
+    assert rec["total_cost_usd"] == pytest.approx(7.0)
     assert rec["status"] == "completed" and rec["verify"]["ok"], f"Expected completed/ok, got {rec}"
+
+    # Repeated unknown cost on a RESUMED turn must fail closed at full cap ($10.00) so no further turns run!
+    fake_cl_fail = tmp_path / "fake_cl_cap_fail"
+    fake_cl_fail.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, sys\nargs = sys.argv[1:]\ncwd = pathlib.Path.cwd()\n"
+        "if '--resume' not in args:\n"
+        "    (cwd / 'model' / 'reproduce.py').write_text("
+        "\"import os, pathlib\\n(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv')"
+        ".write_text('scenario,metric,point\\\\na,m,10\\\\n')\\n\")\n"
+        "    (cwd / 'policy' / 'scenarios.csv').write_text('scenario,metric,point\\na,m,10\\n')\n"
+        "    (cwd / 'output' / 'calibration_fit.csv').write_text("
+        "'period,stratum,metric,observed,modeled,ci_low,ci_high,split\\n2020,all,y,10,10,8,12,train\\n2021,all,y,12,11.5,9,14,val\\n')\n"
+        "    print(json.dumps({'type': 'system', 'session_id': 'sess-fail'}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "# Resumed 01b_wrapup ALSO dies with unknown cost -> must charge full cap ($10) and block 03_writeup!\n"
+        "print(json.dumps({'type': 'system', 'session_id': 'sess-fail'}), flush=True)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_cl_fail.chmod(fake_cl_fail.stat().st_mode | stat.S_IXUSR)
+    rec_f = run_study(
+        instruction_path=instr, workspace_dir=tmp_path / "ws_cf", state_dir=tmp_path / "st_cf",
+        claude_bin=str(fake_cl_fail), max_budget_usd=10.0, skip_critic=True,
+    )
+    f_phases = [p["phase"] for p in rec_f["phases"]]
+    assert f_phases == ["01_build", "01b_wrapup"], f"Expected fail-closed after unknown resumed cost, got {f_phases}"
+    assert rec_f["total_cost_usd"] == pytest.approx(10.0)
+    assert rec_f["cost_unknown_phases"] == ["01_build", "01b_wrapup"]

@@ -121,7 +121,7 @@ def run_study(
                 total_cost = max(total_cost, float(res.cost_usd)) if sid else (total_cost + float(res.cost_usd))
             else:
                 receipt["cost_unknown_phases"].append(name)
-                total_cost = max(total_cost, turn_cap) if (turn_cap is not None and not sid) else total_cost
+                total_cost = max(total_cost, turn_cap) if turn_cap is not None else total_cost
             receipt["phases"].append({
                 "phase": name, "rc": res.rc, "elapsed_s": res.elapsed_s, "cost_usd": res.cost_usd,
                 "timed_out": res.timed_out, "hard_stopped": res.hard_stopped,
