@@ -336,3 +336,44 @@ def test_v601_common_key_replay_extra_units_col_and_post_unlock_withhold(tmp_pat
     assert rec["verdict"] == "WITHHELD" and "post_unlock_scientist_withheld" in rec["reasons"]
     assert rec["verify"]["ok"], f"Expected 6/6 verify after post-unlock withhold, got {rec['verify']}"
     assert not (tmp_path / "ws_wh" / "output" / "scenarios.csv").exists()
+
+
+def test_v6_killed_build_unknown_cost_under_budget_cap_still_runs_followup_turns(tmp_path: Path) -> None:
+    """Regression: killed 01_build with unknown cost under --max-budget-usd must not block wrapup/writeup."""
+    instr = tmp_path / "instr.md"
+    instr.write_text("# Open-web study\n", encoding="utf-8")
+    fake_cl = tmp_path / "fake_cl_cap"
+    fake_cl.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, sys\nargs = sys.argv[1:]\ncwd = pathlib.Path.cwd()\n"
+        "cap_idx = args.index('--max-budget-usd') + 1\n"
+        "cap_val = float(args[cap_idx])\n"
+        "if '--resume' not in args:\n"
+        "    # Build receives 70% share of $10.00 cap ($7.00), emits session_id, then dies without result cost\n"
+        "    assert abs(cap_val - 7.0) < 1e-6, f'Expected 70% build cap 7.0, got {cap_val}'\n"
+        "    print(json.dumps({'type': 'system', 'session_id': 'sess-cap'}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "assert abs(cap_val - 10.0) < 1e-6, f'Expected full cap 10.0 on resumed turn, got {cap_val}'\n"
+        "if not (cwd / 'model' / 'reproduce.py').exists():\n"
+        "    (cwd / 'model' / 'reproduce.py').write_text("
+        "\"import os, pathlib\\n(pathlib.Path(os.environ['DMB_OUT_DIR']) / 'scenarios.csv')"
+        ".write_text('scenario,metric,point\\\\na,m,10\\\\n')\\n\")\n"
+        "    (cwd / 'policy' / 'scenarios.csv').write_text('scenario,metric,point\\na,m,10\\n')\n"
+        "    (cwd / 'output' / 'calibration_fit.csv').write_text("
+        "'period,stratum,metric,observed,modeled,ci_low,ci_high,split\\n2020,all,y,10,10,8,12,train\\n2021,all,y,12,11.5,9,14,val\\n')\n"
+        "    (cwd / 'output' / 'bibliography.json').write_text(json.dumps({'papers': [{'id': 'paper1', 'doi': '10.1/a'}]}))\n"
+        "    (cwd / 'output' / 'answer.json').write_text(json.dumps({'decision': 'ADOPT', 'scalar_outputs': {'x': 1.0}}))\n"
+        "else:\n"
+        "    (cwd / 'output' / 'report.md').write_text('# Final report [@paper1]\\n')\n"
+        "    (cwd / 'output' / 'publication_brief.md').write_text('# Brief\\n')\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'sess-cap', 'total_cost_usd': 7.5, 'num_turns': 2}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_cl.chmod(fake_cl.stat().st_mode | stat.S_IXUSR)
+    rec = run_study(
+        instruction_path=instr, workspace_dir=tmp_path / "ws_cap", state_dir=tmp_path / "st_cap",
+        claude_bin=str(fake_cl), max_budget_usd=10.0, skip_critic=True,
+    )
+    phase_names = [p["phase"] for p in rec["phases"]]
+    assert "01b_wrapup" in phase_names and "03_writeup" in phase_names, f"Follow-up turns skipped: {phase_names}"
+    assert "01_build" in rec["cost_unknown_phases"]
+    assert rec["status"] == "completed" and rec["verify"]["ok"], f"Expected completed/ok, got {rec}"
